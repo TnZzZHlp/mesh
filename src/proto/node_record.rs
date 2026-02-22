@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -42,6 +43,25 @@ pub enum NatType {
     Symmetric,
 }
 
+impl TransportKind {
+    fn canonical_tag(self) -> u8 {
+        match self {
+            Self::Quic => 0,
+            Self::TcpRelayCapable => 1,
+        }
+    }
+}
+
+impl NatType {
+    fn canonical_tag(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Cone => 1,
+            Self::Symmetric => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub addr: SocketAddr,
@@ -49,15 +69,62 @@ pub struct Endpoint {
     pub nat: NatType,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Archive, RkyvSerialize, RkyvDeserialize)]
+enum CanonicalIpAddr {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+impl From<&IpAddr> for CanonicalIpAddr {
+    fn from(value: &IpAddr) -> Self {
+        match value {
+            IpAddr::V4(v4) => Self::V4(v4.octets()),
+            IpAddr::V6(v6) => Self::V6(v6.octets()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Archive, RkyvSerialize, RkyvDeserialize)]
+struct CanonicalSocketAddr {
+    ip: CanonicalIpAddr,
+    port: u16,
+}
+
+impl From<&SocketAddr> for CanonicalSocketAddr {
+    fn from(value: &SocketAddr) -> Self {
+        Self {
+            ip: CanonicalIpAddr::from(&value.ip()),
+            port: value.port(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Archive, RkyvSerialize, RkyvDeserialize)]
+struct CanonicalEndpoint {
+    addr: CanonicalSocketAddr,
+    transport: u8,
+    nat: u8,
+}
+
+impl From<&Endpoint> for CanonicalEndpoint {
+    fn from(value: &Endpoint) -> Self {
+        Self {
+            addr: CanonicalSocketAddr::from(&value.addr),
+            transport: value.transport.canonical_tag(),
+            nat: value.nat.canonical_tag(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Archive, RkyvSerialize, RkyvDeserialize)]
 struct NodeRecordUnsigned {
-    pub node_id: NodeId,
-    pub pubkey: [u8; 32],
-    pub virtual_ip: IpAddr,
-    pub endpoints: Vec<Endpoint>,
-    pub epoch: u64,
-    pub ts_ms: u64,
-    pub features: u32,
+    node_id: [u8; 32],
+    pubkey: [u8; 32],
+    virtual_ip: CanonicalIpAddr,
+    endpoints: Vec<CanonicalEndpoint>,
+    epoch: u64,
+    ts_ms: u64,
+    features: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -137,15 +204,17 @@ impl NodeRecord {
 
     fn canonical_bytes(&self) -> Result<Vec<u8>> {
         let raw = NodeRecordUnsigned {
-            node_id: self.node_id,
+            node_id: self.node_id.0,
             pubkey: self.pubkey,
-            virtual_ip: self.virtual_ip,
-            endpoints: self.endpoints.clone(),
+            virtual_ip: CanonicalIpAddr::from(&self.virtual_ip),
+            endpoints: self.endpoints.iter().map(CanonicalEndpoint::from).collect(),
             epoch: self.epoch,
             ts_ms: self.ts_ms,
             features: self.features,
         };
-        bincode::serialize(&raw).context("failed to encode node record payload")
+        let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&raw)
+            .context("failed to encode node record payload with rkyv")?;
+        Ok(encoded.as_ref().to_vec())
     }
 }
 

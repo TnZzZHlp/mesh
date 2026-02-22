@@ -16,16 +16,25 @@ Last updated: 2026-02-22
 ### Completed
 
 - Milestone 1.1 (TUN usable)
+- Milestone 1.1b (Dual-stack base)
+- Milestone 1.2 (real QUIC/TCP transport integration)
 - Protocol core scaffolding:
   - `NodeRecord` + signature verification
   - Gossip digest/pull/push schema
   - `PeerManager` upsert/resolve core APIs
   - Link failover state machine (`QuicDirect/QuicRelay/TcpRelay`)
-  - Router IPv4 destination parsing and route lookup
+  - Router IPv4/IPv6 destination parsing and route lookup
+- Runtime dual-link arbitration scaffold:
+  - `transport::dual_link::DualLinkTransport`
+  - QUIC/TCP concurrent send/recv with `tokio::select!`
+  - policy-based preference (`PreferQuic` / `PreferTcp`)
+  - `transport::quic::QuicLink` based on `quinn` datagram
+  - `transport::tcp::TcpLink` length-prefixed framed channel
+  - real socket runtime wiring through `DualLinkTransport::with_links`
 
 ### In Progress
 
-- Milestone 1.2 (QUIC Datagram direct transport)
+- Milestone 1.3 (end-to-end forwarding)
 
 ## 2. Phase Plan
 
@@ -44,24 +53,39 @@ Acceptance:
 
 - Non-local virtual IP ping request appears in TUN logs
 
-### Milestone 1.2 - QUIC Datagram direct path (Next)
+### Milestone 1.1b - Dual-stack base (Done)
 
 Scope:
 
-- Add `transport/quic.rs` for direct peer session
-- Static peer map for first iteration (no dynamic discovery)
-- Support Datagram send/recv and basic peer reconnect
+- Promote virtual route key to `IpAddr`
+- Support IPv6 destination parse in Router
+- Add optional CLI IPv6 config and Linux TUN IPv6 assignment
 
 Acceptance:
 
-- Node A sends payload and Node B receives payload over QUIC Datagram
+- IPv4/IPv6 packets are both parsed and routed by Router unit tests
+- CLI exposes `--ipv6` and `--ipv6-prefix-len`
+
+### Milestone 1.2 - Real QUIC/TCP direct path (Done)
+
+Scope:
+
+- Keep `transport::dual_link` as arbitration entry point
+- Add `transport/quic.rs` for direct peer session
+- Add `transport/tcp.rs` framed channel for fallback path
+- Wire real sockets into dual-link send/recv APIs
+
+Acceptance:
+
+- Node A/B can exchange payloads with QUIC preferred and TCP fallback
+- Forced QUIC failure auto-falls back through `select` policy path
 
 ### Milestone 1.3 - End-to-end forwarding
 
 Path:
 
 ```text
-TUN -> Router -> QUIC -> Router -> TUN
+TUN -> Router -> DualLink(QUIC/TCP) -> Router -> TUN
 ```
 
 Scope:
@@ -69,10 +93,12 @@ Scope:
 - Wire `core::Router` to runtime packet loop
 - Use `PeerManager::resolve_dst` for outbound path decision
 - Write inbound payload back to TUN
+- Validate both IPv4 and IPv6 packet forwarding paths
 
 Acceptance:
 
-- Virtual IP ping between two nodes succeeds
+- IPv4 virtual ping between two nodes succeeds
+- IPv6 virtual ping between two nodes succeeds
 
 ## Phase 2 - Bootstrap + Full Gossip
 
@@ -227,6 +253,7 @@ Acceptance:
 - Gate A: `cargo fmt && cargo clippy -- -D warnings && cargo test`
 - Gate B: two-node functional verification for the current milestone
 - Gate C: roadmap and docs updated with milestone status
+- Gate D: dual-link fallback behavior verified by test (preferred path + fallback path)
 
 ## 4. Risks and Mitigations
 
@@ -236,4 +263,5 @@ Acceptance:
   - Mitigation: digest-based pull and push caps
 - Risk: path flapping between direct/relay
   - Mitigation: cooldown window + success threshold in `LinkState`
-
+- Risk: false preference under asymmetric link quality
+  - Mitigation: keep policy explicit + configurable timeout budgets in dual-link send path
