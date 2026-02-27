@@ -58,11 +58,11 @@
 - [x] 实现 `gossip_sync_loop()` 定时广播 GossipSync
 - [x] 实现 `handle_gossip_message()` 处理入站 Gossip 消息
 
-### 2.2 Session 管理 [ ]
-- [ ] 创建 `src/control/session_manager.rs`
-- [ ] 使用 `Arc<DashMap<NodeId, Session>>` 管理所有会话
-- [ ] 实现 `broadcast()` 向所有节点发送消息
-- [ ] 实现 `get(node_id)` 获取特定节点会话
+### 2.2 Session 管理 [x]
+- [x] 创建 `src/control/session_manager.rs`
+- [x] 使用 `Arc<DashMap<NodeId, Session>>` 管理所有会话
+- [x] 实现 `broadcast()` 向所有节点发送消息
+- [x] 实现 `get(node_id)` 获取特定节点会话
 
 ### 2.3 节点发现 [ ]
 - [ ] 收到新 NodeRecord 时自动创建 Session 连接
