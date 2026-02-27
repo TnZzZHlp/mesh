@@ -1,7 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, Result};
-use tracing::debug;
 
 use crate::control::peer_manager::{PeerManager, RouteDecision};
 
