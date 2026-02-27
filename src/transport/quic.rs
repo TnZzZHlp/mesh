@@ -10,15 +10,17 @@ use tracing::warn;
 use crate::transport::channel::OutboundPacket;
 use crate::transport::crypto;
 
-pub struct QuicListener {
+#[derive(Debug)]
+pub struct QuicEndpoint {
     endpoint: Endpoint,
 }
 
-impl QuicListener {
+impl QuicEndpoint {
     pub fn bind(addr: SocketAddr) -> Result<Self> {
         let server_config = crypto::shared_quic_server_config()?;
-        let endpoint =
-            Endpoint::server(server_config, addr).context("failed to bind quic server")?;
+        let mut endpoint =
+            Endpoint::server(server_config, addr).context("failed to bind quic endpoint")?;
+        endpoint.set_default_client_config(crypto::shared_quic_client_config()?);
         Ok(Self { endpoint })
     }
 
@@ -31,52 +33,38 @@ impl QuicListener {
             .endpoint
             .accept()
             .await
-            .context("quic listener closed")?;
+            .context("quic endpoint closed")?;
         let conn = connecting.await.context("quic handshake failed")?;
+        Ok(QuicLink::from_connection(self.endpoint.clone(), conn))
+    }
+
+    pub async fn connect(&self, server_addr: SocketAddr) -> Result<QuicLink> {
+        let conn = self
+            .endpoint
+            .connect(server_addr, crypto::SHARED_SERVER_NAME)
+            .context("failed to start quic connect")?
+            .await
+            .context("quic handshake failed")?;
         Ok(QuicLink::from_connection(self.endpoint.clone(), conn))
     }
 }
 
 pub struct QuicLink {
-    _endpoint: Endpoint,
+    endpoint: Endpoint,
     conn: Connection,
 }
 
 impl QuicLink {
     pub fn from_connection(endpoint: Endpoint, conn: Connection) -> Self {
-        Self {
-            _endpoint: endpoint,
-            conn,
-        }
+        Self { endpoint, conn }
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self._endpoint.local_addr()
+        self.endpoint.local_addr()
     }
 
     pub fn remote_address(&self) -> SocketAddr {
         self.conn.remote_address()
-    }
-
-    pub fn client_endpoint(bind: SocketAddr) -> Result<Endpoint> {
-        let mut endpoint = Endpoint::client(bind).context("failed to bind quic client")?;
-        endpoint.set_default_client_config(crypto::shared_quic_client_config()?);
-        Ok(endpoint)
-    }
-
-    pub async fn connect(endpoint: Endpoint, server_addr: SocketAddr) -> Result<Self> {
-        let conn = endpoint
-            .connect(server_addr, crypto::SHARED_SERVER_NAME)
-            .context("failed to start quic connect")?
-            .await
-            .context("quic handshake failed")?;
-        Ok(Self::from_connection(endpoint, conn))
-    }
-
-    pub async fn dial(server_addr: SocketAddr) -> Result<Self> {
-        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let endpoint = Self::client_endpoint(bind)?;
-        Self::connect(endpoint, server_addr).await
     }
 
     pub fn spawn(
@@ -190,45 +178,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_quic_listener_bind() {
+    async fn test_quic_endpoint_bind() {
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let listener = QuicListener::bind(bind_addr);
+        let endpoint = QuicEndpoint::bind(bind_addr);
 
-        if let Err(ref e) = listener
+        if let Err(ref e) = endpoint
             && should_skip_quic_test(e)
         {
             eprintln!("跳过测试：UDP 绑定权限被拒绝");
             return;
         }
 
-        let listener = listener.expect("failed to bind quic listener");
-        let local_addr = listener.local_addr().expect("failed to get local addr");
+        let endpoint = endpoint.expect("failed to bind quic endpoint");
+        let local_addr = endpoint.local_addr().expect("failed to get local addr");
         assert!(local_addr.port() > 0);
     }
 
     #[tokio::test]
-    async fn test_quic_listener_accept_and_connect() {
+    async fn test_quic_endpoint_accept_and_connect() {
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let listener = match QuicListener::bind(bind_addr) {
-            Ok(l) => l,
+        let server = match QuicEndpoint::bind(bind_addr) {
+            Ok(e) => e,
             Err(e) => {
                 if should_skip_quic_test(&e) {
                     eprintln!("跳过测试：UDP 绑定权限被拒绝");
                     return;
                 }
-                panic!("failed to bind quic listener: {}", e);
+                panic!("failed to bind quic endpoint: {}", e);
             }
         };
 
-        let server_addr = listener.local_addr().expect("failed to get local addr");
-        let client_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let server_addr = server.local_addr().expect("failed to get local addr");
+        let client = QuicEndpoint::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .expect("failed to bind client endpoint");
 
-        let accept_task = tokio::spawn(async move { listener.accept().await });
-
-        let client_endpoint =
-            QuicLink::client_endpoint(client_bind).expect("failed to create client endpoint");
-        let connect_task =
-            tokio::spawn(async move { QuicLink::connect(client_endpoint, server_addr).await });
+        let accept_task = tokio::spawn(async move { server.accept().await });
+        let connect_task = tokio::spawn(async move { client.connect(server_addr).await });
 
         let server_link = accept_task
             .await
@@ -244,76 +229,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_quic_link_dial() {
+    async fn test_quic_endpoint_send_recv() {
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let listener = match QuicListener::bind(bind_addr) {
-            Ok(l) => l,
+        let server = match QuicEndpoint::bind(bind_addr) {
+            Ok(e) => e,
             Err(e) => {
                 if should_skip_quic_test(&e) {
                     eprintln!("跳过测试：UDP 绑定权限被拒绝");
                     return;
                 }
-                panic!("failed to bind quic listener: {}", e);
+                panic!("failed to bind quic endpoint: {}", e);
             }
         };
 
-        let server_addr = listener.local_addr().expect("failed to get local addr");
+        let server_addr = server.local_addr().expect("failed to get local addr");
+        let client = QuicEndpoint::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .expect("failed to bind client endpoint");
 
-        let accept_task = tokio::spawn(async move { listener.accept().await });
-        let dial_task = tokio::spawn(async move { QuicLink::dial(server_addr).await });
-
-        let server_link = accept_task
-            .await
-            .expect("accept task panicked")
-            .expect("accept failed");
-        let client_link = dial_task
-            .await
-            .expect("dial task panicked")
-            .expect("dial failed");
-
-        assert!(server_link.local_addr().is_ok());
-        assert!(client_link.local_addr().is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_quic_link_client_endpoint() {
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let endpoint = QuicLink::client_endpoint(bind_addr);
-
-        if let Err(ref e) = endpoint
-            && should_skip_quic_test(e)
-        {
-            eprintln!("跳过测试：UDP 绑定权限被拒绝");
-            return;
-        }
-
-        let endpoint = endpoint.expect("failed to create client endpoint");
-        let local_addr = endpoint.local_addr().expect("failed to get local addr");
-        assert!(local_addr.port() > 0);
-    }
-
-    #[tokio::test]
-    async fn test_quic_listener_send_recv() {
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let listener = match QuicListener::bind(bind_addr) {
-            Ok(l) => l,
-            Err(e) => {
-                if should_skip_quic_test(&e) {
-                    eprintln!("跳过测试：UDP 绑定权限被拒绝");
-                    return;
-                }
-                panic!("failed to bind quic listener: {}", e);
-            }
-        };
-
-        let server_addr = listener.local_addr().expect("failed to get local addr");
-        let client_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-
-        let accept_task = tokio::spawn(async move { listener.accept().await });
-        let client_endpoint =
-            QuicLink::client_endpoint(client_bind).expect("failed to create client endpoint");
-        let connect_task =
-            tokio::spawn(async move { QuicLink::connect(client_endpoint, server_addr).await });
+        let accept_task = tokio::spawn(async move { server.accept().await });
+        let connect_task = tokio::spawn(async move { client.connect(server_addr).await });
 
         let server_link = accept_task
             .await

@@ -14,7 +14,7 @@ use crate::proto::wire::{
     GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireMessage,
 };
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
-use crate::transport::quic::QuicLink;
+use crate::transport::quic::QuicEndpoint;
 
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
@@ -37,6 +37,7 @@ pub struct GossipWorker {
     pub sessions: Arc<SessionManager>,
     pub local_record: Arc<RwLock<NodeRecord>>,
     config: GossipConfig,
+    endpoint: Option<Arc<QuicEndpoint>>,
 }
 
 impl GossipWorker {
@@ -51,7 +52,12 @@ impl GossipWorker {
             sessions,
             local_record: Arc::new(RwLock::new(local_record)),
             config,
+            endpoint: None,
         }
+    }
+
+    pub fn set_endpoint(&mut self, endpoint: Arc<QuicEndpoint>) {
+        self.endpoint = Some(endpoint);
     }
 
     pub fn get_local_record(&self) -> NodeRecord {
@@ -72,6 +78,12 @@ impl GossipWorker {
             digests,
             push_hint: self.config.max_push_records as u16,
         }
+    }
+
+    pub fn build_new_node_push(record: &NodeRecord) -> WireMessage {
+        WireMessage::GossipPush(GossipPushWire::from(GossipPush {
+            records: vec![record.clone()],
+        }))
     }
 
     pub fn handle_sync(&self, remote_sync: &GossipSync) -> GossipPull {
@@ -139,6 +151,11 @@ impl GossipWorker {
             return;
         }
 
+        let Some(endpoint) = self.endpoint.clone() else {
+            error!(%node_id, "未设置 QuicEndpoint，无法连接新节点");
+            return;
+        };
+
         let sessions = self.sessions.clone();
         let worker = self.clone();
         let local_record = self.get_local_record();
@@ -155,10 +172,10 @@ impl GossipWorker {
                 return;
             };
 
-            let link = match QuicLink::dial(ep.addr).await {
+            let link = match endpoint.connect(ep.addr).await {
                 Ok(l) => l,
                 Err(e) => {
-                    error!(%node_id, error = %e, "拨号发现节点失败");
+                    error!(%node_id, error = %e, "连接发现节点失败");
                     return;
                 }
             };
