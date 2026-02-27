@@ -55,15 +55,11 @@ pub fn compute_pull(remote: &[GossipDigest], local: &[GossipDigest]) -> GossipPu
     GossipPull { want }
 }
 
-pub fn compute_missing_for_remote(
-    remote: &[GossipDigest],
-    local: &[GossipDigest],
-    local_node_id: NodeId,
-) -> Vec<NodeId> {
+pub fn compute_missing_for_remote(remote: &[GossipDigest], local: &[GossipDigest]) -> Vec<NodeId> {
     let remote_map = digest_map(remote);
     local
         .iter()
-        .filter(|d| d.node_id != local_node_id && !remote_map.contains_key(&d.node_id))
+        .filter(|d| !remote_map.contains_key(&d.node_id))
         .map(|d| d.node_id)
         .collect()
 }
@@ -147,14 +143,14 @@ mod tests {
             ts_ms: 1,
         }];
 
-        let missing = compute_missing_for_remote(&remote, &local, id(99));
+        let missing = compute_missing_for_remote(&remote, &local);
         assert_eq!(missing.len(), 2);
         assert!(missing.contains(&id(2)));
         assert!(missing.contains(&id(3)));
     }
 
     #[test]
-    fn missing_for_remote_excludes_local_node() {
+    fn missing_for_remote_includes_all_local_nodes() {
         let local = vec![
             GossipDigest {
                 node_id: id(1),
@@ -169,7 +165,9 @@ mod tests {
         ];
         let remote: Vec<GossipDigest> = vec![];
 
-        let missing = compute_missing_for_remote(&remote, &local, id(1));
-        assert_eq!(missing, vec![id(2)]);
+        let missing = compute_missing_for_remote(&remote, &local);
+        assert_eq!(missing.len(), 2);
+        assert!(missing.contains(&id(1)));
+        assert!(missing.contains(&id(2)));
     }
 }

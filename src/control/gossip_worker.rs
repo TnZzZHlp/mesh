@@ -107,22 +107,19 @@ impl GossipWorker {
     }
 
     pub fn handle_sync(&self, remote_sync: &GossipSync) -> (GossipPull, Vec<NodeId>) {
-        let local_node_id = self.local_record.read().unwrap().node_id;
         let local = self.peers.snapshot_digests();
         let pull = compute_pull(&remote_sync.digests, &local);
-        let missing_for_remote =
-            compute_missing_for_remote(&remote_sync.digests, &local, local_node_id);
+        let missing_for_remote = compute_missing_for_remote(&remote_sync.digests, &local);
         (pull, missing_for_remote)
     }
 
     pub fn build_push_from_pull(&self, pull: &GossipPull) -> GossipPush {
-        let local_node_id = self.local_record.read().unwrap().node_id;
         let want: HashSet<NodeId> = pull.want.iter().copied().collect();
         let records = self
             .peers
             .snapshot_records()
             .into_iter()
-            .filter(|record| want.contains(&record.node_id) && record.node_id != local_node_id)
+            .filter(|record| want.contains(&record.node_id))
             .take(self.config.max_push_records)
             .collect();
 
@@ -130,13 +127,12 @@ impl GossipWorker {
     }
 
     pub fn build_push_for_missing(&self, missing: &[NodeId]) -> GossipPush {
-        let local_node_id = self.local_record.read().unwrap().node_id;
         let want: HashSet<NodeId> = missing.iter().copied().collect();
         let records = self
             .peers
             .snapshot_records()
             .into_iter()
-            .filter(|record| want.contains(&record.node_id) && record.node_id != local_node_id)
+            .filter(|record| want.contains(&record.node_id))
             .take(self.config.max_push_records)
             .collect();
 
