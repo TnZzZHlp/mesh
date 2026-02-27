@@ -55,6 +55,10 @@ impl TunQueue {
     pub async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.inner.recv(buf).await
     }
+
+    pub async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.send(buf).await
+    }
 }
 
 fn validate_mtu(mtu: i32) -> Result<u16> {
@@ -179,5 +183,31 @@ mod tests {
         assert!(summary.contains("src=::1"));
         assert!(summary.contains("dst=fd00::2"));
         assert!(summary.contains("next_header=58"));
+    }
+
+    #[test]
+    fn tun_send_ipv4_packet() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+
+        let tun = TunQueue::open(
+            "tun_test0",
+            Ipv4Addr::new(10, 200, 0, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+            None,
+            1400,
+        )
+        .expect("failed to open tun (need root)");
+
+        rt.block_on(async {
+            let mut packet = [0u8; 64];
+            packet[0] = 0x45;
+            packet[9] = 1;
+            packet[12..16].copy_from_slice(&[10, 200, 0, 1]);
+            packet[16..20].copy_from_slice(&[10, 200, 0, 2]);
+
+            let n = tun.send(&packet).await.expect("send failed");
+            assert_eq!(n, 64);
+        });
     }
 }

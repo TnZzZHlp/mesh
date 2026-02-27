@@ -51,6 +51,20 @@ pub struct DualLinkRuntime {
 }
 
 impl DualLinkRuntime {
+    pub fn new(
+        quic_send_task: JoinHandle<()>,
+        quic_recv_task: JoinHandle<()>,
+        tcp_send_task: JoinHandle<()>,
+        tcp_recv_task: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            quic_send_task,
+            quic_recv_task,
+            tcp_send_task,
+            tcp_recv_task,
+        }
+    }
+
     pub fn abort_quic(&self) {
         self.quic_send_task.abort();
         self.quic_recv_task.abort();

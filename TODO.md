@@ -10,16 +10,16 @@
 - [x] 实现 `encode()` / `decode()` 使用 rkyv 序列化
 - [x] 添加单元测试
 
-### 1.2 Session 会话管理 [ ]
-- [ ] 创建 `src/control/session.rs`
-- [ ] 定义 `Session` struct 包含 node_id, send channel, recv channel
-- [ ] 实现 `Session::new()` 从 DualLinkTransport 创建
-- [ ] 实现 `Session::send()` / `Session::recv()`
-- [ ] 添加单元测试
+### 1.2 Session 会话管理 [x]
+- [x] 创建 `src/control/session.rs`
+- [x] 定义 `Session` struct 包含 node_id, send channel, recv channel
+- [x] 实现 `Session::new()` 从 DualLinkTransport 创建
+- [x] 实现 `Session::send()` / `Session::recv()`
+- [x] 添加单元测试
 
-### 1.3 TUN 设备增强 [ ]
-- [ ] 在 `src/tun/device.rs` 添加 `send(&self, buf: &[u8])` 方法
-- [ ] 测试 TUN 双向读写
+### 1.3 TUN 设备增强 [x]
+- [x] 在 `src/tun/device.rs` 添加 `send(&self, buf: &[u8])` 方法
+- [x] 测试 TUN 双向读写
 
 ### 1.4 QUIC 监听器 [ ]
 - [ ] 在 `src/transport/quic.rs` 添加 `QuicListener` struct
