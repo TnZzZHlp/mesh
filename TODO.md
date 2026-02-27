@@ -21,22 +21,22 @@
 - [x] 在 `src/tun/device.rs` 添加 `send(&self, buf: &[u8])` 方法
 - [x] 测试 TUN 双向读写
 
-### 1.4 QUIC 监听器 [ ]
-- [ ] 在 `src/transport/quic.rs` 添加 `QuicListener` struct
-- [ ] 实现 `QuicListener::bind(addr)` 创建服务端 endpoint
-- [ ] 实现 `QuicListener::accept()` 接受入站连接
-- [ ] 实现 `QuicLink::connect(endpoint, server_addr)` 主动连接
-- [ ] 添加集成测试
+### 1.4 QUIC 监听器 [x]
+- [x] 在 `src/transport/quic.rs` 添加 `QuicListener` struct
+- [x] 实现 `QuicListener::bind(addr)` 创建服务端 endpoint
+- [x] 实现 `QuicListener::accept()` 接受入站连接
+- [x] 实现 `QuicLink::connect(endpoint, server_addr)` 主动连接
+- [x] 添加集成测试
 
-### 1.5 重构 app.rs [ ]
-- [ ] 新增命令行参数: `--listen`, `--peer`, `--server`
-- [ ] 创建本地 `NodeRecord` 并签名
-- [ ] 初始化 `PeerManager` 并插入本地记录
-- [ ] 实现 `connect_to_peer()` 连接到已知节点
-- [ ] 实现 `accept_incoming()` 接受入站连接
-- [ ] 实现 `tun_to_transport()` 数据平面出站任务
-- [ ] 实现 `transport_to_tun()` 数据平面入站任务
-- [ ] 使用 `JoinSet` 管理所有任务
+### 1.5 重构 app.rs [x]
+- [x] 新增命令行参数: `--listen`, `--peer`, `--server`
+- [x] 创建本地 `NodeRecord` 并签名
+- [x] 初始化 `PeerManager` 并插入本地记录
+- [x] 实现 `connect_to_peer()` 连接到已知节点
+- [x] 实现 `accept_incoming()` 接受入站连接
+- [x] 实现 `tun_to_transport()` 数据平面出站任务
+- [x] 实现 `transport_to_tun()` 数据平面入站任务
+- [x] 使用 `JoinSet` 管理所有任务
 
 ### 1.6 阶段 1 测试 [ ]
 - [ ] 编译通过: `cargo build`
