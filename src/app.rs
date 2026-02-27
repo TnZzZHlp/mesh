@@ -7,7 +7,7 @@ use clap::Parser;
 use ed25519_dalek::SigningKey;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::control::gossip_worker::{
     GossipConfig, GossipWorker, gossip_sync_loop, spawn_session_loop,
@@ -237,7 +237,7 @@ async fn tun_to_transport(
 fn debug_packet_error(payload: &[u8], e: anyhow::Error) {
     // Only log if it's likely an interesting failure
     if payload.len() > 4 {
-        warn!(error = %e, "路由出站数据包失败");
+        debug!(error = %e, "路由出站数据包失败");
     }
 }
 
