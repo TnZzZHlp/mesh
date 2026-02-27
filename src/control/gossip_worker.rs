@@ -8,7 +8,9 @@ use tracing::{debug, error, info};
 use crate::control::peer_manager::{GossipApplyStats, PeerManager, UpdateResult};
 use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionManager};
-use crate::proto::gossip::{GossipPull, GossipPush, GossipSync, compute_pull};
+use crate::proto::gossip::{
+    GossipPull, GossipPush, GossipSync, compute_missing_for_remote, compute_pull,
+};
 use crate::proto::node_record::{NodeId, NodeRecord, TransportKind};
 use crate::proto::wire::{
     GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireMessage,
@@ -67,7 +69,10 @@ impl GossipWorker {
     pub fn add_observed_endpoint(&self, addr: std::net::SocketAddr) {
         let mut record = self.local_record.write().unwrap();
         if !record.has_endpoint(addr) {
-            record.add_endpoint(crate::proto::node_record::Endpoint::new_quic(addr));
+            let endpoint = crate::proto::node_record::Endpoint::new_quic(addr);
+            record.add_endpoint(endpoint.clone());
+            self.peers
+                .update_local_endpoints(record.node_id, endpoint.clone());
             info!(%addr, "从对端观察到新的外部地址，已添加到本地记录");
         }
     }
@@ -86,18 +91,37 @@ impl GossipWorker {
         }))
     }
 
-    pub fn handle_sync(&self, remote_sync: &GossipSync) -> GossipPull {
+    pub fn handle_sync(&self, remote_sync: &GossipSync) -> (GossipPull, Vec<NodeId>) {
+        let local_node_id = self.local_record.read().unwrap().node_id;
         let local = self.peers.snapshot_digests();
-        compute_pull(&remote_sync.digests, &local)
+        let pull = compute_pull(&remote_sync.digests, &local);
+        let missing_for_remote =
+            compute_missing_for_remote(&remote_sync.digests, &local, local_node_id);
+        (pull, missing_for_remote)
     }
 
     pub fn build_push_from_pull(&self, pull: &GossipPull) -> GossipPush {
+        let local_node_id = self.local_record.read().unwrap().node_id;
         let want: HashSet<NodeId> = pull.want.iter().copied().collect();
         let records = self
             .peers
             .snapshot_records()
             .into_iter()
-            .filter(|record| want.contains(&record.node_id))
+            .filter(|record| want.contains(&record.node_id) && record.node_id != local_node_id)
+            .take(self.config.max_push_records)
+            .collect();
+
+        GossipPush { records }
+    }
+
+    pub fn build_push_for_missing(&self, missing: &[NodeId]) -> GossipPush {
+        let local_node_id = self.local_record.read().unwrap().node_id;
+        let want: HashSet<NodeId> = missing.iter().copied().collect();
+        let records = self
+            .peers
+            .snapshot_records()
+            .into_iter()
+            .filter(|record| want.contains(&record.node_id) && record.node_id != local_node_id)
             .take(self.config.max_push_records)
             .collect();
 
@@ -110,8 +134,13 @@ impl GossipWorker {
         now_ms: u64,
         transport_tx: mpsc::Sender<Vec<u8>>,
     ) -> GossipApplyStats {
+        let local_node_id = self.local_record.read().unwrap().node_id;
         let mut stats = GossipApplyStats::default();
         for record in push.records {
+            if record.node_id == local_node_id {
+                stats.ignored += 1;
+                continue;
+            }
             let res = self.peers.upsert_record(record.clone(), now_ms);
             match res {
                 UpdateResult::Inserted => {
@@ -213,32 +242,41 @@ impl GossipWorker {
         msg: &WireMessage,
         now_ms: u64,
         transport_tx: mpsc::Sender<Vec<u8>>,
-    ) -> Option<WireMessage> {
+    ) -> Vec<WireMessage> {
         match msg {
             WireMessage::GossipSync(wire_sync) => {
                 let sync = GossipSync::from(wire_sync.clone());
-                let pull = self.handle_sync(&sync);
-                if pull.want.is_empty() {
-                    None
-                } else {
-                    Some(WireMessage::GossipPull(GossipPullWire::from(pull)))
+                let (pull, missing) = self.handle_sync(&sync);
+                let mut replies = Vec::new();
+
+                if !pull.want.is_empty() {
+                    replies.push(WireMessage::GossipPull(GossipPullWire::from(pull)));
                 }
+
+                if !missing.is_empty() {
+                    let push = self.build_push_for_missing(&missing);
+                    if !push.records.is_empty() {
+                        replies.push(WireMessage::GossipPush(GossipPushWire::from(push)));
+                    }
+                }
+
+                replies
             }
             WireMessage::GossipPull(wire_pull) => {
                 let pull = GossipPull::from(wire_pull.clone());
                 let push = self.build_push_from_pull(&pull);
                 if push.records.is_empty() {
-                    None
+                    vec![]
                 } else {
-                    Some(WireMessage::GossipPush(GossipPushWire::from(push)))
+                    vec![WireMessage::GossipPush(GossipPushWire::from(push))]
                 }
             }
             WireMessage::GossipPush(wire_push) => {
                 let push = GossipPush::from(wire_push.clone());
                 self.apply_push(push, now_ms, transport_tx);
-                None
+                vec![]
             }
-            _ => None,
+            _ => vec![],
         }
     }
 
@@ -295,9 +333,8 @@ pub fn spawn_session_loop(
                     worker.add_observed_endpoint(endpoint.addr);
                 }
                 _ => {
-                    if let Some(reply) =
-                        worker.handle_gossip_message(&msg, now_ms, transport_tx.clone())
-                    {
+                    let replies = worker.handle_gossip_message(&msg, now_ms, transport_tx.clone());
+                    for reply in replies {
                         let _ = session.send(&reply).await;
                     }
                 }
@@ -368,7 +405,7 @@ mod tests {
         remote_sync
             .digests
             .push(record(2, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 2)), 1, 1).digest());
-        let pull = worker.handle_sync(&remote_sync);
+        let (pull, _missing) = worker.handle_sync(&remote_sync);
         assert_eq!(pull.want.len(), 1);
     }
 
@@ -405,9 +442,13 @@ mod tests {
 
         let msg = WireMessage::GossipSync(GossipSyncWire::from(remote_sync));
         let (tx, _rx) = mpsc::channel(1);
-        let reply = worker.handle_gossip_message(&msg, 1, tx);
+        let replies = worker.handle_gossip_message(&msg, 1, tx);
 
-        assert!(matches!(reply, Some(WireMessage::GossipPull(_))));
+        assert!(
+            replies
+                .iter()
+                .any(|r| matches!(r, WireMessage::GossipPull(_)))
+        );
     }
 
     #[tokio::test]

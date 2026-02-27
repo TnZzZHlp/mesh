@@ -2,6 +2,8 @@ use std::net::IpAddr;
 
 use dashmap::DashMap;
 
+use tracing::info;
+
 use crate::proto::gossip::{GossipDigest, GossipPush, records_to_digests};
 use crate::proto::node_record::{Endpoint, NodeId, NodeRecord};
 use crate::transport::link_state::{LinkEvent, LinkPath, LinkState, Transition};
@@ -66,6 +68,14 @@ impl PeerManager {
                     return UpdateResult::IgnoredStale;
                 }
 
+                let hostname = record.hostname.as_deref().unwrap_or("-");
+                let endpoints: Vec<_> = record
+                    .endpoints
+                    .iter()
+                    .map(|e| e.addr.to_string())
+                    .collect();
+                info!(node_id = %record.node_id, hostname, endpoints = ?endpoints, "peer record updated");
+
                 let old_ip = existing.node_record.virtual_ip;
                 existing.node_record = record.clone();
                 existing.last_seen_ms = now_ms;
@@ -79,6 +89,14 @@ impl PeerManager {
                 UpdateResult::Updated
             }
             None => {
+                let hostname = record.hostname.as_deref().unwrap_or("-");
+                let endpoints: Vec<_> = record
+                    .endpoints
+                    .iter()
+                    .map(|e| e.addr.to_string())
+                    .collect();
+                info!(node_id = %record.node_id, hostname, endpoints = ?endpoints, "new peer discovered");
+
                 let node_id = record.node_id;
                 self.by_virtual_ip.insert(record.virtual_ip, node_id);
                 self.by_node.insert(
@@ -138,6 +156,12 @@ impl PeerManager {
     pub fn snapshot_digests(&self) -> Vec<GossipDigest> {
         let records = self.snapshot_records();
         records_to_digests(&records)
+    }
+
+    pub fn update_local_endpoints(&self, node_id: NodeId, endpoint: Endpoint) {
+        if let Some(mut state) = self.by_node.get_mut(&node_id) {
+            state.node_record.add_endpoint(endpoint);
+        }
     }
 }
 

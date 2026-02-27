@@ -55,6 +55,19 @@ pub fn compute_pull(remote: &[GossipDigest], local: &[GossipDigest]) -> GossipPu
     GossipPull { want }
 }
 
+pub fn compute_missing_for_remote(
+    remote: &[GossipDigest],
+    local: &[GossipDigest],
+    local_node_id: NodeId,
+) -> Vec<NodeId> {
+    let remote_map = digest_map(remote);
+    local
+        .iter()
+        .filter(|d| d.node_id != local_node_id && !remote_map.contains_key(&d.node_id))
+        .map(|d| d.node_id)
+        .collect()
+}
+
 fn digest_map(digests: &[GossipDigest]) -> HashMap<NodeId, GossipDigest> {
     let mut map = HashMap::with_capacity(digests.len());
     for digest in digests {
@@ -107,5 +120,56 @@ mod tests {
 
         let pull = compute_pull(&remote, &local);
         assert_eq!(pull.want, vec![id(1), id(3)]);
+    }
+
+    #[test]
+    fn missing_for_remote_detects_absent_nodes() {
+        let local = vec![
+            GossipDigest {
+                node_id: id(1),
+                epoch: 1,
+                ts_ms: 1,
+            },
+            GossipDigest {
+                node_id: id(2),
+                epoch: 1,
+                ts_ms: 1,
+            },
+            GossipDigest {
+                node_id: id(3),
+                epoch: 1,
+                ts_ms: 1,
+            },
+        ];
+        let remote = vec![GossipDigest {
+            node_id: id(1),
+            epoch: 1,
+            ts_ms: 1,
+        }];
+
+        let missing = compute_missing_for_remote(&remote, &local, id(99));
+        assert_eq!(missing.len(), 2);
+        assert!(missing.contains(&id(2)));
+        assert!(missing.contains(&id(3)));
+    }
+
+    #[test]
+    fn missing_for_remote_excludes_local_node() {
+        let local = vec![
+            GossipDigest {
+                node_id: id(1),
+                epoch: 1,
+                ts_ms: 1,
+            },
+            GossipDigest {
+                node_id: id(2),
+                epoch: 1,
+                ts_ms: 1,
+            },
+        ];
+        let remote: Vec<GossipDigest> = vec![];
+
+        let missing = compute_missing_for_remote(&remote, &local, id(1));
+        assert_eq!(missing, vec![id(2)]);
     }
 }
