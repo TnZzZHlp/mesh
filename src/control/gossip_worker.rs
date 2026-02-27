@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::RwLock;
 
+use ed25519_dalek::SigningKey;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::control::peer_manager::{GossipApplyStats, PeerManager, UpdateResult};
 use crate::control::session::Session;
@@ -38,6 +39,7 @@ pub struct GossipWorker {
     pub peers: Arc<PeerManager>,
     pub sessions: Arc<SessionManager>,
     pub local_record: Arc<RwLock<NodeRecord>>,
+    local_signing_key: Arc<SigningKey>,
     config: GossipConfig,
     endpoint: Option<Arc<QuicEndpoint>>,
 }
@@ -47,12 +49,14 @@ impl GossipWorker {
         peers: Arc<PeerManager>,
         sessions: Arc<SessionManager>,
         local_record: NodeRecord,
+        local_signing_key: Arc<SigningKey>,
         config: GossipConfig,
     ) -> Self {
         Self {
             peers,
             sessions,
             local_record: Arc::new(RwLock::new(local_record)),
+            local_signing_key,
             config,
             endpoint: None,
         }
@@ -71,8 +75,19 @@ impl GossipWorker {
         if !record.has_endpoint(addr) {
             let endpoint = crate::proto::node_record::Endpoint::new_quic(addr);
             record.add_endpoint(endpoint.clone());
-            self.peers
-                .update_local_endpoints(record.node_id, endpoint.clone());
+
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            record.ts_ms = now_ms.max(record.ts_ms.saturating_add(1));
+
+            if let Err(e) = record.sign(self.local_signing_key.as_ref()) {
+                error!(error = %e, %addr, "重签本地节点记录失败，忽略 observed endpoint");
+                return;
+            }
+
+            let _ = self.peers.upsert_record(record.clone(), now_ms);
             info!(%addr, "从对端观察到新的外部地址，已添加到本地记录");
         }
     }
@@ -165,6 +180,9 @@ impl GossipWorker {
                         "更新节点记录"
                     );
                     stats.updated += 1;
+                    if !self.sessions.contains(&record.node_id) {
+                        self.maybe_connect_new_peer(record, transport_tx.clone());
+                    }
                 }
                 UpdateResult::IgnoredStale => stats.ignored += 1,
                 UpdateResult::RejectedInvalidSignature => stats.rejected += 1,
@@ -192,21 +210,34 @@ impl GossipWorker {
         tokio::spawn(async move {
             info!(%node_id, "尝试连接新发现的节点");
 
-            let ep = record
+            let quic_endpoints: Vec<_> = record
                 .endpoints
                 .iter()
-                .find(|e| matches!(e.transport, TransportKind::Quic));
-            let Some(ep) = ep else {
+                .filter(|e| matches!(e.transport, TransportKind::Quic))
+                .map(|e| e.addr)
+                .collect();
+
+            if quic_endpoints.is_empty() {
                 error!(%node_id, "未找到发现节点的 QUIC 端点");
                 return;
-            };
+            }
 
-            let link = match endpoint.connect(ep.addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    error!(%node_id, error = %e, "连接发现节点失败");
-                    return;
+            let mut maybe_link = None;
+            for candidate in quic_endpoints {
+                match endpoint.connect(candidate).await {
+                    Ok(link) => {
+                        maybe_link = Some(link);
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(%node_id, %candidate, error = %e, "连接发现节点失败，尝试下一个端点");
+                    }
                 }
+            }
+
+            let Some(link) = maybe_link else {
+                error!(%node_id, "连接发现节点失败：全部端点均不可达");
+                return;
             };
 
             let (transport, runtime) = DualLinkTransport::with_quic_only(
@@ -393,13 +424,23 @@ mod tests {
         r
     }
 
+    fn local_signing_key(seed: u8) -> Arc<SigningKey> {
+        Arc::new(SigningKey::from_bytes(&[seed; 32]))
+    }
+
     #[test]
     fn gossip_pull_requests_unknown_records() {
         let peers = Arc::new(PeerManager::new());
         let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
         let local = local_record(0, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)));
         peers.upsert_record(record(1, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)), 1, 1), 1);
-        let worker = GossipWorker::new(peers, sessions, local, GossipConfig::default());
+        let worker = GossipWorker::new(
+            peers,
+            sessions,
+            local,
+            local_signing_key(0),
+            GossipConfig::default(),
+        );
 
         let mut remote_sync = worker.build_sync();
         remote_sync
@@ -414,7 +455,13 @@ mod tests {
         let peers = Arc::new(PeerManager::new());
         let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
         let local = local_record(0, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)));
-        let worker = GossipWorker::new(peers.clone(), sessions, local, GossipConfig::default());
+        let worker = GossipWorker::new(
+            peers.clone(),
+            sessions,
+            local,
+            local_signing_key(0),
+            GossipConfig::default(),
+        );
         let push = GossipPush {
             records: vec![record(3, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 3)), 1, 1)],
         };
@@ -433,7 +480,13 @@ mod tests {
         let peers = Arc::new(PeerManager::new());
         let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
         let local = local_record(0, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)));
-        let worker = GossipWorker::new(peers, sessions, local, GossipConfig::default());
+        let worker = GossipWorker::new(
+            peers,
+            sessions,
+            local,
+            local_signing_key(0),
+            GossipConfig::default(),
+        );
 
         let mut remote_sync = worker.build_sync();
         remote_sync
@@ -456,7 +509,13 @@ mod tests {
         let peers = Arc::new(PeerManager::new());
         let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
         let local = local_record(0, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)));
-        let worker = GossipWorker::new(peers, sessions, local, GossipConfig::default());
+        let worker = GossipWorker::new(
+            peers,
+            sessions,
+            local,
+            local_signing_key(0),
+            GossipConfig::default(),
+        );
         let (tx, mut rx) = tokio::sync::broadcast::channel(1);
 
         let handle = tokio::spawn(gossip_sync_loop(
@@ -469,5 +528,36 @@ mod tests {
         assert!(matches!(msg, WireMessage::GossipSync(_)));
 
         handle.abort();
+    }
+
+    #[test]
+    fn add_observed_endpoint_resigns_local_record_and_updates_peer_store() {
+        let peers = Arc::new(PeerManager::new());
+        let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
+        let local_vip = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1));
+        let local = local_record(0, local_vip);
+        let initial_ts = local.ts_ms;
+        let local_id = local.node_id;
+        let _ = peers.upsert_record(local.clone(), initial_ts);
+
+        let worker = GossipWorker::new(
+            peers.clone(),
+            sessions,
+            local,
+            local_signing_key(0),
+            GossipConfig::default(),
+        );
+
+        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 41000));
+        worker.add_observed_endpoint(observed);
+
+        let updated_local = worker.get_local_record();
+        assert_eq!(updated_local.node_id, local_id);
+        assert!(updated_local.has_endpoint(observed));
+        assert!(updated_local.ts_ms > initial_ts);
+        updated_local.verify().unwrap();
+
+        let route = peers.resolve_dst(local_vip).unwrap();
+        assert!(route.endpoints.iter().any(|e| e.addr == observed));
     }
 }

@@ -141,6 +141,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         peer_manager.clone(),
         session_manager.clone(),
         local_record.clone(),
+        Arc::new(signing_key),
         GossipConfig::default(),
     );
 
@@ -343,16 +344,19 @@ async fn handle_incoming_link(
 
     match session.recv().await {
         Ok((_path, WireMessage::NodeRecord(wire))) => {
-            let mut record = NodeRecord::from(wire);
+            let record = NodeRecord::from(wire);
             let node_id = record.node_id;
-
-            record.add_endpoint(Endpoint::new_quic(remote_addr));
 
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64;
             let result = worker.peers.upsert_record(record.clone(), now_ms);
+
+            if matches!(result, UpdateResult::RejectedInvalidSignature) {
+                warn!(%node_id, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
+                return;
+            }
 
             if matches!(result, UpdateResult::Inserted) {
                 info!(%node_id, "发现新节点，广播到网络");
@@ -371,19 +375,22 @@ async fn handle_incoming_link(
                 observed_addr,
             },
         )) => {
-            let mut record = NodeRecord::from(wire);
+            let record = NodeRecord::from(wire);
             let node_id = record.node_id;
-
-            record.add_endpoint(Endpoint::new_quic(remote_addr));
-
-            let observed: Endpoint = observed_addr.into();
-            worker.add_observed_endpoint(observed.addr);
 
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64;
             let result = worker.peers.upsert_record(record.clone(), now_ms);
+
+            if matches!(result, UpdateResult::RejectedInvalidSignature) {
+                warn!(%node_id, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
+                return;
+            }
+
+            let observed: Endpoint = observed_addr.into();
+            worker.add_observed_endpoint(observed.addr);
 
             if matches!(result, UpdateResult::Inserted) {
                 info!(%node_id, "发现新节点，广播到网络");
@@ -441,16 +448,19 @@ async fn connect_to_peer(
 
     match session.recv().await {
         Ok((_path, WireMessage::NodeRecord(wire))) => {
-            let mut record = NodeRecord::from(wire);
+            let record = NodeRecord::from(wire);
             let node_id = record.node_id;
-
-            record.add_endpoint(Endpoint::new_quic(remote_addr));
 
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64;
             let result = worker.peers.upsert_record(record.clone(), now_ms);
+
+            if matches!(result, UpdateResult::RejectedInvalidSignature) {
+                warn!(%node_id, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
+                return Ok(());
+            }
 
             if matches!(result, UpdateResult::Inserted) {
                 info!(%node_id, "发现新节点，广播到网络");
@@ -469,19 +479,22 @@ async fn connect_to_peer(
                 observed_addr,
             },
         )) => {
-            let mut record = NodeRecord::from(wire);
+            let record = NodeRecord::from(wire);
             let node_id = record.node_id;
-
-            record.add_endpoint(Endpoint::new_quic(remote_addr));
-
-            let observed: Endpoint = observed_addr.into();
-            worker.add_observed_endpoint(observed.addr);
 
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64;
             let result = worker.peers.upsert_record(record.clone(), now_ms);
+
+            if matches!(result, UpdateResult::RejectedInvalidSignature) {
+                warn!(%node_id, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
+                return Ok(());
+            }
+
+            let observed: Endpoint = observed_addr.into();
+            worker.add_observed_endpoint(observed.addr);
 
             if matches!(result, UpdateResult::Inserted) {
                 info!(%node_id, "发现新节点，广播到网络");
