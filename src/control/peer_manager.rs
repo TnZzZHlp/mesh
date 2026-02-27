@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
 use dashmap::DashMap;
-
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::proto::gossip::{GossipDigest, GossipPush, records_to_digests};
@@ -44,6 +44,15 @@ pub struct GossipApplyStats {
     pub updated: usize,
     pub ignored: usize,
     pub rejected: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub node_id: String,
+    pub virtual_ip: String,
+    pub hostname: Option<String>,
+    pub endpoints: Vec<String>,
+    pub health: String,
 }
 
 #[derive(Debug, Default)]
@@ -162,6 +171,31 @@ impl PeerManager {
         if let Some(mut state) = self.by_node.get_mut(&node_id) {
             state.node_record.add_endpoint(endpoint);
         }
+    }
+
+    pub fn list_peers(&self) -> Vec<PeerInfo> {
+        self.by_node
+            .iter()
+            .map(|entry| {
+                let state = entry.value();
+                PeerInfo {
+                    node_id: format!("{:.16}", entry.key()),
+                    virtual_ip: state.node_record.virtual_ip.to_string(),
+                    hostname: state.node_record.hostname.clone(),
+                    endpoints: state
+                        .node_record
+                        .endpoints
+                        .iter()
+                        .map(|e| e.addr.to_string())
+                        .collect(),
+                    health: match state.health {
+                        PeerHealth::Alive => "alive".to_string(),
+                        PeerHealth::Suspect => "suspect".to_string(),
+                        PeerHealth::Dead => "dead".to_string(),
+                    },
+                }
+            })
+            .collect()
     }
 }
 

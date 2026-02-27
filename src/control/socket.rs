@@ -1,0 +1,138 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tracing::{error, info, warn};
+
+use super::peer_manager::{PeerInfo, PeerManager};
+
+const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ControlRequest {
+    ListPeers,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ControlResponse {
+    PeersList(Vec<PeerInfo>),
+    Error(String),
+}
+
+pub async fn run_server(socket_path: &Path, peer_manager: Arc<PeerManager>) -> Result<()> {
+    if socket_path.exists() {
+        warn!(path = ?socket_path, "removing existing socket file");
+        std::fs::remove_file(socket_path)?;
+    }
+
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("failed to bind control socket at {:?}", socket_path))?;
+
+    info!(path = ?socket_path, "control socket server started");
+
+    loop {
+        match listener.accept().await {
+            Ok((stream, _addr)) => {
+                let pm = peer_manager.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_client(stream, pm).await {
+                        error!(error = %e, "control socket client error");
+                    }
+                });
+            }
+            Err(e) => {
+                error!(error = %e, "failed to accept control socket connection");
+            }
+        }
+    }
+}
+
+async fn handle_client(mut stream: UnixStream, peer_manager: Arc<PeerManager>) -> Result<()> {
+    let mut buf = vec![0u8; MAX_FRAME_SIZE];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .context("failed to read from control socket")?;
+
+    if n == 0 {
+        return Ok(());
+    }
+
+    let request: ControlRequest =
+        bincode::deserialize(&buf[..n]).context("failed to deserialize control request")?;
+
+    let response = match request {
+        ControlRequest::ListPeers => {
+            let peers = peer_manager.list_peers();
+            ControlResponse::PeersList(peers)
+        }
+    };
+
+    let encoded = bincode::serialize(&response).context("failed to serialize response")?;
+    stream
+        .write_all(&encoded)
+        .await
+        .context("failed to write response")?;
+
+    Ok(())
+}
+
+pub async fn list_peers_client(socket_path: &Path) -> Result<Vec<PeerInfo>> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .with_context(|| format!("failed to connect to control socket at {:?}", socket_path))?;
+
+    let request = ControlRequest::ListPeers;
+    let encoded = bincode::serialize(&request).context("failed to serialize control request")?;
+    stream
+        .write_all(&encoded)
+        .await
+        .context("failed to send request")?;
+
+    let mut buf = vec![0u8; MAX_FRAME_SIZE];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .context("failed to read response")?;
+
+    if n == 0 {
+        anyhow::bail!("control socket returned empty response");
+    }
+
+    let response: ControlResponse =
+        bincode::deserialize(&buf[..n]).context("failed to deserialize response")?;
+
+    match response {
+        ControlResponse::PeersList(peers) => Ok(peers),
+        ControlResponse::Error(msg) => anyhow::bail!("server error: {}", msg),
+    }
+}
+
+pub fn print_peers_table(peers: &[PeerInfo]) {
+    if peers.is_empty() {
+        println!("No peers connected.");
+        return;
+    }
+
+    println!(
+        "{:<16} {:<15} {:<12} {:<8} ENDPOINTS",
+        "NODE ID", "VIRTUAL IP", "HOSTNAME", "HEALTH"
+    );
+    println!("{}", "-".repeat(80));
+
+    for peer in peers {
+        let hostname = peer.hostname.as_deref().unwrap_or("-");
+        let endpoints = if peer.endpoints.is_empty() {
+            "-".to_string()
+        } else {
+            peer.endpoints.join(", ")
+        };
+        println!(
+            "{:<16} {:<15} {:<12} {:<8} {}",
+            peer.node_id, peer.virtual_ip, hostname, peer.health, endpoints
+        );
+    }
+}

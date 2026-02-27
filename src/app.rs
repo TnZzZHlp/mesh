@@ -1,9 +1,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
@@ -15,6 +16,7 @@ use crate::control::gossip_worker::{
 use crate::control::peer_manager::{PeerManager, UpdateResult};
 use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionManager};
+use crate::control::socket::{self, print_peers_table};
 use crate::core::router::Router;
 use crate::proto::gossip::GossipPush;
 use crate::proto::node_record::{Endpoint, NatType, NodeId, NodeRecord, TransportKind};
@@ -25,7 +27,19 @@ use crate::tun::device::{Ipv6Config, TunQueue};
 
 #[derive(Debug, Parser)]
 #[command(author, version, about = "Mesh P2P Network")]
-pub struct Args {
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    Daemon(DaemonArgs),
+    Peers(PeersArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
     #[arg(long, default_value = "mesh0")]
     pub name: String,
 
@@ -61,13 +75,35 @@ pub struct Args {
 
     #[arg(short = 'v')]
     pub verbose: bool,
+
+    #[arg(long, default_value = "/var/run/mesh.sock")]
+    pub socket_path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct PeersArgs {
+    #[arg(long, default_value = "/var/run/mesh.sock")]
+    pub socket: PathBuf,
 }
 
 fn get_hostname() -> Option<String> {
     hostname::get().ok().and_then(|h| h.into_string().ok())
 }
 
-pub async fn run(args: Args) -> Result<()> {
+pub async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Daemon(args) => run_daemon(args).await,
+        Command::Peers(args) => run_peers(args).await,
+    }
+}
+
+async fn run_peers(args: PeersArgs) -> Result<()> {
+    let peers = socket::list_peers_client(&args.socket).await?;
+    print_peers_table(&peers);
+    Ok(())
+}
+
+async fn run_daemon(args: DaemonArgs) -> Result<()> {
     if args.queues == 0 {
         anyhow::bail!("queues must be >= 1");
     }
@@ -119,6 +155,14 @@ pub async fn run(args: Args) -> Result<()> {
         %local_addr,
         "本地节点初始化完成"
     );
+
+    let socket_path = args.socket_path.clone();
+    let pm = peer_manager.clone();
+    tokio::spawn(async move {
+        if let Err(e) = socket::run_server(&socket_path, pm).await {
+            error!(error = %e, "control socket server failed");
+        }
+    });
 
     let opened = open_tun_queues(&args)?;
     let opened_arc: Vec<_> = opened.into_iter().map(Arc::new).collect();
@@ -201,7 +245,7 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn open_tun_queues(args: &Args) -> Result<Vec<TunQueue>> {
+fn open_tun_queues(args: &DaemonArgs) -> Result<Vec<TunQueue>> {
     if args.ipv6.is_some() && args.ipv6_prefix_len > 128 {
         anyhow::bail!("ipv6-prefix-len must be <= 128");
     }

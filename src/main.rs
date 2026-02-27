@@ -2,23 +2,22 @@ use anyhow::Result;
 use clap::Parser;
 use tracing::Level;
 
-use mesh::app::{Args, run};
+use mesh::app::{Cli, run};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
-    let level = if args.verbose {
-        Level::DEBUG
-    } else {
-        Level::INFO
+    let cli = Cli::parse();
+    let verbose = match &cli.command {
+        mesh::app::Command::Daemon(args) => args.verbose,
+        mesh::app::Command::Peers(_) => false,
     };
+    let level = if verbose { Level::DEBUG } else { Level::INFO };
 
     tracing_subscriber::fmt()
         .with_max_level(level)
         .with_target(false)
-        .with_thread_ids(true)
         .compact()
         .init();
 
-    run(args).await
+    run(cli).await
 }
