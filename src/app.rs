@@ -65,6 +65,10 @@ pub struct Args {
     /// Act as a server
     #[arg(long)]
     pub server: bool,
+
+    /// Enable debug level logging
+    #[arg(short = 'v')]
+    pub verbose: bool,
 }
 
 pub async fn run(args: Args) -> Result<()> {
