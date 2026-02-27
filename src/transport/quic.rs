@@ -54,6 +54,10 @@ impl QuicLink {
         self._endpoint.local_addr()
     }
 
+    pub fn remote_address(&self) -> SocketAddr {
+        self.conn.remote_address()
+    }
+
     pub fn client_endpoint(bind: SocketAddr) -> Result<Endpoint> {
         let mut endpoint = Endpoint::client(bind).context("failed to bind quic client")?;
         endpoint.set_default_client_config(crypto::shared_quic_client_config()?);

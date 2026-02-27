@@ -62,6 +62,10 @@ pub struct Args {
     #[arg(long)]
     pub peer: Option<SocketAddr>,
 
+    /// External address to advertise to peers (e.g. 192.168.1.5:11000)
+    #[arg(long)]
+    pub advertise_addr: Option<SocketAddr>,
+
     /// Act as a server
     #[arg(long)]
     pub server: bool,
@@ -82,9 +86,9 @@ pub async fn run(args: Args) -> Result<()> {
     let signing_key = SigningKey::from_bytes(&bytes);
 
     let mut endpoints = Vec::new();
-    if let Some(listen_addr) = args.listen {
+    if let Some(advertise) = args.advertise_addr {
         endpoints.push(Endpoint {
-            addr: listen_addr,
+            addr: advertise,
             transport: TransportKind::Quic,
             nat: NatType::Unknown,
         });
@@ -277,6 +281,7 @@ async fn accept_incoming(
             link,
             worker.clone(),
             transport_tx.clone(),
+            true,
         ));
     }
 }
@@ -290,7 +295,7 @@ async fn connect_initial_peer(
     let link = QuicLink::dial(peer_addr).await?;
     info!(%peer_addr, "已连接初始节点");
 
-    spawn_anonymous_session_loop(link, worker, transport_tx).await;
+    spawn_anonymous_session_loop(link, worker, transport_tx, false).await;
     Ok(())
 }
 
@@ -298,7 +303,9 @@ async fn spawn_anonymous_session_loop(
     link: QuicLink,
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
+    is_incoming: bool,
 ) {
+    let remote_addr = link.remote_address();
     let (transport, runtime) = DualLinkTransport::with_quic_only(
         link,
         SelectionPolicy::PreferQuic,
@@ -306,17 +313,28 @@ async fn spawn_anonymous_session_loop(
         1024,
     );
 
-    // NodeId is unknown initially
     let session = Session::new(NodeId([0; 32]), transport, runtime);
 
-    // Identify ourselves immediately
-    let _ = session
-        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
-            &worker.local_record,
-        )))
-        .await;
+    let local_record = worker.get_local_record();
+    let observed_wire = crate::proto::wire::WireEndpoint::from(
+        &crate::proto::node_record::Endpoint::new_quic(remote_addr),
+    );
 
-    // Wait for their NodeRecord to identify them
+    if is_incoming {
+        let _ = session
+            .send(&WireMessage::NodeRecordWithObserved {
+                record: NodeRecordWire::from(&local_record),
+                observed_addr: observed_wire,
+            })
+            .await;
+    } else {
+        let _ = session
+            .send(&WireMessage::NodeRecord(NodeRecordWire::from(
+                &local_record,
+            )))
+            .await;
+    }
+
     match session.recv().await {
         Ok((_path, WireMessage::NodeRecord(wire))) => {
             let record = NodeRecord::from(wire);
@@ -328,7 +346,6 @@ async fn spawn_anonymous_session_loop(
                 .as_millis() as u64;
             worker.peers.upsert_record(record, now_ms);
 
-            // Create a session with the correct NodeId
             let actual_session = Session {
                 node_id,
                 transport: session.transport.clone(),
@@ -344,7 +361,44 @@ async fn spawn_anonymous_session_loop(
                 },
             );
 
-            info!(%node_id, "会话已识别并注册");
+            info!(%node_id, observed_by = %remote_addr, "会话已识别并注册");
+            spawn_session_loop(actual_session, worker, transport_tx);
+        }
+        Ok((
+            _path,
+            WireMessage::NodeRecordWithObserved {
+                record: wire,
+                observed_addr,
+            },
+        )) => {
+            let record = NodeRecord::from(wire);
+            let node_id = record.node_id;
+
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            worker.peers.upsert_record(record, now_ms);
+
+            let endpoint: crate::proto::node_record::Endpoint = observed_addr.into();
+            worker.add_observed_endpoint(endpoint.addr);
+
+            let actual_session = Session {
+                node_id,
+                transport: session.transport.clone(),
+                _runtime: session._runtime.clone(),
+            };
+
+            let (data_tx, _data_rx) = mpsc::channel(1024);
+            worker.sessions.insert(
+                node_id,
+                SessionHandle {
+                    session: actual_session.clone(),
+                    data_tx,
+                },
+            );
+
+            info!(%node_id, observed_addr = %endpoint.addr, "会话已识别并注册（获知外部地址）");
             spawn_session_loop(actual_session, worker, transport_tx);
         }
         Ok(_) => {

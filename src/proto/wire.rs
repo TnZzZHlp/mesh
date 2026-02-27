@@ -57,6 +57,10 @@ pub struct GossipPushWire {
 pub enum WireMessage {
     Data(Vec<u8>),
     NodeRecord(NodeRecordWire),
+    NodeRecordWithObserved {
+        record: NodeRecordWire,
+        observed_addr: WireEndpoint,
+    },
     GossipSync(GossipSyncWire),
     GossipPull(GossipPullWire),
     GossipPush(GossipPushWire),

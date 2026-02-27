@@ -69,6 +69,16 @@ pub struct Endpoint {
     pub nat: NatType,
 }
 
+impl Endpoint {
+    pub fn new_quic(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            transport: TransportKind::Quic,
+            nat: NatType::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Archive, RkyvSerialize, RkyvDeserialize)]
 enum CanonicalIpAddr {
     V4([u8; 4]),
@@ -199,6 +209,16 @@ impl NodeRecord {
             node_id: self.node_id,
             epoch: self.epoch,
             ts_ms: self.ts_ms,
+        }
+    }
+
+    pub fn has_endpoint(&self, addr: SocketAddr) -> bool {
+        self.endpoints.iter().any(|e| e.addr == addr)
+    }
+
+    pub fn add_endpoint(&mut self, endpoint: Endpoint) {
+        if !self.has_endpoint(endpoint.addr) {
+            self.endpoints.push(endpoint);
         }
     }
 

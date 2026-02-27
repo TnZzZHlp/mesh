@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::RwLock;
 
 use tokio::sync::mpsc;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use crate::control::peer_manager::{GossipApplyStats, PeerManager, UpdateResult};
 use crate::control::session::Session;
@@ -34,7 +35,7 @@ impl Default for GossipConfig {
 pub struct GossipWorker {
     pub peers: Arc<PeerManager>,
     pub sessions: Arc<SessionManager>,
-    pub local_record: NodeRecord,
+    pub local_record: Arc<RwLock<NodeRecord>>,
     config: GossipConfig,
 }
 
@@ -48,8 +49,20 @@ impl GossipWorker {
         Self {
             peers,
             sessions,
-            local_record,
+            local_record: Arc::new(RwLock::new(local_record)),
             config,
+        }
+    }
+
+    pub fn get_local_record(&self) -> NodeRecord {
+        self.local_record.read().unwrap().clone()
+    }
+
+    pub fn add_observed_endpoint(&self, addr: std::net::SocketAddr) {
+        let mut record = self.local_record.write().unwrap();
+        if !record.has_endpoint(addr) {
+            record.add_endpoint(crate::proto::node_record::Endpoint::new_quic(addr));
+            info!(%addr, "从对端观察到新的外部地址，已添加到本地记录");
         }
     }
 
@@ -90,10 +103,28 @@ impl GossipWorker {
             let res = self.peers.upsert_record(record.clone(), now_ms);
             match res {
                 UpdateResult::Inserted => {
+                    debug!(
+                        node_id = %record.node_id,
+                        virtual_ip = %record.virtual_ip,
+                        endpoints = ?record.endpoints,
+                        epoch = record.epoch,
+                        ts_ms = record.ts_ms,
+                        "收到新节点记录"
+                    );
                     stats.inserted += 1;
                     self.maybe_connect_new_peer(record, transport_tx.clone());
                 }
-                UpdateResult::Updated => stats.updated += 1,
+                UpdateResult::Updated => {
+                    debug!(
+                        node_id = %record.node_id,
+                        virtual_ip = %record.virtual_ip,
+                        endpoints = ?record.endpoints,
+                        epoch = record.epoch,
+                        ts_ms = record.ts_ms,
+                        "更新节点记录"
+                    );
+                    stats.updated += 1;
+                }
                 UpdateResult::IgnoredStale => stats.ignored += 1,
                 UpdateResult::RejectedInvalidSignature => stats.rejected += 1,
             }
@@ -103,13 +134,14 @@ impl GossipWorker {
 
     pub fn maybe_connect_new_peer(&self, record: NodeRecord, transport_tx: mpsc::Sender<Vec<u8>>) {
         let node_id = record.node_id;
-        if self.sessions.contains(&node_id) || node_id == self.local_record.node_id {
+        let local_node_id = self.local_record.read().unwrap().node_id;
+        if self.sessions.contains(&node_id) || node_id == local_node_id {
             return;
         }
 
         let sessions = self.sessions.clone();
         let worker = self.clone();
-        let local_record = self.local_record.clone();
+        let local_record = self.get_local_record();
 
         tokio::spawn(async move {
             info!(%node_id, "尝试连接新发现的节点");
@@ -139,7 +171,6 @@ impl GossipWorker {
             );
             let session = Session::new(node_id, transport, runtime);
 
-            // Identify ourselves
             let _ = session
                 .send(&WireMessage::NodeRecord(NodeRecordWire::from(
                     &local_record,
@@ -220,7 +251,31 @@ pub fn spawn_session_loop(
                 }
                 WireMessage::NodeRecord(wire) => {
                     let record = NodeRecord::from(wire);
+                    debug!(
+                        node_id = %record.node_id,
+                        virtual_ip = %record.virtual_ip,
+                        endpoints = ?record.endpoints,
+                        epoch = record.epoch,
+                        ts_ms = record.ts_ms,
+                        "收到节点记录消息"
+                    );
                     worker.peers.upsert_record(record, now_ms);
+                }
+                WireMessage::NodeRecordWithObserved {
+                    record: wire,
+                    observed_addr,
+                } => {
+                    let record = NodeRecord::from(wire);
+                    debug!(
+                        node_id = %record.node_id,
+                        virtual_ip = %record.virtual_ip,
+                        observed = ?observed_addr,
+                        "收到节点记录（含观察地址）"
+                    );
+                    worker.peers.upsert_record(record, now_ms);
+
+                    let endpoint: crate::proto::node_record::Endpoint = observed_addr.into();
+                    worker.add_observed_endpoint(endpoint.addr);
                 }
                 _ => {
                     if let Some(reply) =
