@@ -2,14 +2,16 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
-use tracing::{info, error};
+use tracing::{error, info};
 
 use crate::control::peer_manager::{GossipApplyStats, PeerManager, UpdateResult};
 use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionManager};
-use crate::proto::gossip::{compute_pull, GossipPull, GossipPush, GossipSync};
+use crate::proto::gossip::{GossipPull, GossipPush, GossipSync, compute_pull};
 use crate::proto::node_record::{NodeId, NodeRecord, TransportKind};
-use crate::proto::wire::{GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireMessage};
+use crate::proto::wire::{
+    GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireMessage,
+};
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::QuicLink;
 
@@ -110,21 +112,21 @@ impl GossipWorker {
         let local_record = self.local_record.clone();
 
         tokio::spawn(async move {
-            info!(%node_id, "Attempting to connect to newly discovered peer");
+            info!(%node_id, "尝试连接新发现的节点");
 
             let ep = record
                 .endpoints
                 .iter()
                 .find(|e| matches!(e.transport, TransportKind::Quic));
             let Some(ep) = ep else {
-                error!(%node_id, "No QUIC endpoint found for discovered peer");
+                error!(%node_id, "未找到发现节点的 QUIC 端点");
                 return;
             };
 
             let link = match QuicLink::dial(ep.addr).await {
                 Ok(l) => l,
                 Err(e) => {
-                    error!(%node_id, error = %e, "Failed to dial discovered peer");
+                    error!(%node_id, error = %e, "拨号发现节点失败");
                     return;
                 }
             };
@@ -139,13 +141,21 @@ impl GossipWorker {
 
             // Identify ourselves
             let _ = session
-                .send(&WireMessage::NodeRecord(NodeRecordWire::from(&local_record)))
+                .send(&WireMessage::NodeRecord(NodeRecordWire::from(
+                    &local_record,
+                )))
                 .await;
 
             let (data_tx, _data_rx) = mpsc::channel(1024);
-            sessions.insert(node_id, SessionHandle { session: session.clone(), data_tx });
+            sessions.insert(
+                node_id,
+                SessionHandle {
+                    session: session.clone(),
+                    data_tx,
+                },
+            );
 
-            info!(%node_id, "Connected to discovered peer");
+            info!(%node_id, "已连接到发现节点");
             crate::control::gossip_worker::spawn_session_loop(session, worker, transport_tx);
         });
     }
@@ -213,14 +223,16 @@ pub fn spawn_session_loop(
                     worker.peers.upsert_record(record, now_ms);
                 }
                 _ => {
-                    if let Some(reply) = worker.handle_gossip_message(&msg, now_ms, transport_tx.clone()) {
+                    if let Some(reply) =
+                        worker.handle_gossip_message(&msg, now_ms, transport_tx.clone())
+                    {
                         let _ = session.send(&reply).await;
                     }
                 }
             }
         }
         sessions.remove(&node_id);
-        info!(%node_id, "Session closed");
+        info!(%node_id, "会话已关闭");
     });
 }
 

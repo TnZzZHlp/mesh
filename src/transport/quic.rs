@@ -103,7 +103,7 @@ impl QuicLink {
                     }
                     Err(quinn::ConnectionError::LocallyClosed) => break,
                     Err(err) => {
-                        warn!(error = %err, "quic datagram receive task stopped");
+                        warn!(error = %err, "QUIC 数据报接收任务已停止");
                         break;
                     }
                 }
@@ -193,7 +193,7 @@ mod tests {
         if let Err(ref e) = listener
             && should_skip_quic_test(e)
         {
-            eprintln!("Skipping test: permission denied for UDP bind");
+            eprintln!("跳过测试：UDP 绑定权限被拒绝");
             return;
         }
 
@@ -209,7 +209,7 @@ mod tests {
             Ok(l) => l,
             Err(e) => {
                 if should_skip_quic_test(&e) {
-                    eprintln!("Skipping test: permission denied for UDP bind");
+                    eprintln!("跳过测试：UDP 绑定权限被拒绝");
                     return;
                 }
                 panic!("failed to bind quic listener: {}", e);
@@ -246,7 +246,7 @@ mod tests {
             Ok(l) => l,
             Err(e) => {
                 if should_skip_quic_test(&e) {
-                    eprintln!("Skipping test: permission denied for UDP bind");
+                    eprintln!("跳过测试：UDP 绑定权限被拒绝");
                     return;
                 }
                 panic!("failed to bind quic listener: {}", e);
@@ -279,7 +279,7 @@ mod tests {
         if let Err(ref e) = endpoint
             && should_skip_quic_test(e)
         {
-            eprintln!("Skipping test: permission denied for UDP bind");
+            eprintln!("跳过测试：UDP 绑定权限被拒绝");
             return;
         }
 
@@ -295,7 +295,7 @@ mod tests {
             Ok(l) => l,
             Err(e) => {
                 if should_skip_quic_test(&e) {
-                    eprintln!("Skipping test: permission denied for UDP bind");
+                    eprintln!("跳过测试：UDP 绑定权限被拒绝");
                     return;
                 }
                 panic!("failed to bind quic listener: {}", e);

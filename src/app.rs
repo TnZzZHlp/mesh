@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH, Duration};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -9,11 +9,13 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
+use crate::control::gossip_worker::{
+    GossipConfig, GossipWorker, gossip_sync_loop, spawn_session_loop,
+};
 use crate::control::peer_manager::PeerManager;
-use crate::control::session_manager::SessionManager;
-use crate::control::gossip_worker::{GossipWorker, GossipConfig, gossip_sync_loop, spawn_session_loop};
 use crate::control::session::Session;
 use crate::control::session_manager::SessionHandle;
+use crate::control::session_manager::SessionManager;
 use crate::core::router::Router;
 use crate::proto::node_record::{Endpoint, NatType, NodeId, NodeRecord, TransportKind};
 use crate::proto::wire::{NodeRecordWire, WireMessage};
@@ -112,12 +114,12 @@ pub async fn run(args: Args) -> Result<()> {
     info!(
         node_id = %local_record.node_id,
         virtual_ip = %args.ipv4,
-        "Local node initialized"
+        "本地节点初始化完成"
     );
 
     let opened = open_tun_queues(&args)?;
     let opened_arc: Vec<_> = opened.into_iter().map(Arc::new).collect();
-    
+
     let (transport_tx, transport_rx) = mpsc::channel::<Vec<u8>>(1024);
     let mut set = JoinSet::new();
 
@@ -171,8 +173,8 @@ pub async fn run(args: Args) -> Result<()> {
     while let Some(result) = set.join_next().await {
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => error!(error = ?err, "task exited with error"),
-            Err(err) => error!(error = ?err, "task panicked"),
+            Ok(Err(err)) => error!(error = ?err, "任务异常退出"),
+            Err(err) => error!(error = ?err, "任务崩溃"),
         }
     }
 
@@ -187,7 +189,7 @@ fn open_tun_queues(args: &Args) -> Result<Vec<TunQueue>> {
     if args.queues > 1 {
         warn!(
             requested_queues = args.queues,
-            "tun crate currently supports single queue only; falling back to 1 queue"
+            "tun crate 目前仅支持单队列；回退到 1 个队列"
         );
     }
 
@@ -218,10 +220,10 @@ async fn tun_to_transport(
             Ok(decision) => {
                 if let Some(res) = session_manager.send_data(&decision.node_id, payload).await {
                     if let Err(e) = res {
-                        error!(%decision.node_id, error = %e, "Failed to send data to peer");
+                        error!(%decision.node_id, error = %e, "向节点发送数据失败");
                     }
                 } else {
-                    warn!(%decision.node_id, "No active session for routed destination");
+                    warn!(%decision.node_id, "路由目标没有活跃会话");
                 }
             }
             Err(e) => {
@@ -235,7 +237,7 @@ async fn tun_to_transport(
 fn debug_packet_error(payload: &[u8], e: anyhow::Error) {
     // Only log if it's likely an interesting failure
     if payload.len() > 4 {
-        warn!(error = %e, "Failed to route outbound packet");
+        warn!(error = %e, "路由出站数据包失败");
     }
 }
 
@@ -245,7 +247,7 @@ async fn transport_to_tun(
 ) -> Result<()> {
     while let Some(payload) = transport_rx.recv().await {
         if let Err(e) = queue.send(&payload).await {
-            error!(error = %e, "Failed to write to TUN");
+            error!(error = %e, "写入 TUN 失败");
         }
     }
     Ok(())
@@ -256,16 +258,16 @@ async fn accept_incoming(
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
-    info!("Waiting for incoming connections");
+    info!("等待传入连接");
     loop {
         let link = match listener.accept().await {
             Ok(l) => l,
             Err(e) => {
-                error!(error = %e, "Accept failed");
+                error!(error = %e, "接受连接失败");
                 continue;
             }
         };
-        info!("Accepted incoming connection");
+        info!("已接受传入连接");
 
         tokio::spawn(spawn_anonymous_session_loop(
             link,
@@ -280,9 +282,9 @@ async fn connect_initial_peer(
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
-    info!(%peer_addr, "Connecting to initial peer");
+    info!(%peer_addr, "正在连接初始节点");
     let link = QuicLink::dial(peer_addr).await?;
-    info!(%peer_addr, "Connected to initial peer");
+    info!(%peer_addr, "已连接初始节点");
 
     spawn_anonymous_session_loop(link, worker, transport_tx).await;
     Ok(())
@@ -338,14 +340,14 @@ async fn spawn_anonymous_session_loop(
                 },
             );
 
-            info!(%node_id, "Session identified and registered");
+            info!(%node_id, "会话已识别并注册");
             spawn_session_loop(actual_session, worker, transport_tx);
         }
         Ok(_) => {
-            warn!("First message from anonymous session was not a NodeRecord; closing");
+            warn!("匿名会话的首条消息不是 NodeRecord；正在关闭");
         }
         Err(e) => {
-            error!(error = ?e, "Failed to receive identification from anonymous session");
+            error!(error = ?e, "从匿名会话接收身份识别失败");
         }
     }
 }

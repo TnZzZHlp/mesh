@@ -78,7 +78,7 @@ impl TcpLink {
                     Ok(len) => len as usize,
                     Err(err) => {
                         if err.kind() != std::io::ErrorKind::UnexpectedEof {
-                            warn!(error = %err, "tcp receive task stopped");
+                            warn!(error = %err, "TCP 接收任务已停止");
                         }
                         break;
                     }
@@ -87,7 +87,7 @@ impl TcpLink {
                 let mut payload = vec![0_u8; frame_len];
                 if let Err(err) = reader.read_exact(&mut payload).await {
                     if err.kind() != std::io::ErrorKind::UnexpectedEof {
-                        warn!(error = %err, "tcp receive task failed while reading frame");
+                        warn!(error = %err, "TCP 接收任务读取帧失败");
                     }
                     break;
                 }

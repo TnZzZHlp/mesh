@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use anyhow::{Context, Result};
+use std::sync::Arc;
 
 use crate::proto::node_record::NodeId;
 use crate::proto::wire::WireMessage;
