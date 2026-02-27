@@ -198,30 +198,25 @@ pub fn spawn_session_loop(
     let sessions = worker.sessions.clone();
 
     tokio::spawn(async move {
-        loop {
-            match session.recv().await {
-                Ok((_path, msg)) => {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis() as u64;
+        while let Ok((_path, msg)) = session.recv().await {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
 
-                    match msg {
-                        WireMessage::Data(payload) => {
-                            let _ = transport_tx.send(payload).await;
-                        }
-                        WireMessage::NodeRecord(wire) => {
-                            let record = NodeRecord::from(wire);
-                            worker.peers.upsert_record(record, now_ms);
-                        }
-                        _ => {
-                            if let Some(reply) = worker.handle_gossip_message(&msg, now_ms, transport_tx.clone()) {
-                                let _ = session.send(&reply).await;
-                            }
-                        }
+            match msg {
+                WireMessage::Data(payload) => {
+                    let _ = transport_tx.send(payload).await;
+                }
+                WireMessage::NodeRecord(wire) => {
+                    let record = NodeRecord::from(wire);
+                    worker.peers.upsert_record(record, now_ms);
+                }
+                _ => {
+                    if let Some(reply) = worker.handle_gossip_message(&msg, now_ms, transport_tx.clone()) {
+                        let _ = session.send(&reply).await;
                     }
                 }
-                Err(_) => break,
             }
         }
         sessions.remove(&node_id);

@@ -216,7 +216,10 @@ impl DualLinkTransport {
                         }
                     }
                     tcp = tcp_rx.recv() => {
-                        tcp.map(|p| (LinkPath::TcpRelay, p))
+                        match tcp {
+                            Some(p) => Some((LinkPath::TcpRelay, p)),
+                            None => quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
+                        }
                     }
                 }
             }
@@ -230,7 +233,10 @@ impl DualLinkTransport {
                         }
                     }
                     quic = quic_rx.recv() => {
-                        quic.map(|p| (LinkPath::QuicDirect, p))
+                        match quic {
+                            Some(p) => Some((LinkPath::QuicDirect, p)),
+                            None => tcp_rx.recv().await.map(|p| (LinkPath::TcpRelay, p)),
+                        }
                     }
                 }
             }
