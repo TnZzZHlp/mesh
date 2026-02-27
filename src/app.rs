@@ -1,22 +1,28 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH, Duration};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use ed25519_dalek::SigningKey;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::control::peer_manager::PeerManager;
-use crate::proto::node_record::{Endpoint, NatType, NodeRecord, TransportKind};
-use crate::transport::channel::OutboundPacket;
+use crate::control::session_manager::SessionManager;
+use crate::control::gossip_worker::{GossipWorker, GossipConfig, gossip_sync_loop, spawn_session_loop};
+use crate::control::session::Session;
+use crate::control::session_manager::SessionHandle;
+use crate::core::router::Router;
+use crate::proto::node_record::{Endpoint, NatType, NodeId, NodeRecord, TransportKind};
+use crate::proto::wire::{NodeRecordWire, WireMessage};
+use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::{QuicLink, QuicListener};
-use crate::tun::device::{Ipv6Config, TunQueue, summarize_packet};
+use crate::tun::device::{Ipv6Config, TunQueue};
 
 #[derive(Debug, Parser)]
-#[command(author, version, about = "Mesh milestone 1.5 TUN to Transport")]
+#[command(author, version, about = "Mesh Milestone 2.3 Node Discovery")]
 pub struct Args {
     /// TUN interface name
     #[arg(long, default_value = "mesh0")]
@@ -95,6 +101,14 @@ pub async fn run(args: Args) -> Result<()> {
     let peer_manager = Arc::new(PeerManager::new());
     peer_manager.upsert_record(local_record.clone(), now_ms);
 
+    let session_manager = Arc::new(SessionManager::new(local_record.node_id));
+    let gossip_worker = GossipWorker::new(
+        peer_manager.clone(),
+        session_manager.clone(),
+        local_record.clone(),
+        GossipConfig::default(),
+    );
+
     info!(
         node_id = %local_record.node_id,
         virtual_ip = %args.ipv4,
@@ -102,45 +116,56 @@ pub async fn run(args: Args) -> Result<()> {
     );
 
     let opened = open_tun_queues(&args)?;
-
-    let queue_count = opened.len();
-    info!(
-        ifname = %args.name,
-        mtu = args.mtu,
-        queues = queue_count,
-        ipv4 = %args.ipv4,
-        netmask = %args.netmask,
-        "TUN configured"
-    );
-
-    let (tun_tx, _) = broadcast::channel::<Vec<u8>>(1024);
-    let (transport_tx, transport_rx) = mpsc::channel::<Vec<u8>>(1024);
-
     let opened_arc: Vec<_> = opened.into_iter().map(Arc::new).collect();
+    
+    let (transport_tx, transport_rx) = mpsc::channel::<Vec<u8>>(1024);
     let mut set = JoinSet::new();
 
     for (queue_id, queue) in opened_arc.iter().enumerate() {
-        let queue_cloned = queue.clone();
-        let tun_tx_cloned = tun_tx.clone();
-        set.spawn(async move { tun_to_transport(queue_id, queue_cloned, tun_tx_cloned).await });
+        set.spawn(tun_to_transport(
+            queue_id,
+            queue.clone(),
+            peer_manager.clone(),
+            session_manager.clone(),
+        ));
     }
 
     if let Some(first_queue) = opened_arc.first() {
-        let q_write = first_queue.clone();
-        set.spawn(async move { transport_to_tun(q_write, transport_rx).await });
+        set.spawn(transport_to_tun(first_queue.clone(), transport_rx));
     }
+
+    let (gossip_tx, mut gossip_rx) = broadcast::channel(128);
+    let gw = gossip_worker.clone();
+    let g_tx = gossip_tx.clone();
+    set.spawn(async move {
+        gossip_sync_loop(gw, Duration::from_secs(5), g_tx).await;
+        Ok(())
+    });
+
+    // Handle broadcasted GossipSync messages by sending them to all sessions
+    let sm = session_manager.clone();
+    set.spawn(async move {
+        while let Ok(msg) = gossip_rx.recv().await {
+            sm.broadcast(&msg).await;
+        }
+        Ok(())
+    });
 
     if let Some(listen_addr) = args.listen {
         let listener = QuicListener::bind(listen_addr)?;
-        let t_tx = tun_tx.clone();
-        let tr_tx = transport_tx.clone();
-        set.spawn(async move { accept_incoming(listener, t_tx, tr_tx).await });
+        set.spawn(accept_incoming(
+            listener,
+            gossip_worker.clone(),
+            transport_tx.clone(),
+        ));
     }
 
     if let Some(peer_addr) = args.peer {
-        let t_rx = tun_tx.subscribe();
-        let tr_tx = transport_tx.clone();
-        set.spawn(async move { connect_to_peer(peer_addr, t_rx, tr_tx).await });
+        set.spawn(connect_initial_peer(
+            peer_addr,
+            gossip_worker.clone(),
+            transport_tx.clone(),
+        ));
     }
 
     while let Some(result) = set.join_next().await {
@@ -178,7 +203,8 @@ fn open_tun_queues(args: &Args) -> Result<Vec<TunQueue>> {
 async fn tun_to_transport(
     queue_id: usize,
     queue: Arc<TunQueue>,
-    tun_tx: broadcast::Sender<Vec<u8>>,
+    peer_manager: Arc<PeerManager>,
+    session_manager: Arc<SessionManager>,
 ) -> Result<()> {
     let mut buf = vec![0_u8; 65535];
     loop {
@@ -188,12 +214,28 @@ async fn tun_to_transport(
             .with_context(|| format!("queue {queue_id}: read failed"))?;
         let payload = buf[..len].to_vec();
 
-        info!(
-            queue = queue_id,
-            summary = %summarize_packet(&payload),
-            "packet read from TUN, sending to transport"
-        );
-        let _ = tun_tx.send(payload);
+        match Router::route_outbound(&payload, &peer_manager) {
+            Ok(decision) => {
+                if let Some(res) = session_manager.send_data(&decision.node_id, payload).await {
+                    if let Err(e) = res {
+                        error!(%decision.node_id, error = %e, "Failed to send data to peer");
+                    }
+                } else {
+                    warn!(%decision.node_id, "No active session for routed destination");
+                }
+            }
+            Err(e) => {
+                // Ignore small non-routable packets or non-IP packets if necessary
+                debug_packet_error(&payload, e);
+            }
+        }
+    }
+}
+
+fn debug_packet_error(payload: &[u8], e: anyhow::Error) {
+    // Only log if it's likely an interesting failure
+    if payload.len() > 4 {
+        warn!(error = %e, "Failed to route outbound packet");
     }
 }
 
@@ -202,10 +244,6 @@ async fn transport_to_tun(
     mut transport_rx: mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
     while let Some(payload) = transport_rx.recv().await {
-        info!(
-            summary = %summarize_packet(&payload),
-            "packet received from transport, writing to TUN"
-        );
         if let Err(e) = queue.send(&payload).await {
             error!(error = %e, "Failed to write to TUN");
         }
@@ -213,42 +251,9 @@ async fn transport_to_tun(
     Ok(())
 }
 
-async fn connect_to_peer(
-    peer_addr: SocketAddr,
-    mut tun_rx: broadcast::Receiver<Vec<u8>>,
-    transport_tx: mpsc::Sender<Vec<u8>>,
-) -> Result<()> {
-    info!(%peer_addr, "Connecting to peer");
-    let link = QuicLink::dial(peer_addr).await?;
-    info!("Connected to peer");
-
-    let (outbound_tx, outbound_rx) = mpsc::channel(1024);
-    let (send_task, recv_task) = link.spawn(outbound_rx, transport_tx);
-
-    let forward_task = tokio::spawn(async move {
-        while let Ok(payload) = tun_rx.recv().await {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            if outbound_tx
-                .send(OutboundPacket {
-                    payload,
-                    ack: ack_tx,
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-            let _ = ack_rx.await;
-        }
-    });
-
-    let _ = tokio::join!(send_task, recv_task, forward_task);
-    Ok(())
-}
-
 async fn accept_incoming(
     listener: QuicListener,
-    tun_tx: broadcast::Sender<Vec<u8>>,
+    worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
     info!("Waiting for incoming connections");
@@ -262,31 +267,85 @@ async fn accept_incoming(
         };
         info!("Accepted incoming connection");
 
-        let mut tun_rx = tun_tx.subscribe();
-        let t_tx = transport_tx.clone();
+        tokio::spawn(spawn_anonymous_session_loop(
+            link,
+            worker.clone(),
+            transport_tx.clone(),
+        ));
+    }
+}
 
-        tokio::spawn(async move {
-            let (outbound_tx, outbound_rx) = mpsc::channel(1024);
-            let (send_task, recv_task) = link.spawn(outbound_rx, t_tx);
+async fn connect_initial_peer(
+    peer_addr: SocketAddr,
+    worker: GossipWorker,
+    transport_tx: mpsc::Sender<Vec<u8>>,
+) -> Result<()> {
+    info!(%peer_addr, "Connecting to initial peer");
+    let link = QuicLink::dial(peer_addr).await?;
+    info!(%peer_addr, "Connected to initial peer");
 
-            let forward_task = tokio::spawn(async move {
-                while let Ok(payload) = tun_rx.recv().await {
-                    let (ack_tx, ack_rx) = oneshot::channel();
-                    if outbound_tx
-                        .send(OutboundPacket {
-                            payload,
-                            ack: ack_tx,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let _ = ack_rx.await;
-                }
-            });
+    spawn_anonymous_session_loop(link, worker, transport_tx).await;
+    Ok(())
+}
 
-            let _ = tokio::join!(send_task, recv_task, forward_task);
-        });
+async fn spawn_anonymous_session_loop(
+    link: QuicLink,
+    worker: GossipWorker,
+    transport_tx: mpsc::Sender<Vec<u8>>,
+) {
+    let (transport, runtime) = DualLinkTransport::with_quic_only(
+        link,
+        SelectionPolicy::PreferQuic,
+        SendTimeouts::default(),
+        1024,
+    );
+
+    // NodeId is unknown initially
+    let session = Session::new(NodeId([0; 32]), transport, runtime);
+
+    // Identify ourselves immediately
+    let _ = session
+        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
+            &worker.local_record,
+        )))
+        .await;
+
+    // Wait for their NodeRecord to identify them
+    match session.recv().await {
+        Ok((_path, WireMessage::NodeRecord(wire))) => {
+            let record = NodeRecord::from(wire);
+            let node_id = record.node_id;
+
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            worker.peers.upsert_record(record, now_ms);
+
+            // Create a session with the correct NodeId
+            let actual_session = Session {
+                node_id,
+                transport: session.transport.clone(),
+                _runtime: session._runtime.clone(),
+            };
+
+            let (data_tx, _data_rx) = mpsc::channel(1024);
+            worker.sessions.insert(
+                node_id,
+                SessionHandle {
+                    session: actual_session.clone(),
+                    data_tx,
+                },
+            );
+
+            info!(%node_id, "Session identified and registered");
+            spawn_session_loop(actual_session, worker, transport_tx);
+        }
+        Ok(_) => {
+            warn!("First message from anonymous session was not a NodeRecord; closing");
+        }
+        Err(e) => {
+            error!(error = ?e, "Failed to receive identification from anonymous session");
+        }
     }
 }

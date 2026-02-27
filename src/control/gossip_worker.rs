@@ -1,10 +1,17 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::control::peer_manager::{GossipApplyStats, PeerManager};
-use crate::proto::gossip::{GossipPull, GossipPush, GossipSync, compute_pull};
-use crate::proto::node_record::NodeId;
-use crate::proto::wire::{GossipPullWire, GossipPushWire, GossipSyncWire, WireMessage};
+use tokio::sync::mpsc;
+use tracing::{info, error};
+
+use crate::control::peer_manager::{GossipApplyStats, PeerManager, UpdateResult};
+use crate::control::session::Session;
+use crate::control::session_manager::{SessionHandle, SessionManager};
+use crate::proto::gossip::{compute_pull, GossipPull, GossipPush, GossipSync};
+use crate::proto::node_record::{NodeId, NodeRecord, TransportKind};
+use crate::proto::wire::{GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireMessage};
+use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
+use crate::transport::quic::QuicLink;
 
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
@@ -23,13 +30,25 @@ impl Default for GossipConfig {
 
 #[derive(Debug, Clone)]
 pub struct GossipWorker {
-    peers: Arc<PeerManager>,
+    pub peers: Arc<PeerManager>,
+    pub sessions: Arc<SessionManager>,
+    pub local_record: NodeRecord,
     config: GossipConfig,
 }
 
 impl GossipWorker {
-    pub fn new(peers: Arc<PeerManager>, config: GossipConfig) -> Self {
-        Self { peers, config }
+    pub fn new(
+        peers: Arc<PeerManager>,
+        sessions: Arc<SessionManager>,
+        local_record: NodeRecord,
+        config: GossipConfig,
+    ) -> Self {
+        Self {
+            peers,
+            sessions,
+            local_record,
+            config,
+        }
     }
 
     pub fn build_sync(&self) -> GossipSync {
@@ -58,11 +77,85 @@ impl GossipWorker {
         GossipPush { records }
     }
 
-    pub fn apply_push(&self, push: GossipPush, now_ms: u64) -> GossipApplyStats {
-        self.peers.apply_gossip_push(push, now_ms)
+    pub fn apply_push(
+        &self,
+        push: GossipPush,
+        now_ms: u64,
+        transport_tx: mpsc::Sender<Vec<u8>>,
+    ) -> GossipApplyStats {
+        let mut stats = GossipApplyStats::default();
+        for record in push.records {
+            let res = self.peers.upsert_record(record.clone(), now_ms);
+            match res {
+                UpdateResult::Inserted => {
+                    stats.inserted += 1;
+                    self.maybe_connect_new_peer(record, transport_tx.clone());
+                }
+                UpdateResult::Updated => stats.updated += 1,
+                UpdateResult::IgnoredStale => stats.ignored += 1,
+                UpdateResult::RejectedInvalidSignature => stats.rejected += 1,
+            }
+        }
+        stats
     }
 
-    pub fn handle_gossip_message(&self, msg: &WireMessage, now_ms: u64) -> Option<WireMessage> {
+    pub fn maybe_connect_new_peer(&self, record: NodeRecord, transport_tx: mpsc::Sender<Vec<u8>>) {
+        let node_id = record.node_id;
+        if self.sessions.contains(&node_id) || node_id == self.local_record.node_id {
+            return;
+        }
+
+        let sessions = self.sessions.clone();
+        let worker = self.clone();
+        let local_record = self.local_record.clone();
+
+        tokio::spawn(async move {
+            info!(%node_id, "Attempting to connect to newly discovered peer");
+
+            let ep = record
+                .endpoints
+                .iter()
+                .find(|e| matches!(e.transport, TransportKind::Quic));
+            let Some(ep) = ep else {
+                error!(%node_id, "No QUIC endpoint found for discovered peer");
+                return;
+            };
+
+            let link = match QuicLink::dial(ep.addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    error!(%node_id, error = %e, "Failed to dial discovered peer");
+                    return;
+                }
+            };
+
+            let (transport, runtime) = DualLinkTransport::with_quic_only(
+                link,
+                SelectionPolicy::PreferQuic,
+                SendTimeouts::default(),
+                1024,
+            );
+            let session = Session::new(node_id, transport, runtime);
+
+            // Identify ourselves
+            let _ = session
+                .send(&WireMessage::NodeRecord(NodeRecordWire::from(&local_record)))
+                .await;
+
+            let (data_tx, _data_rx) = mpsc::channel(1024);
+            sessions.insert(node_id, SessionHandle { session: session.clone(), data_tx });
+
+            info!(%node_id, "Connected to discovered peer");
+            crate::control::gossip_worker::spawn_session_loop(session, worker, transport_tx);
+        });
+    }
+
+    pub fn handle_gossip_message(
+        &self,
+        msg: &WireMessage,
+        now_ms: u64,
+        transport_tx: mpsc::Sender<Vec<u8>>,
+    ) -> Option<WireMessage> {
         match msg {
             WireMessage::GossipSync(wire_sync) => {
                 let sync = GossipSync::from(wire_sync.clone());
@@ -84,7 +177,7 @@ impl GossipWorker {
             }
             WireMessage::GossipPush(wire_push) => {
                 let push = GossipPush::from(wire_push.clone());
-                self.apply_push(push, now_ms);
+                self.apply_push(push, now_ms, transport_tx);
                 None
             }
             _ => None,
@@ -94,6 +187,46 @@ impl GossipWorker {
     pub fn fanout(&self) -> usize {
         self.config.fanout
     }
+}
+
+pub fn spawn_session_loop(
+    session: Session,
+    worker: GossipWorker,
+    transport_tx: mpsc::Sender<Vec<u8>>,
+) {
+    let node_id = *session.node_id();
+    let sessions = worker.sessions.clone();
+
+    tokio::spawn(async move {
+        loop {
+            match session.recv().await {
+                Ok((_path, msg)) => {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+
+                    match msg {
+                        WireMessage::Data(payload) => {
+                            let _ = transport_tx.send(payload).await;
+                        }
+                        WireMessage::NodeRecord(wire) => {
+                            let record = NodeRecord::from(wire);
+                            worker.peers.upsert_record(record, now_ms);
+                        }
+                        _ => {
+                            if let Some(reply) = worker.handle_gossip_message(&msg, now_ms, transport_tx.clone()) {
+                                let _ = session.send(&reply).await;
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        sessions.remove(&node_id);
+        info!(%node_id, "Session closed");
+    });
 }
 
 pub async fn gossip_sync_loop(
@@ -137,11 +270,19 @@ mod tests {
         record
     }
 
+    fn local_record(seed: u8, vip: IpAddr) -> NodeRecord {
+        let mut r = NodeRecord::new(vip, vec![], 1, 1, 0);
+        r.sign(&SigningKey::from_bytes(&[seed; 32])).unwrap();
+        r
+    }
+
     #[test]
     fn gossip_pull_requests_unknown_records() {
-        let local = Arc::new(PeerManager::new());
-        local.upsert_record(record(1, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)), 1, 1), 1);
-        let worker = GossipWorker::new(local, GossipConfig::default());
+        let peers = Arc::new(PeerManager::new());
+        let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
+        let local = local_record(0, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)));
+        peers.upsert_record(record(1, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)), 1, 1), 1);
+        let worker = GossipWorker::new(peers, sessions, local, GossipConfig::default());
 
         let mut remote_sync = worker.build_sync();
         remote_sync
@@ -151,17 +292,20 @@ mod tests {
         assert_eq!(pull.want.len(), 1);
     }
 
-    #[test]
-    fn gossip_push_applies_remote_record() {
-        let local = Arc::new(PeerManager::new());
-        let worker = GossipWorker::new(local.clone(), GossipConfig::default());
+    #[tokio::test]
+    async fn gossip_push_applies_remote_record() {
+        let peers = Arc::new(PeerManager::new());
+        let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
+        let local = local_record(0, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)));
+        let worker = GossipWorker::new(peers.clone(), sessions, local, GossipConfig::default());
         let push = GossipPush {
             records: vec![record(3, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 3)), 1, 1)],
         };
-        let stats = worker.apply_push(push, 1);
+        let (tx, _rx) = mpsc::channel(1);
+        let stats = worker.apply_push(push, 1, tx);
         assert_eq!(stats.inserted, 1);
         assert!(
-            local
+            peers
                 .resolve_dst(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 3)))
                 .is_some()
         );
@@ -169,8 +313,10 @@ mod tests {
 
     #[test]
     fn handle_gossip_message_sync_returns_pull() {
-        let local = Arc::new(PeerManager::new());
-        let worker = GossipWorker::new(local, GossipConfig::default());
+        let peers = Arc::new(PeerManager::new());
+        let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
+        let local = local_record(0, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)));
+        let worker = GossipWorker::new(peers, sessions, local, GossipConfig::default());
 
         let mut remote_sync = worker.build_sync();
         remote_sync
@@ -178,15 +324,18 @@ mod tests {
             .push(record(4, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 4)), 1, 1).digest());
 
         let msg = WireMessage::GossipSync(GossipSyncWire::from(remote_sync));
-        let reply = worker.handle_gossip_message(&msg, 1);
+        let (tx, _rx) = mpsc::channel(1);
+        let reply = worker.handle_gossip_message(&msg, 1, tx);
 
         assert!(matches!(reply, Some(WireMessage::GossipPull(_))));
     }
 
     #[tokio::test]
     async fn gossip_sync_loop_broadcasts() {
-        let local = Arc::new(PeerManager::new());
-        let worker = GossipWorker::new(local, GossipConfig::default());
+        let peers = Arc::new(PeerManager::new());
+        let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
+        let local = local_record(0, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)));
+        let worker = GossipWorker::new(peers, sessions, local, GossipConfig::default());
         let (tx, mut rx) = tokio::sync::broadcast::channel(1);
 
         let handle = tokio::spawn(gossip_sync_loop(

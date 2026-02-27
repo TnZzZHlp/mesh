@@ -64,9 +64,9 @@
 - [x] 实现 `broadcast()` 向所有节点发送消息
 - [x] 实现 `get(node_id)` 获取特定节点会话
 
-### 2.3 节点发现 [ ]
-- [ ] 收到新 NodeRecord 时自动创建 Session 连接
-- [ ] 实现 `maybe_connect_new_peer()` 从 GossipPush 中发现新节点
+### 2.3 节点发现 [x]
+- [x] 收到新 NodeRecord 时自动创建 Session 连接
+- [x] 实现 `maybe_connect_new_peer()` 从 GossipPush 中发现新节点
 
 ### 2.4 阶段 2 测试 [ ]
 - [ ] 三节点测试:
@@ -193,7 +193,11 @@
 - [x] NodeRecord 签名验证
 - [x] Gossip 协议定义
 - [x] LinkState 状态机
-- [ ] **阶段 1: WireMessage 协议** ← 当前
-- [ ] 阶段 1: Session 管理
-- [ ] 阶段 1: TUN 双向通信
-- [ ] 阶段 1: 两节点连通测试
+- [x] 阶段 1: WireMessage 协议
+- [x] 阶段 1: Session 管理
+- [x] 阶段 1: TUN 双向通信
+- [x] 阶段 1: 两节点连通测试
+- [x] 阶段 2: Gossip 消息集成
+- [x] 阶段 2: Session 管理
+- [x] 阶段 2: 节点发现
+- [ ] **阶段 2: 三节点测试** ← 当前

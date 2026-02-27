@@ -1,6 +1,8 @@
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -50,6 +52,12 @@ pub struct DualLinkRuntime {
     tcp_recv_task: JoinHandle<()>,
 }
 
+impl fmt::Debug for DualLinkRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DualLinkRuntime").finish_non_exhaustive()
+    }
+}
+
 impl DualLinkRuntime {
     pub fn new(
         quic_send_task: JoinHandle<()>,
@@ -80,11 +88,12 @@ impl Drop for DualLinkRuntime {
     }
 }
 
+#[derive(Debug)]
 pub struct DualLinkTransport {
     quic_tx: mpsc::Sender<OutboundPacket>,
     tcp_tx: mpsc::Sender<OutboundPacket>,
-    quic_rx: mpsc::Receiver<Vec<u8>>,
-    tcp_rx: mpsc::Receiver<Vec<u8>>,
+    quic_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    tcp_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     policy: SelectionPolicy,
     send_timeouts: SendTimeouts,
 }
@@ -101,8 +110,8 @@ impl DualLinkTransport {
         Self {
             quic_tx,
             tcp_tx,
-            quic_rx,
-            tcp_rx,
+            quic_rx: Mutex::new(quic_rx),
+            tcp_rx: Mutex::new(tcp_rx),
             policy,
             send_timeouts,
         }
@@ -143,6 +152,49 @@ impl DualLinkTransport {
         )
     }
 
+    pub fn with_quic_only(
+        quic: QuicLink,
+        policy: SelectionPolicy,
+        send_timeouts: SendTimeouts,
+        channel_capacity: usize,
+    ) -> (Self, DualLinkRuntime) {
+        let capacity = channel_capacity.max(1);
+
+        let (quic_send_tx, quic_send_rx) = mpsc::channel(capacity);
+        let (tcp_send_tx, _tcp_send_rx) = mpsc::channel(capacity);
+        let (quic_in_tx, quic_in_rx) = mpsc::channel(capacity);
+        let (_tcp_in_tx, tcp_in_rx) = mpsc::channel(capacity);
+
+        let (quic_send_task, quic_recv_task) = quic.spawn(quic_send_rx, quic_in_tx);
+
+        // Dummy tasks for TCP that do nothing but wait
+        let tcp_send_task = tokio::spawn(async move {
+            let _forever = tokio::sync::oneshot::channel::<()>().1;
+            let _ = _forever.await;
+        });
+        let tcp_recv_task = tokio::spawn(async move {
+            let _forever = tokio::sync::oneshot::channel::<()>().1;
+            let _ = _forever.await;
+        });
+
+        (
+            Self::new(
+                quic_send_tx,
+                tcp_send_tx,
+                quic_in_rx,
+                tcp_in_rx,
+                policy,
+                send_timeouts,
+            ),
+            DualLinkRuntime {
+                quic_send_task,
+                quic_recv_task,
+                tcp_send_task,
+                tcp_recv_task,
+            },
+        )
+    }
+
     pub async fn send(&self, payload: Vec<u8>) -> Result<LinkPath, SendError> {
         match self.policy {
             SelectionPolicy::PreferQuic => self.send_prefer_quic(payload).await,
@@ -150,18 +202,21 @@ impl DualLinkTransport {
         }
     }
 
-    pub async fn recv(&mut self) -> Option<(LinkPath, Vec<u8>)> {
+    pub async fn recv(&self) -> Option<(LinkPath, Vec<u8>)> {
+        let mut quic_rx = self.quic_rx.lock().await;
+        let mut tcp_rx = self.tcp_rx.lock().await;
+
         match self.policy {
             SelectionPolicy::PreferQuic => {
                 tokio::select! {
                     biased;
-                    quic = self.quic_rx.recv() => {
+                    quic = quic_rx.recv() => {
                         match quic {
                             Some(p) => Some((LinkPath::QuicDirect, p)),
-                            None => self.tcp_rx.recv().await.map(|p| (LinkPath::TcpRelay, p)),
+                            None => tcp_rx.recv().await.map(|p| (LinkPath::TcpRelay, p)),
                         }
                     }
-                    tcp = self.tcp_rx.recv() => {
+                    tcp = tcp_rx.recv() => {
                         tcp.map(|p| (LinkPath::TcpRelay, p))
                     }
                 }
@@ -169,13 +224,13 @@ impl DualLinkTransport {
             SelectionPolicy::PreferTcp => {
                 tokio::select! {
                     biased;
-                    tcp = self.tcp_rx.recv() => {
+                    tcp = tcp_rx.recv() => {
                         match tcp {
                             Some(p) => Some((LinkPath::TcpRelay, p)),
-                            None => self.quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
+                            None => quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
                         }
                     }
-                    quic = self.quic_rx.recv() => {
+                    quic = quic_rx.recv() => {
                         quic.map(|p| (LinkPath::QuicDirect, p))
                     }
                 }
@@ -376,7 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn recv_prefers_quic_when_both_have_packets() {
-        let (mut transport, _, _, quic_in_tx, tcp_in_tx) =
+        let (transport, _, _, quic_in_tx, tcp_in_tx) =
             build_transport(SelectionPolicy::PreferQuic);
         quic_in_tx.send(vec![1]).await.unwrap();
         tcp_in_tx.send(vec![2]).await.unwrap();
@@ -388,7 +443,7 @@ mod tests {
 
     #[tokio::test]
     async fn recv_prefers_tcp_when_policy_is_prefer_tcp() {
-        let (mut transport, _, _, quic_in_tx, tcp_in_tx) =
+        let (transport, _, _, quic_in_tx, tcp_in_tx) =
             build_transport(SelectionPolicy::PreferTcp);
         quic_in_tx.send(vec![1]).await.unwrap();
         tcp_in_tx.send(vec![2]).await.unwrap();
@@ -414,7 +469,7 @@ mod tests {
             SendTimeouts::default(),
             16,
         );
-        let (mut right, _right_runtime) = DualLinkTransport::with_links(
+        let (right, _right_runtime) = DualLinkTransport::with_links(
             right_quic,
             right_tcp,
             SelectionPolicy::PreferQuic,
@@ -446,7 +501,7 @@ mod tests {
             SendTimeouts::default(),
             16,
         );
-        let (mut right, _right_runtime) = DualLinkTransport::with_links(
+        let (right, _right_runtime) = DualLinkTransport::with_links(
             right_quic,
             right_tcp,
             SelectionPolicy::PreferQuic,

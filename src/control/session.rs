@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use crate::proto::node_record::NodeId;
@@ -11,18 +12,19 @@ pub enum RecvError {
     Decode(anyhow::Error),
 }
 
+#[derive(Clone, Debug)]
 pub struct Session {
-    node_id: NodeId,
-    transport: DualLinkTransport,
-    _runtime: DualLinkRuntime,
+    pub node_id: NodeId,
+    pub transport: Arc<DualLinkTransport>,
+    pub _runtime: Arc<DualLinkRuntime>,
 }
 
 impl Session {
     pub fn new(node_id: NodeId, transport: DualLinkTransport, runtime: DualLinkRuntime) -> Self {
         Self {
             node_id,
-            transport,
-            _runtime: runtime,
+            transport: Arc::new(transport),
+            _runtime: Arc::new(runtime),
         }
     }
 
@@ -38,7 +40,7 @@ impl Session {
             .map_err(|e| anyhow::anyhow!("transport send error: {:?}", e))
     }
 
-    pub async fn recv(&mut self) -> Result<(LinkPath, WireMessage), RecvError> {
+    pub async fn recv(&self) -> Result<(LinkPath, WireMessage), RecvError> {
         match self.transport.recv().await {
             Some((path, bytes)) => {
                 let msg = WireMessage::decode(&bytes).map_err(RecvError::Decode)?;
@@ -113,7 +115,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_recv_decodes_wire_message() {
-        let (mut session, _, _, quic_in_tx, _) = build_mock_session();
+        let (session, _, _, quic_in_tx, _) = build_mock_session();
 
         let msg = WireMessage::Data(vec![4, 5, 6]);
         let encoded = msg.encode().unwrap();
@@ -167,7 +169,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_recv_returns_closed_when_transport_closed() {
-        let (mut session, _, _, quic_in_tx, tcp_in_tx) = build_mock_session();
+        let (session, _, _, quic_in_tx, tcp_in_tx) = build_mock_session();
         drop(quic_in_tx);
         drop(tcp_in_tx);
 
@@ -177,7 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_recv_returns_decode_error_for_invalid_bytes() {
-        let (mut session, _, _, quic_in_tx, _) = build_mock_session();
+        let (session, _, _, quic_in_tx, _) = build_mock_session();
 
         quic_in_tx.send(vec![0xff, 0xfe, 0xfd]).await.unwrap();
 

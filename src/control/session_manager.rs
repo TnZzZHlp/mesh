@@ -6,11 +6,13 @@ use crate::proto::node_record::NodeId;
 use crate::proto::wire::WireMessage;
 use crate::transport::link_state::LinkPath;
 
+#[derive(Debug)]
 pub struct SessionHandle {
     pub session: Session,
     pub data_tx: mpsc::Sender<Vec<u8>>,
 }
 
+#[derive(Debug)]
 pub struct SessionManager {
     sessions: DashMap<NodeId, SessionHandle>,
     local_node_id: NodeId,
