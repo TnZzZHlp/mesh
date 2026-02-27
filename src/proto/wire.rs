@@ -13,6 +13,7 @@ pub struct NodeRecordWire {
     pub epoch: u64,
     pub ts_ms: u64,
     pub features: u32,
+    pub hostname: Option<String>,
     pub sig: Vec<u8>,
 }
 
@@ -131,6 +132,7 @@ impl From<&NodeRecord> for NodeRecordWire {
             epoch: value.epoch,
             ts_ms: value.ts_ms,
             features: value.features,
+            hostname: value.hostname.clone(),
             sig: value.sig.clone(),
         }
     }
@@ -150,6 +152,7 @@ impl From<NodeRecordWire> for NodeRecord {
             epoch: value.epoch,
             ts_ms: value.ts_ms,
             features: value.features,
+            hostname: value.hostname,
             sig: value.sig,
         }
     }
@@ -264,6 +267,7 @@ mod tests {
             epoch: 1,
             ts_ms: 1000,
             features: 0,
+            hostname: Some("test-node".to_string()),
             sig: vec![3u8; 64],
         }
     }

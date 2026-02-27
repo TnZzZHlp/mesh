@@ -56,8 +56,15 @@ pub struct Args {
     #[arg(long)]
     pub advertise_addr: Option<SocketAddr>,
 
+    #[arg(long)]
+    pub hostname: Option<String>,
+
     #[arg(short = 'v')]
     pub verbose: bool,
+}
+
+fn get_hostname() -> Option<String> {
+    hostname::get().ok().and_then(|h| h.into_string().ok())
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -84,7 +91,10 @@ pub async fn run(args: Args) -> Result<()> {
         .unwrap()
         .as_millis() as u64;
 
-    let mut local_record = NodeRecord::new(IpAddr::V4(args.ipv4), endpoints, 0, now_ms, 0);
+    let hostname = args.hostname.clone().or_else(get_hostname);
+
+    let mut local_record =
+        NodeRecord::new(IpAddr::V4(args.ipv4), endpoints, 0, now_ms, 0, hostname);
     local_record.sign(&signing_key)?;
 
     let peer_manager = Arc::new(PeerManager::new());
@@ -104,6 +114,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     info!(
         node_id = %local_record.node_id,
+        hostname = ?local_record.hostname,
         virtual_ip = %args.ipv4,
         %local_addr,
         "本地节点初始化完成"

@@ -89,6 +89,7 @@ mod tests {
             1,
             1,
             0,
+            None,
         );
         record.sign(&SigningKey::from_bytes(&[42_u8; 32])).unwrap();
         peers.upsert_record(record.clone(), 1);
@@ -113,6 +114,7 @@ mod tests {
             1,
             1,
             0,
+            None,
         );
         record.sign(&SigningKey::from_bytes(&[88_u8; 32])).unwrap();
         peers.upsert_record(record.clone(), 1);

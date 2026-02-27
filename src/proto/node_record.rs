@@ -135,6 +135,7 @@ struct NodeRecordUnsigned {
     epoch: u64,
     ts_ms: u64,
     features: u32,
+    hostname: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -146,6 +147,7 @@ pub struct NodeRecord {
     pub epoch: u64,
     pub ts_ms: u64,
     pub features: u32,
+    pub hostname: Option<String>,
     pub sig: Vec<u8>,
 }
 
@@ -156,6 +158,7 @@ impl NodeRecord {
         epoch: u64,
         ts_ms: u64,
         features: u32,
+        hostname: Option<String>,
     ) -> Self {
         Self {
             node_id: NodeId([0; 32]),
@@ -165,6 +168,7 @@ impl NodeRecord {
             epoch,
             ts_ms,
             features,
+            hostname,
             sig: Vec::new(),
         }
     }
@@ -231,6 +235,7 @@ impl NodeRecord {
             epoch: self.epoch,
             ts_ms: self.ts_ms,
             features: self.features,
+            hostname: self.hostname.clone(),
         };
         let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&raw)
             .context("failed to encode node record payload with rkyv")?;
@@ -259,6 +264,7 @@ mod tests {
             1,
             1000,
             0,
+            Some("test-node".to_string()),
         )
     }
 
@@ -297,7 +303,7 @@ mod tests {
 
     #[test]
     fn supports_ipv6_virtual_address() {
-        let mut record = NodeRecord::new(IpAddr::V6(Ipv6Addr::LOCALHOST), vec![], 1, 1000, 0);
+        let mut record = NodeRecord::new(IpAddr::V6(Ipv6Addr::LOCALHOST), vec![], 1, 1000, 0, None);
         record.sign(&test_key()).unwrap();
         record.verify().unwrap();
         assert!(matches!(record.virtual_ip, IpAddr::V6(_)));

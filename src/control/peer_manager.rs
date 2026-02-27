@@ -166,6 +166,7 @@ mod tests {
             epoch,
             ts_ms,
             0,
+            None,
         );
         record.sign(&key).unwrap();
         record
@@ -223,6 +224,7 @@ mod tests {
             1,
             1,
             0,
+            None,
         );
         r.sign(&signing_key(9)).unwrap();
         let node_id = r.node_id;

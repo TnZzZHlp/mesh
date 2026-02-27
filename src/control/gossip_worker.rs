@@ -344,13 +344,14 @@ mod tests {
             epoch,
             ts_ms,
             0,
+            None,
         );
         record.sign(&SigningKey::from_bytes(&[seed; 32])).unwrap();
         record
     }
 
     fn local_record(seed: u8, vip: IpAddr) -> NodeRecord {
-        let mut r = NodeRecord::new(vip, vec![], 1, 1, 0);
+        let mut r = NodeRecord::new(vip, vec![], 1, 1, 0, None);
         r.sign(&SigningKey::from_bytes(&[seed; 32])).unwrap();
         r
     }
