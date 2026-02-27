@@ -1,8 +1,7 @@
 use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -431,8 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn recv_prefers_quic_when_both_have_packets() {
-        let (transport, _, _, quic_in_tx, tcp_in_tx) =
-            build_transport(SelectionPolicy::PreferQuic);
+        let (transport, _, _, quic_in_tx, tcp_in_tx) = build_transport(SelectionPolicy::PreferQuic);
         quic_in_tx.send(vec![1]).await.unwrap();
         tcp_in_tx.send(vec![2]).await.unwrap();
 
@@ -443,8 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn recv_prefers_tcp_when_policy_is_prefer_tcp() {
-        let (transport, _, _, quic_in_tx, tcp_in_tx) =
-            build_transport(SelectionPolicy::PreferTcp);
+        let (transport, _, _, quic_in_tx, tcp_in_tx) = build_transport(SelectionPolicy::PreferTcp);
         quic_in_tx.send(vec![1]).await.unwrap();
         tcp_in_tx.send(vec![2]).await.unwrap();
 
