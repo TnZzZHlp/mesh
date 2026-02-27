@@ -57,13 +57,15 @@ mod tests {
     use crate::transport::channel::OutboundPacket;
     use crate::transport::dual_link::{SelectionPolicy, SendTimeouts};
 
-    fn build_mock_session() -> (
+    type MockSessionParts = (
         Session,
         mpsc::Receiver<OutboundPacket>,
         mpsc::Receiver<OutboundPacket>,
         mpsc::Sender<Vec<u8>>,
         mpsc::Sender<Vec<u8>>,
-    ) {
+    );
+
+    fn build_mock_session() -> MockSessionParts {
         let (quic_send_tx, quic_send_rx) = mpsc::channel(8);
         let (tcp_send_tx, tcp_send_rx) = mpsc::channel(8);
         let (quic_in_tx, quic_in_rx) = mpsc::channel(8);

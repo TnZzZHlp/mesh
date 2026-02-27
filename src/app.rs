@@ -122,33 +122,25 @@ pub async fn run(args: Args) -> Result<()> {
     for (queue_id, queue) in opened_arc.iter().enumerate() {
         let queue_cloned = queue.clone();
         let tun_tx_cloned = tun_tx.clone();
-        set.spawn(async move {
-            tun_to_transport(queue_id, queue_cloned, tun_tx_cloned).await
-        });
+        set.spawn(async move { tun_to_transport(queue_id, queue_cloned, tun_tx_cloned).await });
     }
 
     if let Some(first_queue) = opened_arc.first() {
         let q_write = first_queue.clone();
-        set.spawn(async move {
-            transport_to_tun(q_write, transport_rx).await
-        });
+        set.spawn(async move { transport_to_tun(q_write, transport_rx).await });
     }
 
     if let Some(listen_addr) = args.listen {
         let listener = QuicListener::bind(listen_addr)?;
         let t_tx = tun_tx.clone();
         let tr_tx = transport_tx.clone();
-        set.spawn(async move {
-            accept_incoming(listener, t_tx, tr_tx).await
-        });
+        set.spawn(async move { accept_incoming(listener, t_tx, tr_tx).await });
     }
 
     if let Some(peer_addr) = args.peer {
         let t_rx = tun_tx.subscribe();
         let tr_tx = transport_tx.clone();
-        set.spawn(async move {
-            connect_to_peer(peer_addr, t_rx, tr_tx).await
-        });
+        set.spawn(async move { connect_to_peer(peer_addr, t_rx, tr_tx).await });
     }
 
     while let Some(result) = set.join_next().await {

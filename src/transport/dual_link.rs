@@ -294,15 +294,15 @@ mod tests {
 
     use super::*;
 
-    fn build_transport(
-        policy: SelectionPolicy,
-    ) -> (
+    type MockTransportParts = (
         DualLinkTransport,
         mpsc::Receiver<OutboundPacket>,
         mpsc::Receiver<OutboundPacket>,
         mpsc::Sender<Vec<u8>>,
         mpsc::Sender<Vec<u8>>,
-    ) {
+    );
+
+    fn build_transport(policy: SelectionPolicy) -> MockTransportParts {
         let (quic_send_tx, quic_send_rx) = mpsc::channel(8);
         let (tcp_send_tx, tcp_send_rx) = mpsc::channel(8);
         let (quic_in_tx, quic_in_rx) = mpsc::channel(8);

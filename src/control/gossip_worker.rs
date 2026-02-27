@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::control::peer_manager::{GossipApplyStats, PeerManager};
 use crate::proto::gossip::{GossipPull, GossipPush, GossipSync, compute_pull};
 use crate::proto::node_record::NodeId;
+use crate::proto::wire::{GossipPullWire, GossipPushWire, GossipSyncWire, WireMessage};
 
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
@@ -61,8 +62,53 @@ impl GossipWorker {
         self.peers.apply_gossip_push(push, now_ms)
     }
 
+    pub fn handle_gossip_message(&self, msg: &WireMessage, now_ms: u64) -> Option<WireMessage> {
+        match msg {
+            WireMessage::GossipSync(wire_sync) => {
+                let sync = GossipSync::from(wire_sync.clone());
+                let pull = self.handle_sync(&sync);
+                if pull.want.is_empty() {
+                    None
+                } else {
+                    Some(WireMessage::GossipPull(GossipPullWire::from(pull)))
+                }
+            }
+            WireMessage::GossipPull(wire_pull) => {
+                let pull = GossipPull::from(wire_pull.clone());
+                let push = self.build_push_from_pull(&pull);
+                if push.records.is_empty() {
+                    None
+                } else {
+                    Some(WireMessage::GossipPush(GossipPushWire::from(push)))
+                }
+            }
+            WireMessage::GossipPush(wire_push) => {
+                let push = GossipPush::from(wire_push.clone());
+                self.apply_push(push, now_ms);
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub fn fanout(&self) -> usize {
         self.config.fanout
+    }
+}
+
+pub async fn gossip_sync_loop(
+    worker: GossipWorker,
+    interval: std::time::Duration,
+    tx: tokio::sync::broadcast::Sender<WireMessage>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    loop {
+        ticker.tick().await;
+        let sync = worker.build_sync();
+        let msg = WireMessage::GossipSync(GossipSyncWire::from(sync));
+        if tx.send(msg).is_err() {
+            break;
+        }
     }
 }
 
@@ -119,5 +165,39 @@ mod tests {
                 .resolve_dst(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 3)))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn handle_gossip_message_sync_returns_pull() {
+        let local = Arc::new(PeerManager::new());
+        let worker = GossipWorker::new(local, GossipConfig::default());
+
+        let mut remote_sync = worker.build_sync();
+        remote_sync
+            .digests
+            .push(record(4, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 4)), 1, 1).digest());
+
+        let msg = WireMessage::GossipSync(GossipSyncWire::from(remote_sync));
+        let reply = worker.handle_gossip_message(&msg, 1);
+
+        assert!(matches!(reply, Some(WireMessage::GossipPull(_))));
+    }
+
+    #[tokio::test]
+    async fn gossip_sync_loop_broadcasts() {
+        let local = Arc::new(PeerManager::new());
+        let worker = GossipWorker::new(local, GossipConfig::default());
+        let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+
+        let handle = tokio::spawn(gossip_sync_loop(
+            worker,
+            std::time::Duration::from_millis(10),
+            tx,
+        ));
+
+        let msg = rx.recv().await.unwrap();
+        assert!(matches!(msg, WireMessage::GossipSync(_)));
+
+        handle.abort();
     }
 }

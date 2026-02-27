@@ -190,11 +190,11 @@ mod tests {
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let listener = QuicListener::bind(bind_addr);
 
-        if let Err(ref e) = listener {
-            if should_skip_quic_test(e) {
-                eprintln!("Skipping test: permission denied for UDP bind");
-                return;
-            }
+        if let Err(ref e) = listener
+            && should_skip_quic_test(e)
+        {
+            eprintln!("Skipping test: permission denied for UDP bind");
+            return;
         }
 
         let listener = listener.expect("failed to bind quic listener");
@@ -276,11 +276,11 @@ mod tests {
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let endpoint = QuicLink::client_endpoint(bind_addr);
 
-        if let Err(ref e) = endpoint {
-            if should_skip_quic_test(e) {
-                eprintln!("Skipping test: permission denied for UDP bind");
-                return;
-            }
+        if let Err(ref e) = endpoint
+            && should_skip_quic_test(e)
+        {
+            eprintln!("Skipping test: permission denied for UDP bind");
+            return;
         }
 
         let endpoint = endpoint.expect("failed to create client endpoint");

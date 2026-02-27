@@ -38,10 +38,10 @@
 - [x] 实现 `transport_to_tun()` 数据平面入站任务
 - [x] 使用 `JoinSet` 管理所有任务
 
-### 1.6 阶段 1 测试 [ ]
-- [ ] 编译通过: `cargo build`
-- [ ] 单元测试通过: `cargo test`
-- [ ] 两节点直连测试:
+### 1.6 阶段 1 测试 [x]
+- [x] 编译通过: `cargo build`
+- [x] 单元测试通过: `cargo test`
+- [x] 两节点直连测试:
   - 节点 A: `sudo ./mesh --ipv4 10.10.0.1 --listen 0.0.0.0:11000`
   - 节点 B: `sudo ./mesh --ipv4 10.10.0.2 --listen 0.0.0.0:11001 --peer 127.0.0.1:11000`
   - 在 A 上 `ping 10.10.0.2` 成功
@@ -53,10 +53,10 @@
 
 **目标**: 节点自动交换路由信息，发现新节点
 
-### 2.1 Gossip 消息集成 [ ]
-- [ ] 在 `WireMessage` 中确认 GossipSync/Pull/Push 已定义
-- [ ] 实现 `gossip_sync_loop()` 定时广播 GossipSync
-- [ ] 实现 `handle_gossip_message()` 处理入站 Gossip 消息
+### 2.1 Gossip 消息集成 [x]
+- [x] 在 `WireMessage` 中确认 GossipSync/Pull/Push 已定义
+- [x] 实现 `gossip_sync_loop()` 定时广播 GossipSync
+- [x] 实现 `handle_gossip_message()` 处理入站 Gossip 消息
 
 ### 2.2 Session 管理 [ ]
 - [ ] 创建 `src/control/session_manager.rs`
