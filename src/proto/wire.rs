@@ -22,8 +22,6 @@ pub struct WireEndpoint {
     pub ip: WireIpAddr,
     pub port: u16,
     pub transport: u8,
-    pub observed_addrs: Vec<WireSocketAddr>,
-    pub private_addrs: Vec<WireSocketAddr>,
 }
 
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -75,8 +73,7 @@ pub enum WireMessage {
     NodeRecord(NodeRecordWire),
     EndpointReport {
         node_id: [u8; 32],
-        observed_addrs: Vec<WireEndpoint>,
-        private_addrs: Vec<WireEndpoint>,
+        addrs: Vec<WireEndpoint>,
         ts_ms: u64,
     },
     EndpointQuery {
@@ -84,8 +81,7 @@ pub enum WireMessage {
     },
     EndpointInfo {
         target: [u8; 32],
-        observed_addrs: Vec<WireEndpoint>,
-        private_addrs: Vec<WireEndpoint>,
+        addrs: Vec<WireEndpoint>,
         ts_ms: u64,
     },
     GossipSync(GossipSyncWire),
@@ -121,18 +117,6 @@ impl From<&crate::proto::node_record::Endpoint> for WireEndpoint {
                 TransportKind::Quic => 0,
                 TransportKind::TcpRelayCapable => 1,
             },
-            observed_addrs: value
-                .observed_addrs
-                .iter()
-                .copied()
-                .map(WireSocketAddr::from)
-                .collect(),
-            private_addrs: value
-                .private_addrs
-                .iter()
-                .copied()
-                .map(WireSocketAddr::from)
-                .collect(),
         }
     }
 }
@@ -146,16 +130,6 @@ impl From<WireEndpoint> for crate::proto::node_record::Endpoint {
                 0 => TransportKind::Quic,
                 _ => TransportKind::TcpRelayCapable,
             },
-            observed_addrs: value
-                .observed_addrs
-                .into_iter()
-                .map(std::net::SocketAddr::from)
-                .collect(),
-            private_addrs: value
-                .private_addrs
-                .into_iter()
-                .map(std::net::SocketAddr::from)
-                .collect(),
         }
     }
 }
@@ -315,14 +289,6 @@ mod tests {
             endpoints: vec![Endpoint {
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 4444),
                 transport: TransportKind::Quic,
-                observed_addrs: vec![SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)),
-                    44000,
-                )],
-                private_addrs: vec![SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 8)),
-                    11000,
-                )],
             }],
             epoch: 1,
             ts_ms: 1000,
@@ -494,19 +460,10 @@ mod tests {
     fn endpoint_report_roundtrip() {
         let msg = WireMessage::EndpointReport {
             node_id: [9u8; 32],
-            observed_addrs: vec![WireEndpoint {
+            addrs: vec![WireEndpoint {
                 ip: WireIpAddr::V4([203, 0, 113, 5]),
                 port: 40123,
                 transport: 0,
-                observed_addrs: vec![],
-                private_addrs: vec![],
-            }],
-            private_addrs: vec![WireEndpoint {
-                ip: WireIpAddr::V4([192, 168, 1, 23]),
-                port: 11000,
-                transport: 0,
-                observed_addrs: vec![],
-                private_addrs: vec![],
             }],
             ts_ms: 123456,
         };
@@ -516,14 +473,12 @@ mod tests {
 
         if let WireMessage::EndpointReport {
             node_id,
-            observed_addrs,
-            private_addrs,
+            addrs,
             ts_ms,
         } = decoded
         {
             assert_eq!(node_id, [9u8; 32]);
-            assert_eq!(observed_addrs.len(), 1);
-            assert_eq!(private_addrs.len(), 1);
+            assert_eq!(addrs.len(), 1);
             assert_eq!(ts_ms, 123456);
         } else {
             panic!("expected EndpointReport variant");
@@ -547,14 +502,11 @@ mod tests {
     fn endpoint_info_roundtrip() {
         let msg = WireMessage::EndpointInfo {
             target: [8u8; 32],
-            observed_addrs: vec![WireEndpoint {
+            addrs: vec![WireEndpoint {
                 ip: WireIpAddr::V6(Ipv6Addr::LOCALHOST.octets()),
                 port: 443,
                 transport: 0,
-                observed_addrs: vec![],
-                private_addrs: vec![],
             }],
-            private_addrs: vec![],
             ts_ms: 999,
         };
         let encoded = msg.encode().unwrap();
@@ -562,14 +514,12 @@ mod tests {
 
         if let WireMessage::EndpointInfo {
             target,
-            observed_addrs,
-            private_addrs,
+            addrs,
             ts_ms,
         } = decoded
         {
             assert_eq!(target, [8u8; 32]);
-            assert_eq!(observed_addrs.len(), 1);
-            assert!(private_addrs.is_empty());
+            assert_eq!(addrs.len(), 1);
             assert_eq!(ts_ms, 999);
         } else {
             panic!("expected EndpointInfo variant");
@@ -582,22 +532,18 @@ mod tests {
             ip: WireIpAddr::V4([203, 0, 113, 9]),
             port: 45000,
             transport: 0,
-            observed_addrs: vec![WireSocketAddr {
-                ip: WireIpAddr::V4([198, 51, 100, 9]),
-                port: 45001,
-            }],
-            private_addrs: vec![WireSocketAddr {
-                ip: WireIpAddr::V4([192, 168, 1, 9]),
-                port: 11000,
-            }],
         };
 
         let endpoint = crate::proto::node_record::Endpoint::from(wire.clone());
         let back = WireEndpoint::from(&endpoint);
 
-        assert_eq!(endpoint.observed_addrs.len(), 1);
-        assert_eq!(endpoint.private_addrs.len(), 1);
-        assert_eq!(back.observed_addrs.len(), 1);
-        assert_eq!(back.private_addrs.len(), 1);
+        assert_eq!(
+            endpoint.addr,
+            std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9)),
+                45000
+            )
+        );
+        assert_eq!(back.port, 45000);
     }
 }

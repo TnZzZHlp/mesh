@@ -90,8 +90,6 @@ mod tests {
             vec![Endpoint {
                 addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 3333)),
                 transport: TransportKind::Quic,
-                observed_addrs: vec![],
-                private_addrs: vec![],
             }],
             1,
             1,
@@ -116,8 +114,6 @@ mod tests {
             vec![Endpoint {
                 addr: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 3333, 0, 0)),
                 transport: TransportKind::Quic,
-                observed_addrs: vec![],
-                private_addrs: vec![],
             }],
             1,
             1,

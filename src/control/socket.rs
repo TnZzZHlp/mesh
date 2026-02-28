@@ -234,10 +234,10 @@ pub fn print_endpoint_report_table(report: &EndpointReportSnapshot) {
         Some(local) => {
             println!("Local Report:");
             println!(
-                "{:<16} {:<15} {:<12} {:<12} {:<12} {:<12} LATEST_TS",
-                "NODE ID", "VIRTUAL IP", "HOSTNAME", "OBSERVED", "PRIVATE", "CONFIGURED"
+                "{:<16} {:<15} {:<12} {:<24} {:<24} LATEST_TS",
+                "NODE ID", "VIRTUAL IP", "HOSTNAME", "LEARNED", "CONFIGURED"
             );
-            println!("{}", "-".repeat(112));
+            println!("{}", "-".repeat(120));
             print_endpoint_report_row(local);
         }
         None => {
@@ -253,10 +253,10 @@ pub fn print_endpoint_report_table(report: &EndpointReportSnapshot) {
     }
 
     println!(
-        "{:<16} {:<15} {:<12} {:<12} {:<12} {:<12} LATEST_TS",
-        "NODE ID", "VIRTUAL IP", "HOSTNAME", "OBSERVED", "PRIVATE", "CONFIGURED"
+        "{:<16} {:<15} {:<12} {:<24} {:<24} LATEST_TS",
+        "NODE ID", "VIRTUAL IP", "HOSTNAME", "LEARNED", "CONFIGURED"
     );
-    println!("{}", "-".repeat(112));
+    println!("{}", "-".repeat(120));
     for row in &report.learned {
         print_endpoint_report_row(row);
     }
@@ -264,15 +264,10 @@ pub fn print_endpoint_report_table(report: &EndpointReportSnapshot) {
 
 fn print_endpoint_report_row(row: &super::peer_manager::EndpointReportRow) {
     let hostname = row.hostname.as_deref().unwrap_or("-");
-    let observed = if row.observed_addrs.is_empty() {
+    let learned = if row.learned_addrs.is_empty() {
         "-".to_string()
     } else {
-        row.observed_addrs.join(",")
-    };
-    let private = if row.private_addrs.is_empty() {
-        "-".to_string()
-    } else {
-        row.private_addrs.join(",")
+        row.learned_addrs.join(",")
     };
     let configured = if row.configured_addrs.is_empty() {
         "-".to_string()
@@ -281,8 +276,8 @@ fn print_endpoint_report_row(row: &super::peer_manager::EndpointReportRow) {
     };
 
     println!(
-        "{:<16} {:<15} {:<12} {:<12} {:<12} {:<12} {}",
-        row.node_id, row.virtual_ip, hostname, observed, private, configured, row.latest_ts_ms
+        "{:<16} {:<15} {:<12} {:<24} {:<24} {}",
+        row.node_id, row.virtual_ip, hostname, learned, configured, row.latest_ts_ms
     );
 }
 

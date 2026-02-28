@@ -204,8 +204,6 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         endpoints.push(Endpoint {
             addr: advertise,
             transport: TransportKind::Quic,
-            observed_addrs: Vec::new(),
-            private_addrs: Vec::new(),
         });
     }
 
@@ -914,17 +912,14 @@ fn socket_addrs_to_wire(addrs: &[SocketAddr]) -> Vec<WireEndpoint> {
 async fn send_endpoint_report(
     local_record: &NodeRecord,
     worker: &GossipWorker,
-    private_addrs: &[SocketAddr],
+    local_addrs: &[SocketAddr],
     remote_node_id: NodeId,
 ) {
-    let observed = socket_addrs_to_wire(
-        &local_record
-            .endpoints
-            .iter()
-            .map(|e| e.addr)
-            .collect::<Vec<_>>(),
-    );
-    let private = socket_addrs_to_wire(private_addrs);
+    let mut addrs: Vec<SocketAddr> = local_record.endpoints.iter().map(|e| e.addr).collect();
+    addrs.extend(local_addrs.iter().copied());
+    let mut unique = HashSet::new();
+    addrs.retain(|addr| unique.insert(*addr));
+    let addrs = socket_addrs_to_wire(&addrs);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -933,8 +928,7 @@ async fn send_endpoint_report(
     let node_id = local_record.node_id;
     let msg = WireMessage::EndpointReport {
         node_id: node_id.0,
-        observed_addrs: observed,
-        private_addrs: private,
+        addrs,
         ts_ms,
     };
     let _ = worker.sessions.send_to(&remote_node_id, &msg, None).await;

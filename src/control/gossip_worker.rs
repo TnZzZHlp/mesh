@@ -395,8 +395,7 @@ pub fn spawn_session_loop(
                         }
                         WireMessage::EndpointReport {
                             node_id: report_node_id,
-                            observed_addrs,
-                            private_addrs,
+                            addrs,
                             ts_ms,
                         } => {
                             let reporter = NodeId(report_node_id);
@@ -409,19 +408,15 @@ pub fn spawn_session_loop(
                                 continue;
                             }
 
-                            let observed = wire_endpoints_to_socket_addrs(observed_addrs);
-                            let private = wire_endpoints_to_socket_addrs(private_addrs);
-                            worker
-                                .peers
-                                .apply_endpoint_info(reporter, observed, private, ts_ms);
+                            let addrs = wire_endpoints_to_socket_addrs(addrs);
+                            worker.peers.apply_endpoint_info(reporter, addrs, ts_ms);
                         }
                         WireMessage::EndpointQuery { target } => {
                             let target = NodeId(target);
                             if let Some(snapshot) = worker.peers.endpoint_info(target) {
                                 let reply = WireMessage::EndpointInfo {
                                     target: target.0,
-                                    observed_addrs: socket_addrs_to_wire_endpoints(snapshot.observed_addrs),
-                                    private_addrs: socket_addrs_to_wire_endpoints(snapshot.private_addrs),
+                                    addrs: socket_addrs_to_wire_endpoints(snapshot.addrs),
                                     ts_ms: snapshot.ts_ms,
                                 };
                                 let _ = session.send(&reply).await;
@@ -429,15 +424,13 @@ pub fn spawn_session_loop(
                         }
                         WireMessage::EndpointInfo {
                             target,
-                            observed_addrs,
-                            private_addrs,
+                            addrs,
                             ts_ms,
                         } => {
                             let target = NodeId(target);
                             worker.peers.apply_endpoint_info(
                                 target,
-                                wire_endpoints_to_socket_addrs(observed_addrs),
-                                wire_endpoints_to_socket_addrs(private_addrs),
+                                wire_endpoints_to_socket_addrs(addrs),
                                 ts_ms,
                             );
                         }
@@ -676,8 +669,6 @@ mod tests {
             vec![Endpoint {
                 addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 1000)),
                 transport: TransportKind::Quic,
-                observed_addrs: vec![],
-                private_addrs: vec![],
             }],
             epoch,
             ts_ms,
