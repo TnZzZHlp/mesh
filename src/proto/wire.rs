@@ -23,6 +23,14 @@ pub struct WireEndpoint {
     pub port: u16,
     pub transport: u8,
     pub nat: u8,
+    pub observed_addrs: Vec<WireSocketAddr>,
+    pub private_addrs: Vec<WireSocketAddr>,
+}
+
+#[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct WireSocketAddr {
+    pub ip: WireIpAddr,
+    pub port: u16,
 }
 
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -111,6 +119,18 @@ impl From<&crate::proto::node_record::Endpoint> for WireEndpoint {
                 NatType::Cone => 1,
                 NatType::Symmetric => 2,
             },
+            observed_addrs: value
+                .observed_addrs
+                .iter()
+                .copied()
+                .map(WireSocketAddr::from)
+                .collect(),
+            private_addrs: value
+                .private_addrs
+                .iter()
+                .copied()
+                .map(WireSocketAddr::from)
+                .collect(),
         }
     }
 }
@@ -129,7 +149,32 @@ impl From<WireEndpoint> for crate::proto::node_record::Endpoint {
                 2 => NatType::Symmetric,
                 _ => NatType::Unknown,
             },
+            observed_addrs: value
+                .observed_addrs
+                .into_iter()
+                .map(std::net::SocketAddr::from)
+                .collect(),
+            private_addrs: value
+                .private_addrs
+                .into_iter()
+                .map(std::net::SocketAddr::from)
+                .collect(),
         }
+    }
+}
+
+impl From<std::net::SocketAddr> for WireSocketAddr {
+    fn from(value: std::net::SocketAddr) -> Self {
+        Self {
+            ip: WireIpAddr::from(value.ip()),
+            port: value.port(),
+        }
+    }
+}
+
+impl From<WireSocketAddr> for std::net::SocketAddr {
+    fn from(value: WireSocketAddr) -> Self {
+        std::net::SocketAddr::new(value.ip.into(), value.port)
     }
 }
 
@@ -274,6 +319,14 @@ mod tests {
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 4444),
                 transport: TransportKind::Quic,
                 nat: NatType::Unknown,
+                observed_addrs: vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)),
+                    44000,
+                )],
+                private_addrs: vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 8)),
+                    11000,
+                )],
             }],
             epoch: 1,
             ts_ms: 1000,
@@ -412,12 +465,16 @@ mod tests {
                 port: 40123,
                 transport: 0,
                 nat: 0,
+                observed_addrs: vec![],
+                private_addrs: vec![],
             }],
             private_addrs: vec![WireEndpoint {
                 ip: WireIpAddr::V4([192, 168, 1, 23]),
                 port: 11000,
                 transport: 0,
                 nat: 0,
+                observed_addrs: vec![],
+                private_addrs: vec![],
             }],
             ts_ms: 123456,
         };
@@ -463,6 +520,8 @@ mod tests {
                 port: 443,
                 transport: 0,
                 nat: 0,
+                observed_addrs: vec![],
+                private_addrs: vec![],
             }],
             private_addrs: vec![],
             ts_ms: 999,
@@ -484,5 +543,28 @@ mod tests {
         } else {
             panic!("expected EndpointInfo variant");
         }
+    }
+
+    #[test]
+    fn wire_endpoint_unknown_nat_maps_to_unknown() {
+        let wire = WireEndpoint {
+            ip: WireIpAddr::V4([203, 0, 113, 9]),
+            port: 45000,
+            transport: 0,
+            nat: 99,
+            observed_addrs: vec![WireSocketAddr {
+                ip: WireIpAddr::V4([198, 51, 100, 9]),
+                port: 45001,
+            }],
+            private_addrs: vec![WireSocketAddr {
+                ip: WireIpAddr::V4([192, 168, 1, 9]),
+                port: 11000,
+            }],
+        };
+
+        let endpoint = crate::proto::node_record::Endpoint::from(wire);
+        assert_eq!(endpoint.nat, NatType::Unknown);
+        assert_eq!(endpoint.observed_addrs.len(), 1);
+        assert_eq!(endpoint.private_addrs.len(), 1);
     }
 }

@@ -67,6 +67,8 @@ pub struct Endpoint {
     pub addr: SocketAddr,
     pub transport: TransportKind,
     pub nat: NatType,
+    pub observed_addrs: Vec<SocketAddr>,
+    pub private_addrs: Vec<SocketAddr>,
 }
 
 impl Endpoint {
@@ -75,6 +77,8 @@ impl Endpoint {
             addr,
             transport: TransportKind::Quic,
             nat: NatType::Unknown,
+            observed_addrs: Vec::new(),
+            private_addrs: Vec::new(),
         }
     }
 }
@@ -114,6 +118,8 @@ struct CanonicalEndpoint {
     addr: CanonicalSocketAddr,
     transport: u8,
     nat: u8,
+    observed_addrs: Vec<CanonicalSocketAddr>,
+    private_addrs: Vec<CanonicalSocketAddr>,
 }
 
 impl From<&Endpoint> for CanonicalEndpoint {
@@ -122,6 +128,16 @@ impl From<&Endpoint> for CanonicalEndpoint {
             addr: CanonicalSocketAddr::from(&value.addr),
             transport: value.transport.canonical_tag(),
             nat: value.nat.canonical_tag(),
+            observed_addrs: value
+                .observed_addrs
+                .iter()
+                .map(CanonicalSocketAddr::from)
+                .collect(),
+            private_addrs: value
+                .private_addrs
+                .iter()
+                .map(CanonicalSocketAddr::from)
+                .collect(),
         }
     }
 }
@@ -260,6 +276,14 @@ mod tests {
                 addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 4444)),
                 transport: TransportKind::Quic,
                 nat: NatType::Unknown,
+                observed_addrs: vec![SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(203, 0, 113, 10),
+                    41000,
+                ))],
+                private_addrs: vec![SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(192, 168, 1, 20),
+                    11000,
+                ))],
             }],
             1,
             1000,

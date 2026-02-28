@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +26,8 @@ use crate::proto::wire::{GossipPushWire, NodeRecordWire, WireEndpoint, WireMessa
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::QuicEndpoint;
 use crate::tun::device::{Ipv6Config, TunQueue};
+
+const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Debug, Parser)]
 #[command(author, version, about = "Mesh P2P Network")]
@@ -120,6 +123,8 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
             addr: advertise,
             transport: TransportKind::Quic,
             nat: NatType::Unknown,
+            observed_addrs: Vec::new(),
+            private_addrs: Vec::new(),
         });
     }
 
@@ -408,9 +413,50 @@ async fn connect_to_peer(
     gossip_tx: broadcast::Sender<WireMessage>,
     private_addrs: Arc<Vec<SocketAddr>>,
 ) -> Result<()> {
-    info!(%peer_addr, "正在连接初始节点");
-    let link = endpoint.connect(peer_addr).await?;
-    info!(%peer_addr, "已连接初始节点");
+    let mut candidates = vec![peer_addr];
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    if let Some(node_id) = worker.peers.find_node_by_endpoint(peer_addr) {
+        candidates.extend(worker.peers.connection_candidates(
+            node_id,
+            now_ms,
+            LEARNED_ENDPOINT_MAX_AGE_MS,
+        ));
+    }
+
+    let mut unique = HashSet::new();
+    candidates.retain(|addr| unique.insert(*addr));
+
+    info!(%peer_addr, candidates = ?candidates, "正在连接初始节点（候选迭代）");
+
+    let mut last_err = None;
+    let mut selected_addr = None;
+    let mut maybe_link = None;
+    for candidate in &candidates {
+        match endpoint.connect(*candidate).await {
+            Ok(link) => {
+                selected_addr = Some(*candidate);
+                maybe_link = Some(link);
+                break;
+            }
+            Err(e) => {
+                warn!(%candidate, error = %e, "连接候选地址失败，尝试下一个");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    let Some(link) = maybe_link else {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        anyhow::bail!("没有可用的候选地址用于连接初始节点");
+    };
+    let selected_addr = selected_addr.unwrap_or(peer_addr);
+    info!(candidate = %selected_addr, "已连接初始节点");
 
     let remote_addr = link.remote_address();
     let (transport, runtime) = DualLinkTransport::with_quic_only(

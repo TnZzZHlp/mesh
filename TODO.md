@@ -95,10 +95,10 @@
 - [x] 定义地址优先级策略：`recent public > configured peer > private`
 - [x] 增加地址过期机制（基于 `ts_ms`）避免脏地址长期污染
 
-### 3.3 节点记录与路由集成 [ ]
-- [ ] 在 `NodeRecord.Endpoint` 中存储 `observed_addrs` 与 `private_addrs`
-- [ ] 保留 `NatType` 字段但允许 `Unknown`（不再作为连接前置条件）
-- [ ] `PeerManager` 统一维护并去重地址集合，供 `connect_to_peer()` 迭代尝试
+### 3.3 节点记录与路由集成 [x]
+- [x] 在 `NodeRecord.Endpoint` 中存储 `observed_addrs` 与 `private_addrs`
+- [x] 保留 `NatType` 字段但允许 `Unknown`（不再作为连接前置条件）
+- [x] `PeerManager` 统一维护并去重地址集合，供 `connect_to_peer()` 迭代尝试
 
 ### 3.4 阶段 3 测试 [ ]
 - [ ] 新增命令: `./mesh --report-endpoint` 打印本地上报与回传结果

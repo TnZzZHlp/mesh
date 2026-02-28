@@ -110,6 +110,8 @@ impl PeerManager {
 
                 let old_ip = existing.node_record.virtual_ip;
                 existing.node_record = record.clone();
+                Self::ingest_record_endpoint_addrs(&mut existing, record.ts_ms);
+                Self::refresh_record_endpoint_addr_sets(&mut existing);
                 existing.last_seen_ms = now_ms;
                 existing.health = PeerHealth::Alive;
                 drop(existing);
@@ -131,9 +133,8 @@ impl PeerManager {
 
                 let node_id = record.node_id;
                 self.by_virtual_ip.insert(record.virtual_ip, node_id);
-                self.by_node.insert(
-                    node_id,
-                    PeerState {
+                self.by_node.insert(node_id, {
+                    let mut state = PeerState {
                         node_record: record,
                         observed_endpoints: Vec::new(),
                         private_endpoints: Vec::new(),
@@ -141,8 +142,12 @@ impl PeerManager {
                         path_state: LinkState::new(),
                         last_seen_ms: now_ms,
                         health: PeerHealth::Alive,
-                    },
-                );
+                    };
+                    let ts_ms = state.node_record.ts_ms;
+                    Self::ingest_record_endpoint_addrs(&mut state, ts_ms);
+                    Self::refresh_record_endpoint_addr_sets(&mut state);
+                    state
+                });
                 UpdateResult::Inserted
             }
         }
@@ -250,12 +255,14 @@ impl PeerManager {
     pub fn add_observed_endpoint_at(&self, node_id: NodeId, addr: SocketAddr, ts_ms: u64) {
         if let Some(mut state) = self.by_node.get_mut(&node_id) {
             Self::upsert_timed_addr(&mut state.observed_endpoints, addr, ts_ms);
+            Self::refresh_record_endpoint_addr_sets(&mut state);
         }
     }
 
     pub fn add_private_endpoint_at(&self, node_id: NodeId, addr: SocketAddr, ts_ms: u64) {
         if let Some(mut state) = self.by_node.get_mut(&node_id) {
             Self::upsert_timed_addr(&mut state.private_endpoints, addr, ts_ms);
+            Self::refresh_record_endpoint_addr_sets(&mut state);
         }
     }
 
@@ -273,7 +280,31 @@ impl PeerManager {
             for addr in private_addrs {
                 Self::upsert_timed_addr(&mut state.private_endpoints, addr, ts_ms);
             }
+            Self::refresh_record_endpoint_addr_sets(&mut state);
         }
+    }
+
+    pub fn connection_candidates(
+        &self,
+        node_id: NodeId,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Vec<SocketAddr> {
+        let Some(state) = self.by_node.get(&node_id) else {
+            return Vec::new();
+        };
+        Self::merge_endpoint_candidates(&state, now_ms, max_age_ms)
+    }
+
+    pub fn find_node_by_endpoint(&self, addr: SocketAddr) -> Option<NodeId> {
+        for entry in &self.by_node {
+            let node_id = *entry.key();
+            let state = entry.value();
+            if Self::merge_endpoint_candidates(state, u64::MAX, u64::MAX).contains(&addr) {
+                return Some(node_id);
+            }
+        }
+        None
     }
 
     pub fn endpoint_info(&self, node_id: NodeId) -> Option<EndpointInfoSnapshot> {
@@ -351,6 +382,58 @@ impl PeerManager {
         items.push(ObservedAddr::new(addr, ts_ms));
     }
 
+    fn ingest_record_endpoint_addrs(state: &mut PeerState, ts_ms: u64) {
+        for endpoint in &state.node_record.endpoints {
+            for addr in &endpoint.observed_addrs {
+                Self::upsert_timed_addr(&mut state.observed_endpoints, *addr, ts_ms);
+            }
+            for addr in &endpoint.private_addrs {
+                Self::upsert_timed_addr(&mut state.private_endpoints, *addr, ts_ms);
+            }
+        }
+    }
+
+    fn refresh_record_endpoint_addr_sets(state: &mut PeerState) {
+        let mut observed = Vec::new();
+        let mut seen_observed = HashSet::new();
+        let mut timed_observed = state.observed_endpoints.clone();
+        timed_observed.sort_by_key(|e| std::cmp::Reverse(e.ts_ms));
+        for entry in timed_observed {
+            if seen_observed.insert(entry.addr) {
+                observed.push(entry.addr);
+            }
+        }
+        for endpoint in &state.node_record.endpoints {
+            for addr in &endpoint.observed_addrs {
+                if seen_observed.insert(*addr) {
+                    observed.push(*addr);
+                }
+            }
+        }
+
+        let mut private = Vec::new();
+        let mut seen_private = HashSet::new();
+        let mut timed_private = state.private_endpoints.clone();
+        timed_private.sort_by_key(|e| std::cmp::Reverse(e.ts_ms));
+        for entry in timed_private {
+            if seen_private.insert(entry.addr) {
+                private.push(entry.addr);
+            }
+        }
+        for endpoint in &state.node_record.endpoints {
+            for addr in &endpoint.private_addrs {
+                if seen_private.insert(*addr) {
+                    private.push(*addr);
+                }
+            }
+        }
+
+        for endpoint in &mut state.node_record.endpoints {
+            endpoint.observed_addrs = observed.clone();
+            endpoint.private_addrs = private.clone();
+        }
+    }
+
     fn merge_endpoint_candidates(
         state: &PeerState,
         now_ms: u64,
@@ -385,6 +468,26 @@ impl PeerManager {
             }
         }
 
+        let endpoint_embedded_fresh = now_ms.saturating_sub(state.last_seen_ms) <= max_age_ms;
+
+        if endpoint_embedded_fresh {
+            for endpoint in &state.node_record.endpoints {
+                for addr in &endpoint.observed_addrs {
+                    if seen.insert(*addr) {
+                        output.push(*addr);
+                    }
+                }
+            }
+
+            for endpoint in &state.node_record.endpoints {
+                for addr in &endpoint.private_addrs {
+                    if seen.insert(*addr) {
+                        output.push(*addr);
+                    }
+                }
+            }
+        }
+
         for endpoint in &state.node_record.endpoints {
             if seen.insert(endpoint.addr) {
                 output.push(endpoint.addr);
@@ -416,6 +519,8 @@ mod tests {
                 addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 3000)),
                 transport: TransportKind::Quic,
                 nat: NatType::Unknown,
+                observed_addrs: vec![],
+                private_addrs: vec![],
             }],
             epoch,
             ts_ms,
@@ -474,6 +579,8 @@ mod tests {
                 addr: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 3000, 0, 0)),
                 transport: TransportKind::Quic,
                 nat: NatType::Unknown,
+                observed_addrs: vec![],
+                private_addrs: vec![],
             }],
             1,
             1,

@@ -12,12 +12,14 @@ use crate::control::session_manager::{SessionHandle, SessionManager};
 use crate::proto::gossip::{
     GossipPull, GossipPush, GossipSync, compute_missing_for_remote, compute_pull,
 };
-use crate::proto::node_record::{NodeId, NodeRecord, TransportKind};
+use crate::proto::node_record::{NodeId, NodeRecord};
 use crate::proto::wire::{
     GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireEndpoint, WireMessage,
 };
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::QuicEndpoint;
+
+const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
@@ -206,12 +208,14 @@ impl GossipWorker {
         tokio::spawn(async move {
             info!(%node_id, "尝试连接新发现的节点");
 
-            let quic_endpoints: Vec<_> = record
-                .endpoints
-                .iter()
-                .filter(|e| matches!(e.transport, TransportKind::Quic))
-                .map(|e| e.addr)
-                .collect();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let quic_endpoints =
+                worker
+                    .peers
+                    .connection_candidates(node_id, now_ms, LEARNED_ENDPOINT_MAX_AGE_MS);
 
             if quic_endpoints.is_empty() {
                 warn!(%node_id, "未找到发现节点的 QUIC 端点，尝试向已连接节点查询 EndpointInfo");
@@ -459,6 +463,8 @@ mod tests {
                 addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 1000)),
                 transport: TransportKind::Quic,
                 nat: NatType::Unknown,
+                observed_addrs: vec![],
+                private_addrs: vec![],
             }],
             epoch,
             ts_ms,
