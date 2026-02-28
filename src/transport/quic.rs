@@ -224,7 +224,7 @@ impl QuicLink {
                     Ok(pair) => pair,
                     Err(quinn::ConnectionError::LocallyClosed) => break,
                     Err(err) => {
-                        warn!(error = %err, "QUIC accept_bi 失败");
+                        warn!(error = %err, "QUIC 连接已断开，关闭接收通道");
                         break;
                     }
                 };
@@ -259,6 +259,7 @@ impl QuicLink {
                     }
                 });
             }
+            drop(inbound_tx);
         });
 
         (send_task, recv_task)

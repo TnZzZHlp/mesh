@@ -370,6 +370,11 @@ pub fn spawn_session_loop(
                             let pong = WireMessage::HeartbeatPong { ts_ms, seq };
                             if let Err(e) = session.send(&pong).await {
                                 debug!(error = %e, "发送 HeartbeatPong 失败");
+                                let err_str = e.to_string();
+                                if err_str.contains("Closed") || err_str.contains("channel closed") {
+                                    warn!(%node_id, %hostname, "传输通道已关闭，立即退出会话循环");
+                                    break;
+                                }
                             }
                         }
                         WireMessage::HeartbeatPong { ts_ms, seq } => {
@@ -474,6 +479,11 @@ pub fn spawn_session_loop(
                         let _ = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
                         stable_heartbeat_successes = 0;
                         let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatTimeout, now_ms);
+                        let err_str = e.to_string();
+                        if err_str.contains("Closed") || err_str.contains("channel closed") {
+                            warn!(%node_id, %hostname, "传输通道已关闭，立即退出会话循环");
+                            break;
+                        }
                     } else {
                         awaiting_pong_deadline_ms = Some(now_ms.saturating_add(HEARTBEAT_TIMEOUT.as_millis() as u64));
                     }
@@ -531,6 +541,11 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn is_fatal_send_error(e: &anyhow::Error) -> bool {
+    let err_str = e.to_string();
+    err_str.contains("Closed") || err_str.contains("channel closed")
 }
 
 async fn attempt_session_rebind(
