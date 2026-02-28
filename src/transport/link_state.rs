@@ -11,6 +11,8 @@ pub enum LinkEvent {
     QuicTimeout,
     RelayOk,
     TcpOk,
+    HeartbeatOk,
+    HeartbeatTimeout,
     ProbeTick,
 }
 
@@ -26,9 +28,12 @@ pub struct LinkState {
     active: LinkPath,
     quic_timeout_count: u8,
     quic_recovery_success: u8,
+    heartbeat_timeout_count: u8,
+    tcp_stable_success_count: u8,
     last_transition_ms: u64,
     quic_timeout_threshold: u8,
     quic_recovery_success_threshold: u8,
+    heartbeat_timeout_threshold: u8,
     quic_recovery_window_ms: u64,
 }
 
@@ -44,9 +49,12 @@ impl LinkState {
             active: LinkPath::QuicDirect,
             quic_timeout_count: 0,
             quic_recovery_success: 0,
+            heartbeat_timeout_count: 0,
+            tcp_stable_success_count: 0,
             last_transition_ms: 0,
             quic_timeout_threshold: 3,
             quic_recovery_success_threshold: 3,
+            heartbeat_timeout_threshold: 3,
             quic_recovery_window_ms: 10_000,
         }
     }
@@ -66,8 +74,27 @@ impl LinkState {
                     None
                 }
             }
+            LinkEvent::HeartbeatOk => self.on_heartbeat_ok(),
+            LinkEvent::HeartbeatTimeout => self.on_heartbeat_timeout(now_ms, event),
             LinkEvent::TcpOk | LinkEvent::ProbeTick => None,
         }
+    }
+
+    fn on_heartbeat_ok(&mut self) -> Option<Transition> {
+        self.heartbeat_timeout_count = 0;
+        self.tcp_stable_success_count = self.tcp_stable_success_count.saturating_add(1);
+        None
+    }
+
+    fn on_heartbeat_timeout(&mut self, now_ms: u64, event: LinkEvent) -> Option<Transition> {
+        self.tcp_stable_success_count = 0;
+        self.heartbeat_timeout_count = self.heartbeat_timeout_count.saturating_add(1);
+
+        if self.heartbeat_timeout_count < self.heartbeat_timeout_threshold {
+            return None;
+        }
+
+        self.switch_to(LinkPath::TcpRelay, now_ms, event)
     }
 
     fn on_quic_ok(&mut self, now_ms: u64, event: LinkEvent) -> Option<Transition> {
@@ -118,6 +145,8 @@ impl LinkState {
         self.last_transition_ms = now_ms;
         self.quic_timeout_count = 0;
         self.quic_recovery_success = 0;
+        self.heartbeat_timeout_count = 0;
+        self.tcp_stable_success_count = 0;
         Some(Transition {
             from: old,
             to: target,
@@ -172,6 +201,26 @@ mod tests {
         let transition = state.apply(LinkEvent::QuicOk, 10_005).unwrap();
         assert_eq!(transition.from, LinkPath::QuicRelay);
         assert_eq!(transition.to, LinkPath::QuicDirect);
+        assert_eq!(state.active_path(), LinkPath::QuicDirect);
+    }
+
+    #[test]
+    fn heartbeat_failures_fallback_to_tcp_relay() {
+        let mut state = LinkState::new();
+        assert_eq!(state.apply(LinkEvent::HeartbeatTimeout, 1), None);
+        assert_eq!(state.apply(LinkEvent::HeartbeatTimeout, 2), None);
+
+        let transition = state.apply(LinkEvent::HeartbeatTimeout, 3).unwrap();
+        assert_eq!(transition.from, LinkPath::QuicDirect);
+        assert_eq!(transition.to, LinkPath::TcpRelay);
+        assert_eq!(state.active_path(), LinkPath::TcpRelay);
+    }
+
+    #[test]
+    fn heartbeat_ok_does_not_force_transition() {
+        let mut state = LinkState::new();
+        assert_eq!(state.apply(LinkEvent::HeartbeatOk, 1), None);
+        assert_eq!(state.apply(LinkEvent::HeartbeatOk, 2), None);
         assert_eq!(state.active_path(), LinkPath::QuicDirect);
     }
 }

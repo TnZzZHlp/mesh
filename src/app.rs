@@ -17,8 +17,10 @@ use crate::control::gossip_worker::{
 };
 use crate::control::peer_manager::{PeerManager, UpdateResult};
 use crate::control::session::Session;
-use crate::control::session_manager::{SessionHandle, SessionManager};
-use crate::control::socket::{self, print_endpoint_report_table, print_peers_table};
+use crate::control::session_manager::{SessionHandle, SessionKind, SessionManager};
+use crate::control::socket::{
+    self, print_endpoint_report_table, print_link_state_table, print_peers_table,
+};
 use crate::core::router::Router;
 use crate::nat::collect_private_addrs;
 use crate::proto::gossip::GossipPush;
@@ -34,8 +36,14 @@ const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 #[derive(Debug, Parser)]
 #[command(author, version, about = "Mesh P2P Network")]
 pub struct Cli {
+    #[arg(long)]
+    pub show_link_state: bool,
+
+    #[arg(long, default_value = "/var/run/mesh.sock")]
+    pub socket: PathBuf,
+
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -43,6 +51,7 @@ pub enum Command {
     Daemon(DaemonArgs),
     Peers(PeersArgs),
     ReportEndpoint(ReportEndpointArgs),
+    ShowLinkState(ShowLinkStateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -99,15 +108,27 @@ pub struct ReportEndpointArgs {
     pub socket: PathBuf,
 }
 
+#[derive(Debug, Args)]
+pub struct ShowLinkStateArgs {
+    #[arg(long, default_value = "/var/run/mesh.sock")]
+    pub socket: PathBuf,
+}
+
 fn get_hostname() -> Option<String> {
     hostname::get().ok().and_then(|h| h.into_string().ok())
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
+    if cli.show_link_state {
+        return run_show_link_state(ShowLinkStateArgs { socket: cli.socket }).await;
+    }
+
     match cli.command {
-        Command::Daemon(args) => run_daemon(args).await,
-        Command::Peers(args) => run_peers(args).await,
-        Command::ReportEndpoint(args) => run_report_endpoint(args).await,
+        Some(Command::Daemon(args)) => run_daemon(args).await,
+        Some(Command::Peers(args)) => run_peers(args).await,
+        Some(Command::ReportEndpoint(args)) => run_report_endpoint(args).await,
+        Some(Command::ShowLinkState(args)) => run_show_link_state(args).await,
+        None => anyhow::bail!("no command provided; try 'mesh daemon' or use --show-link-state"),
     }
 }
 
@@ -120,6 +141,12 @@ async fn run_peers(args: PeersArgs) -> Result<()> {
 async fn run_report_endpoint(args: ReportEndpointArgs) -> Result<()> {
     let report = socket::report_endpoint_client(&args.socket).await?;
     print_endpoint_report_table(&report);
+    Ok(())
+}
+
+async fn run_show_link_state(args: ShowLinkStateArgs) -> Result<()> {
+    let snapshot = socket::show_link_state_client(&args.socket).await?;
+    print_link_state_table(&snapshot);
     Ok(())
 }
 
@@ -359,9 +386,37 @@ async fn tun_to_transport(
                 let hostname = peer_manager
                     .get_hostname(decision.node_id)
                     .unwrap_or_else(|| "-".to_string());
-                if let Some(res) = session_manager.send_data(&decision.node_id, payload).await {
-                    if let Err(e) = res {
-                        error!(%decision.node_id, %hostname, error = %e, "向节点发送数据失败");
+                if let Some(res) = session_manager
+                    .send_data(&decision.node_id, payload, Some(decision.path))
+                    .await
+                {
+                    match res {
+                        Err(e) => {
+                            error!(%decision.node_id, %hostname, error = %e, "向节点发送数据失败");
+                        }
+                        Ok(path) => {
+                            let now_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as u64;
+                            match path {
+                                crate::transport::link_state::LinkPath::QuicDirect
+                                | crate::transport::link_state::LinkPath::QuicRelay => {
+                                    let _ = peer_manager.report_link_event(
+                                        decision.node_id,
+                                        crate::transport::link_state::LinkEvent::QuicOk,
+                                        now_ms,
+                                    );
+                                }
+                                crate::transport::link_state::LinkPath::TcpRelay => {
+                                    let _ = peer_manager.report_link_event(
+                                        decision.node_id,
+                                        crate::transport::link_state::LinkEvent::TcpOk,
+                                        now_ms,
+                                    );
+                                }
+                            }
+                        }
                     }
                 } else {
                     warn!(%decision.node_id, %hostname, "路由目标没有活跃会话");
@@ -444,10 +499,10 @@ async fn handle_incoming_link(
             register_and_spawn_session(
                 session,
                 node_id,
+                SessionKind::Quic,
                 worker.clone(),
                 transport_tx,
                 remote_addr,
-                None,
                 None,
             );
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
@@ -520,10 +575,10 @@ async fn handle_incoming_tcp_stream(
             register_and_spawn_session(
                 session,
                 node_id,
+                SessionKind::Tcp,
                 worker.clone(),
                 transport_tx,
                 remote_addr,
-                None,
                 None,
             );
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
@@ -642,11 +697,11 @@ async fn connect_to_peer(
             register_and_spawn_session(
                 session,
                 node_id,
+                SessionKind::Quic,
                 worker.clone(),
                 transport_tx,
                 remote_addr,
                 Some(peer_addr),
-                None,
             );
 
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
@@ -717,11 +772,11 @@ async fn connect_to_peer_tcp(
             register_and_spawn_session(
                 session,
                 node_id,
+                SessionKind::Tcp,
                 worker.clone(),
                 transport_tx,
                 peer_addr,
                 Some(peer_addr),
-                None,
             );
 
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
@@ -740,11 +795,11 @@ async fn connect_to_peer_tcp(
 fn register_and_spawn_session(
     session: Session,
     node_id: NodeId,
+    session_kind: SessionKind,
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
     remote_addr: SocketAddr,
     configured_addr: Option<SocketAddr>,
-    observed_addr: Option<SocketAddr>,
 ) {
     let actual_session = session.clone_with_node_id(node_id);
 
@@ -755,6 +810,7 @@ fn register_and_spawn_session(
             session_id: 0,
             session: actual_session.clone(),
             data_tx,
+            kind: session_kind,
         },
     );
 
@@ -775,13 +831,15 @@ fn register_and_spawn_session(
         .peers
         .get_hostname(node_id)
         .unwrap_or_else(|| "-".to_string());
-    if let Some(obs) = observed_addr {
-        info!(%node_id, %hostname, %remote_addr, observed = %obs, "会话已识别并注册（获知外部地址）");
-    } else {
-        info!(%node_id, %hostname, %remote_addr, "会话已识别并注册");
-    }
+    info!(%node_id, %hostname, %remote_addr, "会话已识别并注册");
 
-    spawn_session_loop(actual_session, session_id, worker, transport_tx);
+    spawn_session_loop(
+        actual_session,
+        session_kind,
+        session_id,
+        worker,
+        transport_tx,
+    );
 }
 
 fn socket_addrs_to_wire(addrs: &[SocketAddr]) -> Vec<WireEndpoint> {
@@ -819,7 +877,7 @@ async fn send_endpoint_report(
         private_addrs: private,
         ts_ms,
     };
-    let _ = worker.sessions.send_to(&remote_node_id, &msg).await;
+    let _ = worker.sessions.send_to(&remote_node_id, &msg, None).await;
 }
 
 #[cfg(test)]
@@ -831,10 +889,29 @@ mod tests {
     fn cli_parses_report_endpoint_subcommand() {
         let cli = Cli::parse_from(["mesh", "report-endpoint"]);
         match cli.command {
-            Command::ReportEndpoint(args) => {
+            Some(Command::ReportEndpoint(args)) => {
                 assert_eq!(args.socket, PathBuf::from("/var/run/mesh.sock"));
             }
             _ => panic!("expected report-endpoint subcommand"),
         }
+    }
+
+    #[test]
+    fn cli_parses_show_link_state_subcommand() {
+        let cli = Cli::parse_from(["mesh", "show-link-state"]);
+        match cli.command {
+            Some(Command::ShowLinkState(args)) => {
+                assert_eq!(args.socket, PathBuf::from("/var/run/mesh.sock"));
+            }
+            _ => panic!("expected show-link-state subcommand"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_top_level_show_link_state_flag() {
+        let cli = Cli::parse_from(["mesh", "--show-link-state"]);
+        assert!(cli.show_link_state);
+        assert!(cli.command.is_none());
+        assert_eq!(cli.socket, PathBuf::from("/var/run/mesh.sock"));
     }
 }

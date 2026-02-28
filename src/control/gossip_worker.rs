@@ -8,7 +8,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::control::peer_manager::{GossipApplyStats, PeerManager, UpdateResult};
 use crate::control::session::Session;
-use crate::control::session_manager::{SessionHandle, SessionManager};
+use crate::control::session_manager::{SessionHandle, SessionKind, SessionManager};
 use crate::proto::gossip::{
     GossipPull, GossipPush, GossipSync, compute_missing_for_remote, compute_pull,
 };
@@ -25,6 +25,9 @@ use crate::transport::tcp::{
 };
 
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
+const TCP_STABLE_HEARTBEAT_THRESHOLD: u32 = 3;
+const QUIC_PROBE_INITIAL_INTERVAL_MS: u64 = 5_000;
+const QUIC_PROBE_MAX_INTERVAL_MS: u64 = 120_000;
 
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
@@ -183,7 +186,10 @@ impl GossipWorker {
                         "更新节点记录"
                     );
                     stats.updated += 1;
-                    if !self.sessions.contains(&record.node_id) {
+                    if !self
+                        .sessions
+                        .contains_kind(&record.node_id, SessionKind::Quic)
+                    {
                         self.maybe_connect_new_peer(record, transport_tx.clone());
                     }
                 }
@@ -198,7 +204,7 @@ impl GossipWorker {
         let node_id = record.node_id;
         let hostname = record.hostname.clone().unwrap_or_else(|| "-".to_string());
         let local_node_id = self.local_record.read().unwrap().node_id;
-        if self.sessions.contains(&node_id) || node_id == local_node_id {
+        if self.sessions.contains_kind(&node_id, SessionKind::Quic) || node_id == local_node_id {
             return;
         }
 
@@ -271,12 +277,14 @@ impl GossipWorker {
                     session_id: 0,
                     session: session.clone(),
                     data_tx,
+                    kind: SessionKind::Quic,
                 },
             );
 
             info!(%node_id, %hostname, "已连接到发现节点");
             crate::control::gossip_worker::spawn_session_loop(
                 session,
+                SessionKind::Quic,
                 session_id,
                 worker,
                 transport_tx,
@@ -334,6 +342,7 @@ impl GossipWorker {
 
 pub fn spawn_session_loop(
     session: Session,
+    session_kind: SessionKind,
     session_id: u64,
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
@@ -348,6 +357,9 @@ pub fn spawn_session_loop(
     tokio::spawn(async move {
         let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
         let mut awaiting_pong_deadline_ms: Option<u64> = None;
+        let mut stable_heartbeat_successes: u32 = 0;
+        let mut quic_probe_interval_ms: u64 = QUIC_PROBE_INITIAL_INTERVAL_MS;
+        let mut next_quic_probe_at_ms: u64 = now_ms().saturating_add(quic_probe_interval_ms);
 
         loop {
             tokio::select! {
@@ -370,6 +382,8 @@ pub fn spawn_session_loop(
                         WireMessage::HeartbeatPong { ts_ms, seq } => {
                             awaiting_pong_deadline_ms = None;
                             let _ = session.on_heartbeat_pong(now_ms);
+                            stable_heartbeat_successes = stable_heartbeat_successes.saturating_add(1);
+                            let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatOk, now_ms);
                             let _ = worker.peers.report_link_event(node_id, LinkEvent::TcpOk, now_ms);
                             debug!(ts_ms, seq, from = %node_id, %hostname, "收到 HeartbeatPong");
                         }
@@ -452,6 +466,8 @@ pub fn spawn_session_loop(
                     {
                         let state = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
                         let losses = session.consecutive_heartbeat_losses();
+                        stable_heartbeat_successes = 0;
+                        let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatTimeout, now_ms);
                         warn!(%node_id, %hostname, losses, ?state, "心跳超时");
 
                         if state == TcpConnectionState::Reconnecting {
@@ -470,8 +486,31 @@ pub fn spawn_session_loop(
                     if let Err(e) = session.send(&ping).await {
                         warn!(%node_id, %hostname, error = %e, "发送 HeartbeatPing 失败");
                         let _ = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
+                        stable_heartbeat_successes = 0;
+                        let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatTimeout, now_ms);
                     } else {
                         awaiting_pong_deadline_ms = Some(now_ms.saturating_add(HEARTBEAT_TIMEOUT.as_millis() as u64));
+                    }
+
+                    if session_kind == SessionKind::Tcp
+                        && stable_heartbeat_successes >= TCP_STABLE_HEARTBEAT_THRESHOLD
+                        && now_ms >= next_quic_probe_at_ms
+                        && !worker.sessions.contains_kind(&node_id, SessionKind::Quic)
+                    {
+                        let rebind_ok = attempt_session_rebind(node_id, worker.clone(), transport_tx.clone()).await;
+                        if rebind_ok {
+                            let _ = worker.peers.report_link_event(node_id, LinkEvent::QuicOk, now_ms);
+                            quic_probe_interval_ms = QUIC_PROBE_INITIAL_INTERVAL_MS;
+                            next_quic_probe_at_ms = now_ms.saturating_add(quic_probe_interval_ms);
+                        } else {
+                            let _ = worker.peers.report_link_event(node_id, LinkEvent::QuicTimeout, now_ms);
+                            quic_probe_interval_ms = (quic_probe_interval_ms.saturating_mul(2))
+                                .min(QUIC_PROBE_MAX_INTERVAL_MS);
+                            let jitter = ((quic_probe_interval_ms as f64) * 0.2 * rand::random::<f64>()) as u64;
+                            next_quic_probe_at_ms = now_ms
+                                .saturating_add(quic_probe_interval_ms)
+                                .saturating_add(jitter);
+                        }
                     }
                 }
             }
@@ -494,6 +533,10 @@ async fn attempt_session_rebind(
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
 ) -> bool {
+    if worker.sessions.contains_kind(&node_id, SessionKind::Quic) {
+        return true;
+    }
+
     let Some(endpoint) = worker.endpoint.clone() else {
         return false;
     };
@@ -533,10 +576,17 @@ async fn attempt_session_rebind(
                             session_id: 0,
                             session: rebound.clone(),
                             data_tx,
+                            kind: SessionKind::Quic,
                         },
                     );
 
-                    spawn_session_loop(rebound, session_id, worker, transport_tx);
+                    spawn_session_loop(
+                        rebound,
+                        SessionKind::Quic,
+                        session_id,
+                        worker,
+                        transport_tx,
+                    );
                     return true;
                 }
                 Err(err) => {
@@ -571,7 +621,7 @@ fn socket_addrs_to_wire_endpoints(addrs: Vec<std::net::SocketAddr>) -> Vec<WireE
 async fn request_endpoint_info(sessions: Arc<SessionManager>, target: NodeId) {
     let msg = WireMessage::EndpointQuery { target: target.0 };
     for peer in sessions.node_ids() {
-        let _ = sessions.send_to(&peer, &msg).await;
+        let _ = sessions.send_to(&peer, &msg, None).await;
     }
 }
 

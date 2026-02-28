@@ -7,16 +7,89 @@ use crate::proto::node_record::NodeId;
 use crate::proto::wire::WireMessage;
 use crate::transport::link_state::LinkPath;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionKind {
+    Quic,
+    Tcp,
+}
+
+#[derive(Clone, Debug)]
 pub struct SessionHandle {
     pub session_id: u64,
     pub session: Session,
     pub data_tx: mpsc::Sender<Vec<u8>>,
+    pub kind: SessionKind,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SessionSet {
+    quic: Option<SessionHandle>,
+    tcp: Option<SessionHandle>,
+}
+
+impl SessionSet {
+    fn is_empty(&self) -> bool {
+        self.quic.is_none() && self.tcp.is_none()
+    }
+
+    fn get_by_kind(&self, kind: SessionKind) -> Option<SessionHandle> {
+        match kind {
+            SessionKind::Quic => self.quic.clone(),
+            SessionKind::Tcp => self.tcp.clone(),
+        }
+    }
+
+    fn put(&mut self, handle: SessionHandle) {
+        match handle.kind {
+            SessionKind::Quic => self.quic = Some(handle),
+            SessionKind::Tcp => self.tcp = Some(handle),
+        }
+    }
+
+    fn remove_by_session_id(&mut self, session_id: u64) -> bool {
+        if self
+            .quic
+            .as_ref()
+            .is_some_and(|handle| handle.session_id == session_id)
+        {
+            self.quic = None;
+            return true;
+        }
+
+        if self
+            .tcp
+            .as_ref()
+            .is_some_and(|handle| handle.session_id == session_id)
+        {
+            self.tcp = None;
+            return true;
+        }
+
+        false
+    }
+
+    fn preferred_order(&self, preferred_path: Option<LinkPath>) -> Vec<SessionHandle> {
+        let mut ordered = Vec::new();
+
+        let (primary, fallback) = match preferred_path.unwrap_or(LinkPath::QuicDirect) {
+            LinkPath::QuicDirect | LinkPath::QuicRelay => (SessionKind::Quic, SessionKind::Tcp),
+            LinkPath::TcpRelay => (SessionKind::Tcp, SessionKind::Quic),
+        };
+
+        if let Some(handle) = self.get_by_kind(primary) {
+            ordered.push(handle);
+        }
+        if let Some(handle) = self.get_by_kind(fallback) {
+            ordered.push(handle);
+        }
+
+        ordered
+    }
 }
 
 #[derive(Debug)]
 pub struct SessionManager {
-    sessions: DashMap<NodeId, SessionHandle>,
+    sessions: DashMap<NodeId, SessionSet>,
     local_node_id: NodeId,
     next_session_id: AtomicU64,
 }
@@ -37,12 +110,12 @@ impl SessionManager {
     pub fn insert(&self, node_id: NodeId, mut handle: SessionHandle) -> u64 {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         handle.session_id = session_id;
-        self.sessions.insert(node_id, handle);
+        self.sessions.entry(node_id).or_default().put(handle);
         session_id
     }
 
     pub fn get(&self, node_id: &NodeId) -> bool {
-        self.sessions.contains_key(node_id)
+        self.contains(node_id)
     }
 
     pub fn remove(&self, node_id: &NodeId) {
@@ -50,16 +123,34 @@ impl SessionManager {
     }
 
     pub fn remove_if_session(&self, node_id: &NodeId, session_id: u64) -> bool {
-        if let Some(entry) = self.sessions.get(node_id)
-            && entry.session_id != session_id
-        {
-            return false;
+        let mut should_remove_node = false;
+        let removed = if let Some(mut entry) = self.sessions.get_mut(node_id) {
+            let removed = entry.remove_by_session_id(session_id);
+            if removed && entry.is_empty() {
+                should_remove_node = true;
+            }
+            removed
+        } else {
+            false
+        };
+
+        if should_remove_node {
+            let _ = self.sessions.remove(node_id);
         }
-        self.sessions.remove(node_id).is_some()
+
+        removed
     }
 
     pub fn contains(&self, node_id: &NodeId) -> bool {
-        self.sessions.contains_key(node_id)
+        self.sessions
+            .get(node_id)
+            .is_some_and(|entry| !entry.is_empty())
+    }
+
+    pub fn contains_kind(&self, node_id: &NodeId, kind: SessionKind) -> bool {
+        self.sessions
+            .get(node_id)
+            .is_some_and(|entry| entry.get_by_kind(kind).is_some())
     }
 
     pub fn len(&self) -> usize {
@@ -74,17 +165,34 @@ impl SessionManager {
         &self,
         node_id: &NodeId,
         msg: &WireMessage,
+        preferred_path: Option<LinkPath>,
     ) -> Option<Result<LinkPath, anyhow::Error>> {
-        let entry = self.sessions.get(node_id)?;
-        Some(entry.session.send(msg).await)
+        let candidates = self.sessions.get(node_id)?.preferred_order(preferred_path);
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let mut last_error = None;
+        for handle in candidates {
+            match handle.session.send(msg).await {
+                Ok(path) => return Some(Ok(path)),
+                Err(err) => last_error = Some(err),
+            }
+        }
+
+        Some(Err(
+            last_error.unwrap_or_else(|| anyhow::anyhow!("no available session"))
+        ))
     }
 
     pub async fn send_data(
         &self,
         node_id: &NodeId,
         data: Vec<u8>,
+        preferred_path: Option<LinkPath>,
     ) -> Option<Result<LinkPath, anyhow::Error>> {
-        self.send_to(node_id, &WireMessage::Data(data)).await
+        self.send_to(node_id, &WireMessage::Data(data), preferred_path)
+            .await
     }
 
     pub fn node_ids(&self) -> Vec<NodeId> {
@@ -98,8 +206,32 @@ impl SessionManager {
         let mut results = Vec::new();
         for entry in self.sessions.iter() {
             let node_id = *entry.key();
-            let result = entry.session.send(msg).await;
-            results.push((node_id, result));
+            let candidates = entry.preferred_order(None);
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let mut last_error = None;
+            let mut sent = false;
+            for handle in candidates {
+                match handle.session.send(msg).await {
+                    Ok(path) => {
+                        results.push((node_id, Ok(path)));
+                        sent = true;
+                        break;
+                    }
+                    Err(err) => {
+                        last_error = Some(err);
+                    }
+                }
+            }
+
+            if !sent {
+                results.push((
+                    node_id,
+                    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no available session"))),
+                ));
+            }
         }
         results
     }
@@ -148,6 +280,7 @@ mod tests {
                 session_id: 0,
                 session,
                 data_tx,
+                kind: SessionKind::Quic,
             },
             quic_send_rx,
         )
@@ -236,5 +369,72 @@ mod tests {
         let removed_new = manager.remove_if_session(&node_id, second_id);
         assert!(removed_new);
         assert!(!manager.get(&node_id));
+    }
+
+    #[tokio::test]
+    async fn send_prefers_tcp_handle_when_route_prefers_tcp() {
+        let manager = SessionManager::new(NodeId([0u8; 32]));
+
+        let (quic_handle, mut quic_rx) = build_mock_session_handle(42);
+        let mut tcp_handle = quic_handle.clone();
+        tcp_handle.kind = SessionKind::Tcp;
+
+        let node_id = *quic_handle.session.node_id();
+        manager.insert(node_id, quic_handle);
+        manager.insert(node_id, tcp_handle);
+
+        // Build dedicated tcp path by replacing tcp session transport with PreferTcp.
+        let (tcp_quic_send_tx, _tcp_quic_send_rx) = mpsc::channel(8);
+        let (tcp_send_tx, mut tcp_send_rx) = mpsc::channel(8);
+        let (_tcp_quic_in_tx, tcp_quic_in_rx) = mpsc::channel(8);
+        let (_tcp_in_tx, tcp_in_rx) = mpsc::channel(8);
+        let tcp_transport = DualLinkTransport::new(
+            tcp_quic_send_tx,
+            tcp_send_tx,
+            tcp_quic_in_rx,
+            tcp_in_rx,
+            SelectionPolicy::PreferTcp,
+            SendTimeouts::default(),
+        );
+        let tcp_session = Session::new(
+            node_id,
+            tcp_transport,
+            DualLinkRuntime::new(
+                tokio::spawn(async {}),
+                tokio::spawn(async {}),
+                tokio::spawn(async {}),
+                tokio::spawn(async {}),
+            ),
+        );
+
+        let (data_tx, _) = mpsc::channel(8);
+        manager.insert(
+            node_id,
+            SessionHandle {
+                session_id: 0,
+                session: tcp_session,
+                data_tx,
+                kind: SessionKind::Tcp,
+            },
+        );
+
+        let send_task = tokio::spawn(async move {
+            manager
+                .send_to(
+                    &node_id,
+                    &WireMessage::Data(vec![9, 9, 9]),
+                    Some(LinkPath::TcpRelay),
+                )
+                .await
+                .expect("session should exist")
+        });
+
+        let packet = tcp_send_rx.recv().await.unwrap();
+        let _ = packet.ack.send(Ok(()));
+        let path = send_task.await.unwrap().unwrap();
+        assert_eq!(path, LinkPath::TcpRelay);
+
+        // No packet should be sent over quic-first handle in this test path.
+        assert!(quic_rx.try_recv().is_err());
     }
 }

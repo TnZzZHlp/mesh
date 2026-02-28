@@ -96,6 +96,21 @@ pub struct EndpointReportSnapshot {
     pub learned: Vec<EndpointReportRow>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkStateRow {
+    pub node_id: String,
+    pub virtual_ip: String,
+    pub hostname: Option<String>,
+    pub health: String,
+    pub active_path: String,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LinkStateSnapshot {
+    pub rows: Vec<LinkStateRow>,
+}
+
 #[derive(Debug, Default)]
 pub struct PeerManager {
     by_node: DashMap<NodeId, PeerState>,
@@ -421,6 +436,35 @@ impl PeerManager {
 
         learned.sort_by(|a, b| a.node_id.cmp(&b.node_id));
         EndpointReportSnapshot { local, learned }
+    }
+
+    pub fn link_state_snapshot(&self) -> LinkStateSnapshot {
+        let mut rows = self
+            .by_node
+            .iter()
+            .map(|entry| {
+                let node_id = *entry.key();
+                let state = entry.value();
+                LinkStateRow {
+                    node_id: format!("{:.16}", node_id),
+                    virtual_ip: state.node_record.virtual_ip.to_string(),
+                    hostname: state.node_record.hostname.clone(),
+                    health: match state.health {
+                        PeerHealth::Alive => "alive".to_string(),
+                        PeerHealth::Suspect => "suspect".to_string(),
+                        PeerHealth::Dead => "dead".to_string(),
+                    },
+                    active_path: match state.path_state.active_path() {
+                        LinkPath::QuicDirect => "quic-direct".to_string(),
+                        LinkPath::QuicRelay => "quic-relay".to_string(),
+                        LinkPath::TcpRelay => "tcp-relay".to_string(),
+                    },
+                    last_seen_ms: state.last_seen_ms,
+                }
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        LinkStateSnapshot { rows }
     }
 
     fn upsert_timed_addr(items: &mut Vec<ObservedAddr>, addr: SocketAddr, ts_ms: u64) {
@@ -812,5 +856,21 @@ mod tests {
         assert_eq!(report.learned[0].observed_addrs, vec![observed.to_string()]);
         assert_eq!(report.learned[0].private_addrs, vec![private.to_string()]);
         assert_eq!(report.learned[0].latest_ts_ms, 2000);
+    }
+
+    #[test]
+    fn link_state_snapshot_contains_active_path() {
+        let manager = PeerManager::new();
+        let r = record(11, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 13)), 1, 1);
+        let node_id = r.node_id;
+        assert_eq!(manager.upsert_record(r, 10), UpdateResult::Inserted);
+
+        manager.report_link_event(node_id, LinkEvent::HeartbeatTimeout, 1);
+        manager.report_link_event(node_id, LinkEvent::HeartbeatTimeout, 2);
+        manager.report_link_event(node_id, LinkEvent::HeartbeatTimeout, 3);
+
+        let snapshot = manager.link_state_snapshot();
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].active_path, "tcp-relay");
     }
 }
