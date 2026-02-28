@@ -259,9 +259,28 @@ impl PeerManager {
     }
 
     pub fn snapshot_records(&self) -> Vec<NodeRecord> {
+        const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
+
         self.by_node
             .iter()
-            .map(|entry| entry.value().node_record.clone())
+            .map(|entry| {
+                let state = entry.value();
+                let mut record = state.node_record.clone();
+
+                if record.endpoints.is_empty() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+
+                    let candidates =
+                        Self::merge_endpoint_candidates(state, now_ms, LEARNED_ENDPOINT_MAX_AGE_MS);
+
+                    record.endpoints = candidates.into_iter().map(Endpoint::new_quic).collect();
+                }
+
+                record
+            })
             .collect()
     }
 
