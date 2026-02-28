@@ -82,6 +82,10 @@ impl GossipWorker {
     }
 
     pub fn add_observed_endpoint(&self, addr: std::net::SocketAddr) {
+        if !is_propagatable_addr(addr) {
+            return;
+        }
+
         let mut record = self.local_record.write().unwrap();
         if !record.has_endpoint(addr) {
             let endpoint = crate::proto::node_record::Endpoint::new_quic(addr);
@@ -331,6 +335,11 @@ impl GossipWorker {
     pub fn fanout(&self) -> usize {
         self.config.fanout
     }
+}
+
+fn is_propagatable_addr(addr: std::net::SocketAddr) -> bool {
+    let ip = addr.ip();
+    !ip.is_loopback() && !ip.is_unspecified()
 }
 
 pub fn spawn_session_loop(
@@ -694,6 +703,7 @@ fn wire_endpoints_to_socket_addrs(endpoints: Vec<WireEndpoint>) -> Vec<std::net:
 fn socket_addrs_to_wire_endpoints(addrs: Vec<std::net::SocketAddr>) -> Vec<WireEndpoint> {
     addrs
         .into_iter()
+        .filter(|addr| is_propagatable_addr(*addr))
         .map(crate::proto::node_record::Endpoint::new_quic)
         .map(|e| WireEndpoint::from(&e))
         .collect()
@@ -724,7 +734,7 @@ pub async fn gossip_sync_loop(
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     use ed25519_dalek::SigningKey;
 
@@ -888,5 +898,85 @@ mod tests {
 
         let route = peers.resolve_dst(local_vip).unwrap();
         assert!(route.endpoints.iter().any(|e| e.addr == observed));
+    }
+
+    #[test]
+    fn add_observed_endpoint_ignores_loopback_and_unspecified() {
+        let peers = Arc::new(PeerManager::new());
+        let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
+        let local_vip = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1));
+        let local = local_record(0, local_vip);
+        let initial_ts = local.ts_ms;
+        let _ = peers.upsert_record(local.clone(), initial_ts);
+
+        let worker = GossipWorker::new(
+            peers,
+            sessions,
+            local,
+            local_signing_key(0),
+            GossipConfig::default(),
+        );
+
+        worker.add_observed_endpoint(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            41001,
+        )));
+        worker.add_observed_endpoint(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            41002,
+            0,
+            0,
+        )));
+        worker.add_observed_endpoint(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            41003,
+        )));
+        worker.add_observed_endpoint(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
+            41004,
+            0,
+            0,
+        )));
+
+        let updated_local = worker.get_local_record();
+        assert_eq!(updated_local.ts_ms, initial_ts);
+        assert!(
+            !updated_local.has_endpoint(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                41001,
+            )))
+        );
+        assert!(
+            !updated_local.has_endpoint(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                41002,
+                0,
+                0,
+            )))
+        );
+    }
+
+    #[test]
+    fn socket_addrs_to_wire_endpoints_filters_loopback_and_unspecified() {
+        let addrs = vec![
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42001)),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 42002, 0, 0)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 42003)),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 42004, 0, 0)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 42005)),
+        ];
+
+        let wire = socket_addrs_to_wire_endpoints(addrs);
+        let propagated: Vec<SocketAddr> = wire
+            .into_iter()
+            .map(crate::proto::node_record::Endpoint::from)
+            .map(|e| e.addr)
+            .collect();
+
+        assert_eq!(propagated.len(), 1);
+        assert_eq!(
+            propagated[0],
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 42005))
+        );
     }
 }

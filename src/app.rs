@@ -855,9 +855,15 @@ fn socket_addrs_to_wire(addrs: &[SocketAddr]) -> Vec<WireEndpoint> {
     addrs
         .iter()
         .copied()
+        .filter(|addr| is_propagatable_addr(*addr))
         .map(Endpoint::new_quic)
         .map(|e| WireEndpoint::from(&e))
         .collect()
+}
+
+fn is_propagatable_addr(addr: SocketAddr) -> bool {
+    let ip = addr.ip();
+    !ip.is_loopback() && !ip.is_unspecified()
 }
 
 async fn send_endpoint_report(
@@ -869,7 +875,7 @@ async fn send_endpoint_report(
     let mut addrs: Vec<SocketAddr> = local_record.endpoints.iter().map(|e| e.addr).collect();
     addrs.extend(local_addrs.iter().copied());
     let mut unique = HashSet::new();
-    addrs.retain(|addr| unique.insert(*addr));
+    addrs.retain(|addr| unique.insert(*addr) && is_propagatable_addr(*addr));
     let addrs = socket_addrs_to_wire(&addrs);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -883,4 +889,35 @@ async fn send_endpoint_report(
         ts_ms,
     };
     let _ = worker.sessions.send_to(&remote_node_id, &msg, None).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+    use super::*;
+
+    #[test]
+    fn socket_addrs_to_wire_filters_loopback_and_unspecified() {
+        let addrs = vec![
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1001)),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 1002, 0, 0)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1003)),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 1004, 0, 0)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 1005)),
+        ];
+
+        let wire = socket_addrs_to_wire(&addrs);
+        let propagated: Vec<SocketAddr> = wire
+            .into_iter()
+            .map(crate::proto::node_record::Endpoint::from)
+            .map(|e| e.addr)
+            .collect();
+
+        assert_eq!(propagated.len(), 1);
+        assert_eq!(
+            propagated[0],
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 1005))
+        );
+    }
 }

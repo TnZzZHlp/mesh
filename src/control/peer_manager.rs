@@ -6,7 +6,7 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use crate::proto::gossip::{records_to_digests, GossipDigest, GossipPush};
+use crate::proto::gossip::{GossipDigest, GossipPush, records_to_digests};
 use crate::proto::node_record::{Endpoint, NodeId, NodeRecord};
 use crate::transport::link_state::{LinkEvent, LinkPath, LinkState, Transition};
 
@@ -450,6 +450,10 @@ impl PeerManager {
         max_age_ms: u64,
     ) -> Vec<SocketAddr> {
         let is_fresh = |entry: &ObservedAddr| now_ms.saturating_sub(entry.ts_ms) <= max_age_ms;
+        let is_connectable = |addr: SocketAddr| {
+            let ip = addr.ip();
+            !ip.is_loopback() && !ip.is_unspecified()
+        };
 
         let mut seen = HashSet::new();
         let mut output = Vec::new();
@@ -457,7 +461,7 @@ impl PeerManager {
         let mut learned = state.learned_endpoints.clone();
         learned.sort_by_key(|e| std::cmp::Reverse(e.ts_ms));
         for entry in learned.into_iter().filter(is_fresh) {
-            if seen.insert(entry.addr) {
+            if is_connectable(entry.addr) && seen.insert(entry.addr) {
                 output.push(entry.addr);
             }
         }
@@ -465,13 +469,13 @@ impl PeerManager {
         let mut configured = state.configured_endpoints.clone();
         configured.sort_by_key(|e| std::cmp::Reverse(e.ts_ms));
         for entry in configured.into_iter().filter(is_fresh) {
-            if seen.insert(entry.addr) {
+            if is_connectable(entry.addr) && seen.insert(entry.addr) {
                 output.push(entry.addr);
             }
         }
 
         for endpoint in &state.node_record.endpoints {
-            if seen.insert(endpoint.addr) {
+            if is_connectable(endpoint.addr) && seen.insert(endpoint.addr) {
                 output.push(endpoint.addr);
             }
         }
@@ -730,6 +734,75 @@ mod tests {
     }
 
     #[test]
+    fn connection_candidates_filters_loopback_and_unspecified() {
+        let manager = PeerManager::new();
+        let mut r = NodeRecord::new(
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 14)),
+            vec![
+                Endpoint {
+                    addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5001)),
+                    transport: TransportKind::Quic,
+                },
+                Endpoint {
+                    addr: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 5002, 0, 0)),
+                    transport: TransportKind::Quic,
+                },
+                Endpoint {
+                    addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 5003)),
+                    transport: TransportKind::Quic,
+                },
+                Endpoint {
+                    addr: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 5004, 0, 0)),
+                    transport: TransportKind::Quic,
+                },
+            ],
+            1,
+            1,
+            0,
+            None,
+        );
+        r.sign(&signing_key(12)).unwrap();
+        let node_id = r.node_id;
+        assert_eq!(manager.upsert_record(r, 10), UpdateResult::Inserted);
+
+        let valid_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 5005));
+        let valid_v6 = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 20),
+            5006,
+            0,
+            0,
+        ));
+        manager.add_observed_endpoint_at(
+            node_id,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6001)),
+            101,
+        );
+        manager.add_observed_endpoint_at(
+            node_id,
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6002, 0, 0)),
+            102,
+        );
+        manager.add_observed_endpoint_at(
+            node_id,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 6003)),
+            103,
+        );
+        manager.add_observed_endpoint_at(
+            node_id,
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 6004, 0, 0)),
+            104,
+        );
+        manager.add_observed_endpoint_at(node_id, valid_v4, 105);
+        manager.add_observed_endpoint_at(node_id, valid_v6, 106);
+
+        let candidates = manager.connection_candidates(node_id, 200, 1_000);
+        assert!(candidates.contains(&valid_v4));
+        assert!(candidates.contains(&valid_v6));
+        assert!(!candidates.iter().any(|a| a.ip().is_loopback()));
+        assert!(!candidates.iter().any(|a| a.ip().is_unspecified()));
+    }
+
+    #[test]
     fn endpoint_report_snapshot_splits_local_and_learned_rows() {
         let manager = PeerManager::new();
 
@@ -753,12 +826,16 @@ mod tests {
 
         assert_eq!(report.learned.len(), 1);
         assert_eq!(report.learned[0].virtual_ip, "10.10.0.2");
-        assert!(report.learned[0]
-            .learned_addrs
-            .contains(&observed.to_string()));
-        assert!(report.learned[0]
-            .learned_addrs
-            .contains(&private.to_string()));
+        assert!(
+            report.learned[0]
+                .learned_addrs
+                .contains(&observed.to_string())
+        );
+        assert!(
+            report.learned[0]
+                .learned_addrs
+                .contains(&private.to_string())
+        );
         assert_eq!(report.learned[0].latest_ts_ms, 2000);
     }
 
