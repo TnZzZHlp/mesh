@@ -179,6 +179,7 @@ mod tests {
             tcp_in_rx,
             SelectionPolicy::PreferQuic,
             SendTimeouts::default(),
+            true,
         );
 
         let node_id = NodeId([1u8; 32]);
@@ -239,6 +240,7 @@ mod tests {
             tcp_in_rx,
             SelectionPolicy::PreferQuic,
             SendTimeouts::default(),
+            true,
         );
 
         let node_id = NodeId([1u8; 32]);

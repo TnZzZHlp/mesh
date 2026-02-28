@@ -503,7 +503,26 @@ pub fn spawn_session_loop(
         }
 
         sessions.remove_if_session(&node_id, session_id);
-        info!(%node_id, %hostname, "会话已关闭");
+        info!(%node_id, %hostname, %session_kind, "会话已关闭，尝试重连");
+
+        // 尝试 QUIC 重连
+        if session_kind == SessionKind::Quic {
+            if attempt_session_rebind(node_id, worker.clone(), transport_tx.clone()).await {
+                return;
+            }
+
+            // QUIC 重连失败，尝试 TCP fallback
+            if let Some(peer_addr) = worker.peers.get_primary_endpoint(node_id) {
+                debug!(%node_id, %peer_addr, "QUIC 重连失败，尝试 TCP fallback");
+                if establish_tcp_fallback(node_id, peer_addr, worker.clone(), transport_tx.clone())
+                    .await
+                {
+                    return;
+                }
+            }
+        }
+
+        info!(%node_id, %hostname, "所有重连尝试失败");
     });
 }
 
@@ -575,6 +594,83 @@ async fn attempt_session_rebind(
     }
 
     false
+}
+
+pub async fn establish_tcp_fallback(
+    node_id: NodeId,
+    peer_addr: std::net::SocketAddr,
+    worker: GossipWorker,
+    transport_tx: mpsc::Sender<Vec<u8>>,
+) -> bool {
+    if worker.sessions.contains_kind(&node_id, SessionKind::Tcp) {
+        debug!(%node_id, "TCP 会话已存在，跳过 fallback");
+        return true;
+    }
+
+    let tcp = match crate::transport::tcp::TcpLink::connect(peer_addr).await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(%node_id, %peer_addr, error = %e, "TCP fallback 连接失败");
+            return false;
+        }
+    };
+
+    let (transport, runtime) = DualLinkTransport::with_tcp_only(
+        tcp,
+        SelectionPolicy::PreferTcp,
+        SendTimeouts::default(),
+        1024,
+    );
+
+    let session = Session::new(node_id, transport, runtime);
+    let local_record = worker.get_local_record();
+
+    if let Err(e) = session
+        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
+            &local_record,
+        )))
+        .await
+    {
+        warn!(%node_id, %peer_addr, error = %e, "TCP fallback 发送 NodeRecord 失败");
+        return false;
+    }
+
+    match session.recv().await {
+        Ok((_path, WireMessage::NodeRecord(wire))) => {
+            let record = NodeRecord::from(wire);
+            let record_node_id = record.node_id;
+            if record_node_id != node_id {
+                warn!(expected = %node_id, got = %record_node_id, "TCP fallback NodeRecord 身份不匹配");
+                return false;
+            }
+
+            let now_ms_val = now_ms();
+            worker.peers.upsert_record(record, now_ms_val);
+
+            let (data_tx, _data_rx) = mpsc::channel(1024);
+            let session_id = worker.sessions.insert(
+                node_id,
+                SessionHandle {
+                    session_id: 0,
+                    session: session.clone(),
+                    data_tx,
+                    kind: SessionKind::Tcp,
+                },
+            );
+
+            spawn_session_loop(session, SessionKind::Tcp, session_id, worker, transport_tx);
+            info!(%node_id, %peer_addr, "TCP fallback 会话已建立");
+            true
+        }
+        Ok((_path, msg)) => {
+            warn!(%node_id, %peer_addr, ?msg, "TCP fallback 期望 NodeRecord，收到其他消息");
+            false
+        }
+        Err(e) => {
+            warn!(%node_id, %peer_addr, error = ?e, "TCP fallback 接收 NodeRecord 失败");
+            false
+        }
+    }
 }
 
 fn wire_endpoints_to_socket_addrs(endpoints: Vec<WireEndpoint>) -> Vec<std::net::SocketAddr> {

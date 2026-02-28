@@ -13,6 +13,15 @@ pub enum SessionKind {
     Tcp,
 }
 
+impl std::fmt::Display for SessionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionKind::Quic => write!(f, "QUIC"),
+            SessionKind::Tcp => write!(f, "TCP"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionHandle {
     pub session_id: u64,
@@ -260,6 +269,7 @@ mod tests {
             tcp_in_rx,
             SelectionPolicy::PreferQuic,
             SendTimeouts::default(),
+            true,
         );
 
         let node_id = NodeId([id; 32]);
@@ -395,6 +405,7 @@ mod tests {
             tcp_in_rx,
             SelectionPolicy::PreferTcp,
             SendTimeouts::default(),
+            true,
         );
         let tcp_session = Session::new(
             node_id,

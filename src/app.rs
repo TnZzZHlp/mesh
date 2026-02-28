@@ -362,13 +362,24 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         let tx = transport_tx.clone();
         let g_tx = gossip_tx.clone();
         let private = private_addrs.clone();
-        set.spawn(async move { connect_to_peer(ep, peer_addr, worker, tx, g_tx, private).await });
-
-        let worker = gossip_worker.clone();
-        let tx = transport_tx.clone();
-        let g_tx = gossip_tx.clone();
-        let private = private_addrs.clone();
-        set.spawn(async move { connect_to_peer_tcp(peer_addr, worker, tx, g_tx, private).await });
+        set.spawn(async move {
+            match connect_to_peer(
+                ep.clone(),
+                peer_addr,
+                worker.clone(),
+                tx.clone(),
+                g_tx.clone(),
+                private.clone(),
+            )
+            .await
+            {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    warn!(error = %e, "QUIC 连接失败，尝试 TCP fallback");
+                    connect_to_peer_tcp(peer_addr, worker, tx, g_tx, private).await
+                }
+            }
+        });
     }
 
     while let Some(result) = set.join_next().await {

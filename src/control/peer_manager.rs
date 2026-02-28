@@ -358,6 +358,25 @@ impl PeerManager {
             .and_then(|state| state.node_record.hostname.clone())
     }
 
+    pub fn get_primary_endpoint(&self, node_id: NodeId) -> Option<SocketAddr> {
+        let state = self.by_node.get(&node_id)?;
+        if let Some(endpoint) = state.node_record.endpoints.first() {
+            return Some(endpoint.addr);
+        }
+        state
+            .learned_endpoints
+            .iter()
+            .max_by_key(|e| e.ts_ms)
+            .map(|e| e.addr)
+            .or_else(|| {
+                state
+                    .configured_endpoints
+                    .iter()
+                    .max_by_key(|e| e.ts_ms)
+                    .map(|e| e.addr)
+            })
+    }
+
     pub fn list_peers(&self) -> Vec<PeerInfo> {
         self.by_node
             .iter()

@@ -142,11 +142,7 @@ impl StreamPool {
             return Ok(stream);
         }
 
-        let (send, _recv) = self
-            .conn
-            .open_bi()
-            .await
-            .map_err(map_connection_error)?;
+        let (send, _recv) = self.conn.open_bi().await.map_err(map_connection_error)?;
         Ok(StreamEntry { send })
     }
 
@@ -196,8 +192,9 @@ impl QuicLink {
                 };
 
                 let result = async {
-                    let len = u32::try_from(packet.payload.len())
-                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "payload too large"))?;
+                    let len = u32::try_from(packet.payload.len()).map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "payload too large")
+                    })?;
                     stream.send.write_u32(len).await?;
                     stream.send.write_all(&packet.payload).await?;
                     stream.send.flush().await?;

@@ -36,6 +36,7 @@ pub enum SendErrorKind {
     Timeout,
     Closed,
     Io,
+    FallbackUnavailable,
 }
 
 #[derive(Debug)]
@@ -96,6 +97,7 @@ pub struct DualLinkTransport {
     tcp_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     policy: SelectionPolicy,
     send_timeouts: SendTimeouts,
+    tcp_enabled: bool,
 }
 
 impl DualLinkTransport {
@@ -106,6 +108,7 @@ impl DualLinkTransport {
         tcp_rx: mpsc::Receiver<Vec<u8>>,
         policy: SelectionPolicy,
         send_timeouts: SendTimeouts,
+        tcp_enabled: bool,
     ) -> Self {
         Self {
             quic_tx,
@@ -114,6 +117,7 @@ impl DualLinkTransport {
             tcp_rx: Mutex::new(tcp_rx),
             policy,
             send_timeouts,
+            tcp_enabled,
         }
     }
 
@@ -142,6 +146,7 @@ impl DualLinkTransport {
                 tcp_in_rx,
                 policy,
                 send_timeouts,
+                true,
             ),
             DualLinkRuntime {
                 quic_send_task,
@@ -185,6 +190,7 @@ impl DualLinkTransport {
                 tcp_in_rx,
                 policy,
                 send_timeouts,
+                false,
             ),
             DualLinkRuntime {
                 quic_send_task,
@@ -228,6 +234,7 @@ impl DualLinkTransport {
                 tcp_in_rx,
                 policy,
                 send_timeouts,
+                true,
             ),
             DualLinkRuntime {
                 quic_send_task,
@@ -293,10 +300,16 @@ impl DualLinkTransport {
         let tcp_tx = self.tcp_tx.clone();
         let quic_timeout = self.send_timeouts.quic;
         let tcp_timeout = self.send_timeouts.tcp;
+        let tcp_enabled = self.tcp_enabled;
 
         let quic_fut = async move {
             timed_send(quic_tx, quic_payload, LinkPath::QuicDirect, quic_timeout).await
         };
+
+        if !tcp_enabled {
+            return quic_fut.await;
+        }
+
         let tcp_fut =
             async move { timed_send(tcp_tx, payload, LinkPath::TcpRelay, tcp_timeout).await };
 
@@ -324,6 +337,7 @@ impl DualLinkTransport {
 
         let tcp_fut =
             async move { timed_send(tcp_tx, tcp_payload, LinkPath::TcpRelay, tcp_timeout).await };
+
         let quic_fut =
             async move { timed_send(quic_tx, payload, LinkPath::QuicDirect, quic_timeout).await };
 
@@ -424,6 +438,7 @@ mod tests {
             tcp_in_rx,
             policy,
             SendTimeouts::default(),
+            true,
         );
         (transport, quic_send_rx, tcp_send_rx, quic_in_tx, tcp_in_tx)
     }
