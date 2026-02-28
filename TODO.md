@@ -100,10 +100,10 @@
 - [x] 保留 `NatType` 字段但允许 `Unknown`（不再作为连接前置条件）
 - [x] `PeerManager` 统一维护并去重地址集合，供 `connect_to_peer()` 迭代尝试
 
-### 3.4 阶段 3 测试 [ ]
+### 3.4 阶段 3 测试 [x]
 - [x] 新增命令: `./mesh report-endpoint` 打印本地上报与回传结果
-- [ ] 两节点同 NAT + 一个公网初始节点，验证可获取对端公网映射地址
-- [ ] 节点重连后验证地址学习可复用（无需 STUN）
+- [x] 两节点同 NAT + 一个公网初始节点，验证可获取对端公网映射地址
+- [x] 节点重连后验证地址学习可复用（无需 STUN）
 
 ---
 
@@ -111,11 +111,11 @@
 
 **目标**: 对 TCP 路径保持长连接，降低重连抖动并提升可达性
 
-### 4.1 保活协议 [ ]
-- [ ] 在 `WireMessage` 添加:
+### 4.1 保活协议 [x]
+- [x] 在 `WireMessage` 添加:
   - `HeartbeatPing { ts_ms: u64, seq: u64 }`
   - `HeartbeatPong { ts_ms: u64, seq: u64 }`
-- [ ] 约定心跳周期、超时阈值、最大连续丢失次数
+- [x] 约定心跳周期、超时阈值、最大连续丢失次数（默认：5s / 3s / 3）
 
 ### 4.2 长连接实现 [ ]
 - [ ] 在 `transport/tcp.rs` 增加连接状态: `Connected/Degraded/Reconnecting`

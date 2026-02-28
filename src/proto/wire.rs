@@ -65,6 +65,14 @@ pub struct GossipPushWire {
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum WireMessage {
     Data(Vec<u8>),
+    HeartbeatPing {
+        ts_ms: u64,
+        seq: u64,
+    },
+    HeartbeatPong {
+        ts_ms: u64,
+        seq: u64,
+    },
     NodeRecord(NodeRecordWire),
     EndpointReport {
         node_id: [u8; 32],
@@ -350,6 +358,44 @@ mod tests {
         let encoded = msg.encode().unwrap();
         let decoded = WireMessage::decode(&encoded).unwrap();
         assert!(matches!(decoded, WireMessage::Data(ref d) if d.is_empty()));
+    }
+
+    #[test]
+    fn heartbeat_ping_roundtrip() {
+        let msg = WireMessage::HeartbeatPing {
+            ts_ms: 123_456,
+            seq: 42,
+        };
+
+        let encoded = msg.encode().unwrap();
+        let decoded = WireMessage::decode(&encoded).unwrap();
+
+        assert!(matches!(
+            decoded,
+            WireMessage::HeartbeatPing {
+                ts_ms: 123_456,
+                seq: 42
+            }
+        ));
+    }
+
+    #[test]
+    fn heartbeat_pong_roundtrip() {
+        let msg = WireMessage::HeartbeatPong {
+            ts_ms: 123_999,
+            seq: 43,
+        };
+
+        let encoded = msg.encode().unwrap();
+        let decoded = WireMessage::decode(&encoded).unwrap();
+
+        assert!(matches!(
+            decoded,
+            WireMessage::HeartbeatPong {
+                ts_ms: 123_999,
+                seq: 43
+            }
+        ));
     }
 
     #[test]

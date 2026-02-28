@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, split};
 use tokio::net::TcpStream;
@@ -9,6 +10,10 @@ use tracing::warn;
 
 use crate::transport::channel::OutboundPacket;
 use crate::transport::crypto;
+
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const HEARTBEAT_MAX_CONSECUTIVE_LOSSES: u32 = 3;
 
 pub struct TcpLink {
     stream: TlsStream<TcpStream>,
@@ -104,4 +109,16 @@ impl TcpLink {
 
 fn to_io_error(err: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_defaults_match_phase_4_1_contract() {
+        assert_eq!(HEARTBEAT_INTERVAL, Duration::from_secs(5));
+        assert_eq!(HEARTBEAT_TIMEOUT, Duration::from_secs(3));
+        assert_eq!(HEARTBEAT_MAX_CONSECUTIVE_LOSSES, 3);
+    }
 }

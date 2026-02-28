@@ -337,6 +337,15 @@ pub fn spawn_session_loop(
                 WireMessage::Data(payload) => {
                     let _ = transport_tx.send(payload).await;
                 }
+                WireMessage::HeartbeatPing { ts_ms, seq } => {
+                    let pong = WireMessage::HeartbeatPong { ts_ms, seq };
+                    if let Err(e) = session.send(&pong).await {
+                        debug!(error = %e, "发送 HeartbeatPong 失败");
+                    }
+                }
+                WireMessage::HeartbeatPong { ts_ms, seq } => {
+                    debug!(ts_ms, seq, from = %node_id, "收到 HeartbeatPong");
+                }
                 WireMessage::NodeRecord(wire) => {
                     let record = NodeRecord::from(wire);
                     debug!(
