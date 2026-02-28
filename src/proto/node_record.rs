@@ -36,13 +36,6 @@ pub enum TransportKind {
     TcpRelayCapable,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum NatType {
-    Unknown,
-    Cone,
-    Symmetric,
-}
-
 impl TransportKind {
     fn canonical_tag(self) -> u8 {
         match self {
@@ -52,21 +45,10 @@ impl TransportKind {
     }
 }
 
-impl NatType {
-    fn canonical_tag(self) -> u8 {
-        match self {
-            Self::Unknown => 0,
-            Self::Cone => 1,
-            Self::Symmetric => 2,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub addr: SocketAddr,
     pub transport: TransportKind,
-    pub nat: NatType,
     pub observed_addrs: Vec<SocketAddr>,
     pub private_addrs: Vec<SocketAddr>,
 }
@@ -76,7 +58,6 @@ impl Endpoint {
         Self {
             addr,
             transport: TransportKind::Quic,
-            nat: NatType::Unknown,
             observed_addrs: Vec::new(),
             private_addrs: Vec::new(),
         }
@@ -117,7 +98,6 @@ impl From<&SocketAddr> for CanonicalSocketAddr {
 struct CanonicalEndpoint {
     addr: CanonicalSocketAddr,
     transport: u8,
-    nat: u8,
     observed_addrs: Vec<CanonicalSocketAddr>,
     private_addrs: Vec<CanonicalSocketAddr>,
 }
@@ -127,7 +107,6 @@ impl From<&Endpoint> for CanonicalEndpoint {
         Self {
             addr: CanonicalSocketAddr::from(&value.addr),
             transport: value.transport.canonical_tag(),
-            nat: value.nat.canonical_tag(),
             observed_addrs: value
                 .observed_addrs
                 .iter()
@@ -265,7 +244,6 @@ mod tests {
             vec![Endpoint {
                 addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 4444)),
                 transport: TransportKind::Quic,
-                nat: NatType::Unknown,
                 observed_addrs: vec![SocketAddr::V4(SocketAddrV4::new(
                     Ipv4Addr::new(203, 0, 113, 10),
                     41000,

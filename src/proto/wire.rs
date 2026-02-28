@@ -22,7 +22,6 @@ pub struct WireEndpoint {
     pub ip: WireIpAddr,
     pub port: u16,
     pub transport: u8,
-    pub nat: u8,
     pub observed_addrs: Vec<WireSocketAddr>,
     pub private_addrs: Vec<WireSocketAddr>,
 }
@@ -114,18 +113,13 @@ impl From<WireIpAddr> for std::net::IpAddr {
 
 impl From<&crate::proto::node_record::Endpoint> for WireEndpoint {
     fn from(value: &crate::proto::node_record::Endpoint) -> Self {
-        use crate::proto::node_record::{NatType, TransportKind};
+        use crate::proto::node_record::TransportKind;
         Self {
             ip: WireIpAddr::from(value.addr.ip()),
             port: value.addr.port(),
             transport: match value.transport {
                 TransportKind::Quic => 0,
                 TransportKind::TcpRelayCapable => 1,
-            },
-            nat: match value.nat {
-                NatType::Unknown => 0,
-                NatType::Cone => 1,
-                NatType::Symmetric => 2,
             },
             observed_addrs: value
                 .observed_addrs
@@ -145,17 +139,12 @@ impl From<&crate::proto::node_record::Endpoint> for WireEndpoint {
 
 impl From<WireEndpoint> for crate::proto::node_record::Endpoint {
     fn from(value: WireEndpoint) -> Self {
-        use crate::proto::node_record::{NatType, TransportKind};
+        use crate::proto::node_record::TransportKind;
         Self {
             addr: std::net::SocketAddr::new(value.ip.into(), value.port),
             transport: match value.transport {
                 0 => TransportKind::Quic,
                 _ => TransportKind::TcpRelayCapable,
-            },
-            nat: match value.nat {
-                1 => NatType::Cone,
-                2 => NatType::Symmetric,
-                _ => NatType::Unknown,
             },
             observed_addrs: value
                 .observed_addrs
@@ -316,7 +305,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     use super::*;
-    use crate::proto::node_record::{Endpoint, NatType, NodeRecord, TransportKind};
+    use crate::proto::node_record::{Endpoint, NodeRecord, TransportKind};
 
     fn test_node_record() -> NodeRecord {
         NodeRecord {
@@ -326,7 +315,6 @@ mod tests {
             endpoints: vec![Endpoint {
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 4444),
                 transport: TransportKind::Quic,
-                nat: NatType::Unknown,
                 observed_addrs: vec![SocketAddr::new(
                     IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)),
                     44000,
@@ -510,7 +498,6 @@ mod tests {
                 ip: WireIpAddr::V4([203, 0, 113, 5]),
                 port: 40123,
                 transport: 0,
-                nat: 0,
                 observed_addrs: vec![],
                 private_addrs: vec![],
             }],
@@ -518,7 +505,6 @@ mod tests {
                 ip: WireIpAddr::V4([192, 168, 1, 23]),
                 port: 11000,
                 transport: 0,
-                nat: 0,
                 observed_addrs: vec![],
                 private_addrs: vec![],
             }],
@@ -565,7 +551,6 @@ mod tests {
                 ip: WireIpAddr::V6(Ipv6Addr::LOCALHOST.octets()),
                 port: 443,
                 transport: 0,
-                nat: 0,
                 observed_addrs: vec![],
                 private_addrs: vec![],
             }],
@@ -592,12 +577,11 @@ mod tests {
     }
 
     #[test]
-    fn wire_endpoint_unknown_nat_maps_to_unknown() {
+    fn wire_endpoint_roundtrip_preserves_embedded_addrs() {
         let wire = WireEndpoint {
             ip: WireIpAddr::V4([203, 0, 113, 9]),
             port: 45000,
             transport: 0,
-            nat: 99,
             observed_addrs: vec![WireSocketAddr {
                 ip: WireIpAddr::V4([198, 51, 100, 9]),
                 port: 45001,
@@ -608,9 +592,12 @@ mod tests {
             }],
         };
 
-        let endpoint = crate::proto::node_record::Endpoint::from(wire);
-        assert_eq!(endpoint.nat, NatType::Unknown);
+        let endpoint = crate::proto::node_record::Endpoint::from(wire.clone());
+        let back = WireEndpoint::from(&endpoint);
+
         assert_eq!(endpoint.observed_addrs.len(), 1);
         assert_eq!(endpoint.private_addrs.len(), 1);
+        assert_eq!(back.observed_addrs.len(), 1);
+        assert_eq!(back.private_addrs.len(), 1);
     }
 }

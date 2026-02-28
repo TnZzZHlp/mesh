@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::time::Instant;
 
 use ed25519_dalek::SigningKey;
 use tokio::sync::mpsc;
@@ -238,24 +239,14 @@ impl GossipWorker {
                 return;
             }
 
-            let mut maybe_link = None;
-            for candidate in quic_endpoints {
-                match endpoint.connect(candidate).await {
-                    Ok(link) => {
-                        maybe_link = Some(link);
-                        break;
-                    }
-                    Err(e) => {
-                        warn!(%node_id, %hostname, %candidate, error = %e, "连接发现节点失败，尝试下一个端点");
-                    }
-                }
-            }
-
-            let Some(link) = maybe_link else {
+            let Some((link, candidate, elapsed)) =
+                connect_best_quic_candidate(endpoint.as_ref(), &quic_endpoints).await
+            else {
                 warn!(%node_id, %hostname, "连接发现节点失败：全部端点均不可达，尝试查询 EndpointInfo");
                 request_endpoint_info(sessions.clone(), node_id).await;
                 return;
             };
+            info!(%node_id, %hostname, %candidate, rtt_ms = elapsed.as_millis(), "发现节点连接成功（最小时延候选）");
 
             let (transport, runtime) = DualLinkTransport::with_quic_only(
                 link,
@@ -554,46 +545,37 @@ async fn attempt_session_rebind(
             return false;
         }
 
-        for candidate in candidates {
-            match endpoint.connect(candidate).await {
-                Ok(link) => {
-                    let (transport, runtime) = DualLinkTransport::with_quic_only(
-                        link,
-                        SelectionPolicy::PreferQuic,
-                        SendTimeouts::default(),
-                        1024,
-                    );
-                    let rebound = Session::new(node_id, transport, runtime);
-                    let _ = rebound
-                        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
-                            &local_record,
-                        )))
-                        .await;
+        if let Some((link, candidate, elapsed)) =
+            connect_best_quic_candidate(endpoint.as_ref(), &candidates).await
+        {
+            debug!(%node_id, %candidate, rtt_ms = elapsed.as_millis(), "重连候选成功（最小时延）");
 
-                    let (data_tx, _data_rx) = mpsc::channel(1024);
-                    let session_id = worker.sessions.insert(
-                        node_id,
-                        SessionHandle {
-                            session_id: 0,
-                            session: rebound.clone(),
-                            data_tx,
-                            kind: SessionKind::Quic,
-                        },
-                    );
+            let (transport, runtime) = DualLinkTransport::with_quic_only(
+                link,
+                SelectionPolicy::PreferQuic,
+                SendTimeouts::default(),
+                1024,
+            );
+            let rebound = Session::new(node_id, transport, runtime);
+            let _ = rebound
+                .send(&WireMessage::NodeRecord(NodeRecordWire::from(
+                    &local_record,
+                )))
+                .await;
 
-                    spawn_session_loop(
-                        rebound,
-                        SessionKind::Quic,
-                        session_id,
-                        worker,
-                        transport_tx,
-                    );
-                    return true;
-                }
-                Err(err) => {
-                    debug!(%node_id, %candidate, error = %err, "重连候选失败");
-                }
-            }
+            let (data_tx, _data_rx) = mpsc::channel(1024);
+            let session_id = worker.sessions.insert(
+                node_id,
+                SessionHandle {
+                    session_id: 0,
+                    session: rebound.clone(),
+                    data_tx,
+                    kind: SessionKind::Quic,
+                },
+            );
+
+            spawn_session_loop(rebound, SessionKind::Quic, session_id, worker, transport_tx);
+            return true;
         }
 
         let delay = backoff.next_delay_with_jitter();
@@ -601,6 +583,43 @@ async fn attempt_session_rebind(
     }
 
     false
+}
+
+async fn connect_best_quic_candidate(
+    endpoint: &QuicEndpoint,
+    candidates: &[std::net::SocketAddr],
+) -> Option<(
+    crate::transport::quic::QuicLink,
+    std::net::SocketAddr,
+    std::time::Duration,
+)> {
+    let mut best: Option<(
+        std::time::Duration,
+        std::net::SocketAddr,
+        crate::transport::quic::QuicLink,
+    )> = None;
+
+    for candidate in candidates {
+        let started_at = Instant::now();
+        match endpoint.connect(*candidate).await {
+            Ok(link) => {
+                let elapsed = started_at.elapsed();
+                debug!(%candidate, rtt_ms = elapsed.as_millis(), "候选地址连接成功");
+                let is_better = match best.as_ref() {
+                    None => true,
+                    Some((best_elapsed, _, _)) => elapsed < *best_elapsed,
+                };
+                if is_better {
+                    best = Some((elapsed, *candidate, link));
+                }
+            }
+            Err(err) => {
+                debug!(%candidate, error = %err, "候选地址连接失败");
+            }
+        }
+    }
+
+    best.map(|(elapsed, candidate, link)| (link, candidate, elapsed))
 }
 
 fn wire_endpoints_to_socket_addrs(endpoints: Vec<WireEndpoint>) -> Vec<std::net::SocketAddr> {
@@ -649,7 +668,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
-    use crate::proto::node_record::{Endpoint, NatType, NodeRecord, TransportKind};
+    use crate::proto::node_record::{Endpoint, NodeRecord, TransportKind};
 
     fn record(seed: u8, vip: IpAddr, epoch: u64, ts_ms: u64) -> NodeRecord {
         let mut record = NodeRecord::new(
@@ -657,7 +676,6 @@ mod tests {
             vec![Endpoint {
                 addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 1000)),
                 transport: TransportKind::Quic,
-                nat: NatType::Unknown,
                 observed_addrs: vec![],
                 private_addrs: vec![],
             }],
