@@ -4,6 +4,7 @@ use std::sync::RwLock;
 
 use ed25519_dalek::SigningKey;
 use tokio::sync::mpsc;
+use tracing::trace;
 use tracing::{debug, error, info, warn};
 
 use crate::control::peer_manager::{GossipApplyStats, PeerManager, UpdateResult};
@@ -385,7 +386,7 @@ pub fn spawn_session_loop(
                             stable_heartbeat_successes = stable_heartbeat_successes.saturating_add(1);
                             let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatOk, now_ms);
                             let _ = worker.peers.report_link_event(node_id, LinkEvent::TcpOk, now_ms);
-                            debug!(ts_ms, seq, from = %node_id, %hostname, "收到 HeartbeatPong");
+                            trace!(ts_ms, seq, from = %node_id, %hostname, "收到 HeartbeatPong");
                         }
                         WireMessage::NodeRecord(wire) => {
                             let record = NodeRecord::from(wire);
