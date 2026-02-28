@@ -12,7 +12,7 @@ use ed25519_dalek::SigningKey;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::control::gossip_worker::{
     GossipConfig, GossipWorker, gossip_sync_loop, spawn_session_loop,
@@ -462,15 +462,15 @@ async fn tun_to_transport(
                 }
             }
             Err(e) => {
-                debug_packet_error(&payload, e);
+                trace_packet_error(&payload, e);
             }
         }
     }
 }
 
-fn debug_packet_error(payload: &[u8], e: anyhow::Error) {
+fn trace_packet_error(payload: &[u8], e: anyhow::Error) {
     if payload.len() > 4 {
-        debug!(error = %e, "路由出站数据包失败");
+        trace!(error = %e, "路由出站数据包失败");
     }
 }
 
@@ -763,7 +763,13 @@ async fn connect_to_peer_tcp(
     gossip_tx: broadcast::Sender<WireMessage>,
     private_addrs: Arc<Vec<SocketAddr>>,
 ) -> Result<()> {
-    let tcp = TcpLink::connect(peer_addr).await?;
+    let tcp = match TcpLink::connect(peer_addr).await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(%peer_addr, error = %e, "TCP 连接失败，跳过 TCP fallback");
+            return Ok(());
+        }
+    };
     let (transport, runtime) = DualLinkTransport::with_tcp_only(
         tcp,
         SelectionPolicy::PreferTcp,
