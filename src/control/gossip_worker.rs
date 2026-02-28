@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::time::Instant;
 
 use ed25519_dalek::SigningKey;
 use tokio::sync::mpsc;
@@ -205,6 +204,8 @@ impl GossipWorker {
     pub fn maybe_connect_new_peer(&self, record: NodeRecord, transport_tx: mpsc::Sender<Vec<u8>>) {
         let node_id = record.node_id;
         let hostname = record.hostname.clone().unwrap_or_else(|| "-".to_string());
+        let virtual_ip = record.virtual_ip;
+        let endpoints = record.endpoints.clone();
         let local_node_id = self.local_record.read().unwrap().node_id;
         if self.sessions.contains_kind(&node_id, SessionKind::Quic) || node_id == local_node_id {
             return;
@@ -222,7 +223,7 @@ impl GossipWorker {
 
         tokio::spawn(async move {
             let hostname = hostname.as_str();
-            info!(%node_id, %hostname, "尝试连接新发现的节点");
+            info!(%node_id, %hostname, %virtual_ip, ?endpoints, "尝试连接新发现的节点");
 
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -240,7 +241,7 @@ impl GossipWorker {
             }
 
             let Some((link, candidate, elapsed)) =
-                connect_best_quic_candidate(endpoint.as_ref(), &quic_endpoints).await
+                endpoint.connect_best(&quic_endpoints).await.ok()
             else {
                 warn!(%node_id, %hostname, "连接发现节点失败：全部端点均不可达，尝试查询 EndpointInfo");
                 request_endpoint_info(sessions.clone(), node_id).await;
@@ -538,9 +539,7 @@ async fn attempt_session_rebind(
             return false;
         }
 
-        if let Some((link, candidate, elapsed)) =
-            connect_best_quic_candidate(endpoint.as_ref(), &candidates).await
-        {
+        if let Ok((link, candidate, elapsed)) = endpoint.connect_best(&candidates).await {
             debug!(%node_id, %candidate, rtt_ms = elapsed.as_millis(), "重连候选成功（最小时延）");
 
             let (transport, runtime) = DualLinkTransport::with_quic_only(
@@ -576,43 +575,6 @@ async fn attempt_session_rebind(
     }
 
     false
-}
-
-async fn connect_best_quic_candidate(
-    endpoint: &QuicEndpoint,
-    candidates: &[std::net::SocketAddr],
-) -> Option<(
-    crate::transport::quic::QuicLink,
-    std::net::SocketAddr,
-    std::time::Duration,
-)> {
-    let mut best: Option<(
-        std::time::Duration,
-        std::net::SocketAddr,
-        crate::transport::quic::QuicLink,
-    )> = None;
-
-    for candidate in candidates {
-        let started_at = Instant::now();
-        match endpoint.connect(*candidate).await {
-            Ok(link) => {
-                let elapsed = started_at.elapsed();
-                debug!(%candidate, rtt_ms = elapsed.as_millis(), "候选地址连接成功");
-                let is_better = match best.as_ref() {
-                    None => true,
-                    Some((best_elapsed, _, _)) => elapsed < *best_elapsed,
-                };
-                if is_better {
-                    best = Some((elapsed, *candidate, link));
-                }
-            }
-            Err(err) => {
-                debug!(%candidate, error = %err, "候选地址连接失败");
-            }
-        }
-    }
-
-    best.map(|(elapsed, candidate, link)| (link, candidate, elapsed))
 }
 
 fn wire_endpoints_to_socket_addrs(endpoints: Vec<WireEndpoint>) -> Vec<std::net::SocketAddr> {

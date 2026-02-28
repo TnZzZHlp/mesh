@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -12,7 +12,7 @@ use ed25519_dalek::SigningKey;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::control::gossip_worker::{
     GossipConfig, GossipWorker, gossip_sync_loop, spawn_session_loop,
@@ -455,7 +455,7 @@ async fn tun_to_transport(
                         }
                     }
                 } else {
-                    warn!(%decision.node_id, %hostname, "路由目标没有活跃会话");
+                    debug!(%decision.node_id, %hostname, "路由目标没有活跃会话");
                 }
             }
             Err(e) => {
@@ -654,8 +654,7 @@ async fn connect_to_peer(
     candidates.retain(|addr| unique.insert(*addr));
 
     info!(%peer_addr, candidates = ?candidates, "正在连接初始节点（全候选探测）");
-    let (link, selected_addr, selected_rtt) =
-        connect_best_quic_candidate(endpoint.as_ref(), &candidates).await?;
+    let (link, selected_addr, selected_rtt) = endpoint.connect_best(&candidates).await?;
     info!(candidate = %selected_addr, rtt_ms = selected_rtt.as_millis(), "已连接初始节点（最小时延候选）");
 
     let remote_addr = link.remote_address();
@@ -728,45 +727,6 @@ async fn connect_to_peer(
     }
 
     Ok(())
-}
-
-async fn connect_best_quic_candidate(
-    endpoint: &QuicEndpoint,
-    candidates: &[SocketAddr],
-) -> Result<(crate::transport::quic::QuicLink, SocketAddr, Duration)> {
-    let mut best: Option<(Duration, SocketAddr, crate::transport::quic::QuicLink)> = None;
-    let mut last_err: Option<anyhow::Error> = None;
-
-    for candidate in candidates {
-        let started_at = Instant::now();
-        match endpoint.connect(*candidate).await {
-            Ok(link) => {
-                let elapsed = started_at.elapsed();
-                info!(%candidate, rtt_ms = elapsed.as_millis(), "候选地址连接成功");
-                let is_better = match best.as_ref() {
-                    None => true,
-                    Some((best_elapsed, _, _)) => elapsed < *best_elapsed,
-                };
-                if is_better {
-                    best = Some((elapsed, *candidate, link));
-                }
-            }
-            Err(err) => {
-                warn!(%candidate, error = %err, "候选地址连接失败");
-                last_err = Some(err);
-            }
-        }
-    }
-
-    if let Some((elapsed, candidate, link)) = best {
-        return Ok((link, candidate, elapsed));
-    }
-
-    if let Some(err) = last_err {
-        return Err(err);
-    }
-
-    anyhow::bail!("没有可用的候选地址用于连接初始节点");
 }
 
 async fn connect_to_peer_tcp(

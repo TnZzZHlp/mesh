@@ -1,11 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use quinn::{Connection, Endpoint, SendDatagramError};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tracing::warn;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+use tracing::{debug, warn};
 
 use crate::transport::channel::OutboundPacket;
 use crate::transport::crypto;
@@ -46,6 +48,57 @@ impl QuicEndpoint {
             .await
             .context("quic handshake failed")?;
         Ok(QuicLink::from_connection(self.endpoint.clone(), conn))
+    }
+
+    pub async fn connect_best(
+        &self,
+        candidates: &[SocketAddr],
+    ) -> Result<(QuicLink, SocketAddr, Duration)> {
+        if candidates.is_empty() {
+            bail!("no connection candidates available");
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let mut tasks = JoinSet::new();
+
+        for candidate in candidates {
+            let endpoint = self.endpoint.clone();
+            let tx = tx.clone();
+            let addr = *candidate;
+            tasks.spawn(async move {
+                let started = Instant::now();
+                match endpoint.connect(addr, crypto::SHARED_SERVER_NAME) {
+                    Ok(connecting) => match connecting.await {
+                        Ok(conn) => {
+                            let elapsed = started.elapsed();
+                            if let Some(tx) = tx.lock().unwrap().take() {
+                                let _ = tx.send(Ok((elapsed, addr, conn)));
+                            }
+                        }
+                        Err(e) => {
+                            debug!(%addr, error = %e, "QUIC handshake failed");
+                        }
+                    },
+                    Err(e) => {
+                        debug!(%addr, error = %e, "QUIC connect start failed");
+                    }
+                }
+            });
+        }
+
+        let result = rx.await;
+        tasks.shutdown().await;
+
+        match result {
+            Ok(Ok((elapsed, addr, conn))) => Ok((
+                QuicLink::from_connection(self.endpoint.clone(), conn),
+                addr,
+                elapsed,
+            )),
+            Ok(Err(e)) => Err(e),
+            Err(_) => bail!("all connection attempts failed"),
+        }
     }
 }
 
