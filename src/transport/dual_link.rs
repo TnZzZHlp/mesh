@@ -38,8 +38,9 @@ pub enum SendErrorKind {
     Io,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct SendError {
+    pub error: anyhow::Error,
     pub path: LinkPath,
     pub kind: SendErrorKind,
 }
@@ -356,14 +357,16 @@ async fn timed_send(
 
     match timeout(deadline, tx.send(packet)).await {
         Ok(Ok(())) => {}
-        Ok(Err(_)) => {
+        Ok(Err(e)) => {
             return Err(SendError {
+                error: e.into(),
                 path,
                 kind: SendErrorKind::Closed,
             });
         }
-        Err(_) => {
+        Err(e) => {
             return Err(SendError {
+                error: e.into(),
                 path,
                 kind: SendErrorKind::Timeout,
             });
@@ -372,15 +375,18 @@ async fn timed_send(
 
     match timeout(deadline, ack_rx).await {
         Ok(Ok(Ok(()))) => Ok(path),
-        Ok(Ok(Err(_))) => Err(SendError {
+        Ok(Ok(Err(e))) => Err(SendError {
+            error: e.into(),
             path,
             kind: SendErrorKind::Io,
         }),
-        Ok(Err(_)) => Err(SendError {
+        Ok(Err(e)) => Err(SendError {
+            error: e.into(),
             path,
             kind: SendErrorKind::Closed,
         }),
-        Err(_) => Err(SendError {
+        Err(e) => Err(SendError {
+            error: e.into(),
             path,
             kind: SendErrorKind::Timeout,
         }),

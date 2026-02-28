@@ -73,7 +73,7 @@ pub struct DaemonArgs {
     #[arg(long, default_value_t = 64)]
     pub ipv6_prefix_len: u8,
 
-    #[arg(long, default_value_t = 1400)]
+    #[arg(long, default_value_t = 1280)]
     pub mtu: i32,
 
     #[arg(long, default_value_t = 2)]
