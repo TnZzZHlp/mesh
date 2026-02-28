@@ -11,7 +11,6 @@ async fn main() -> Result<()> {
         Some(mesh::app::Command::Daemon(args)) => args.verbose,
         Some(mesh::app::Command::Peers(_)) => false,
         Some(mesh::app::Command::ReportEndpoint(_)) => false,
-        Some(mesh::app::Command::ShowLinkState(_)) => false,
         None => false,
     };
     let level = if verbose { Level::DEBUG } else { Level::INFO };

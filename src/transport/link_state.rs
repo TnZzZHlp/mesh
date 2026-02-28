@@ -52,10 +52,10 @@ impl LinkState {
             heartbeat_timeout_count: 0,
             tcp_stable_success_count: 0,
             last_transition_ms: 0,
-            quic_timeout_threshold: 3,
-            quic_recovery_success_threshold: 3,
-            heartbeat_timeout_threshold: 3,
-            quic_recovery_window_ms: 10_000,
+            quic_timeout_threshold: 2,
+            quic_recovery_success_threshold: 2,
+            heartbeat_timeout_threshold: 2,
+            quic_recovery_window_ms: 3_000,
         }
     }
 
@@ -160,26 +160,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quic_direct_falls_back_to_quic_relay_after_three_timeouts() {
+    fn quic_direct_falls_back_to_quic_relay_after_two_timeouts() {
         let mut state = LinkState::new();
         assert_eq!(state.apply(LinkEvent::QuicTimeout, 1), None);
-        assert_eq!(state.apply(LinkEvent::QuicTimeout, 2), None);
-        let transition = state.apply(LinkEvent::QuicTimeout, 3).unwrap();
+        let transition = state.apply(LinkEvent::QuicTimeout, 2).unwrap();
         assert_eq!(transition.from, LinkPath::QuicDirect);
         assert_eq!(transition.to, LinkPath::QuicRelay);
         assert_eq!(state.active_path(), LinkPath::QuicRelay);
     }
 
     #[test]
-    fn quic_relay_falls_back_to_tcp_relay_after_three_timeouts() {
+    fn quic_relay_falls_back_to_tcp_relay_after_two_timeouts() {
         let mut state = LinkState::new();
         state.apply(LinkEvent::QuicTimeout, 1);
         state.apply(LinkEvent::QuicTimeout, 2);
-        state.apply(LinkEvent::QuicTimeout, 3);
 
-        assert_eq!(state.apply(LinkEvent::QuicTimeout, 4), None);
-        assert_eq!(state.apply(LinkEvent::QuicTimeout, 5), None);
-        let transition = state.apply(LinkEvent::QuicTimeout, 6).unwrap();
+        assert_eq!(state.apply(LinkEvent::QuicTimeout, 3), None);
+        let transition = state.apply(LinkEvent::QuicTimeout, 4).unwrap();
         assert_eq!(transition.from, LinkPath::QuicRelay);
         assert_eq!(transition.to, LinkPath::TcpRelay);
     }
@@ -189,16 +186,14 @@ mod tests {
         let mut state = LinkState::new();
         state.apply(LinkEvent::QuicTimeout, 1);
         state.apply(LinkEvent::QuicTimeout, 2);
-        state.apply(LinkEvent::QuicTimeout, 3);
         assert_eq!(state.active_path(), LinkPath::QuicRelay);
 
         // Recovery attempts before cooldown window are ignored.
         assert_eq!(state.apply(LinkEvent::QuicOk, 100), None);
         assert_eq!(state.active_path(), LinkPath::QuicRelay);
 
-        assert_eq!(state.apply(LinkEvent::QuicOk, 10_003), None);
-        assert_eq!(state.apply(LinkEvent::QuicOk, 10_004), None);
-        let transition = state.apply(LinkEvent::QuicOk, 10_005).unwrap();
+        assert_eq!(state.apply(LinkEvent::QuicOk, 3_003), None);
+        let transition = state.apply(LinkEvent::QuicOk, 3_004).unwrap();
         assert_eq!(transition.from, LinkPath::QuicRelay);
         assert_eq!(transition.to, LinkPath::QuicDirect);
         assert_eq!(state.active_path(), LinkPath::QuicDirect);
@@ -208,9 +203,8 @@ mod tests {
     fn heartbeat_failures_fallback_to_tcp_relay() {
         let mut state = LinkState::new();
         assert_eq!(state.apply(LinkEvent::HeartbeatTimeout, 1), None);
-        assert_eq!(state.apply(LinkEvent::HeartbeatTimeout, 2), None);
 
-        let transition = state.apply(LinkEvent::HeartbeatTimeout, 3).unwrap();
+        let transition = state.apply(LinkEvent::HeartbeatTimeout, 2).unwrap();
         assert_eq!(transition.from, LinkPath::QuicDirect);
         assert_eq!(transition.to, LinkPath::TcpRelay);
         assert_eq!(state.active_path(), LinkPath::TcpRelay);

@@ -40,8 +40,8 @@ impl ReconnectBackoff {
 
     pub fn phase_4_2_defaults() -> Self {
         Self::new(
-            Duration::from_millis(200),
-            Duration::from_secs(10),
+            Duration::from_millis(100),
+            Duration::from_secs(3),
             2.0,
             0.20,
         )
@@ -66,9 +66,9 @@ impl ReconnectBackoff {
     }
 }
 
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
-pub const HEARTBEAT_MAX_CONSECUTIVE_LOSSES: u32 = 3;
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(1);
+pub const HEARTBEAT_MAX_CONSECUTIVE_LOSSES: u32 = 2;
 
 pub struct TcpLink {
     stream: TlsStream<TcpStream>,
@@ -172,9 +172,9 @@ mod tests {
 
     #[test]
     fn heartbeat_defaults_match_phase_4_1_contract() {
-        assert_eq!(HEARTBEAT_INTERVAL, Duration::from_secs(5));
-        assert_eq!(HEARTBEAT_TIMEOUT, Duration::from_secs(3));
-        assert_eq!(HEARTBEAT_MAX_CONSECUTIVE_LOSSES, 3);
+        assert_eq!(HEARTBEAT_INTERVAL, Duration::from_secs(2));
+        assert_eq!(HEARTBEAT_TIMEOUT, Duration::from_secs(1));
+        assert_eq!(HEARTBEAT_MAX_CONSECUTIVE_LOSSES, 2);
     }
 
     #[test]
@@ -184,11 +184,11 @@ mod tests {
         let first = backoff.next_delay_with_jitter();
         let second = backoff.next_delay_with_jitter();
 
-        assert!(first >= Duration::from_millis(160));
-        assert!(first <= Duration::from_millis(240));
+        assert!(first >= Duration::from_millis(80));
+        assert!(first <= Duration::from_millis(120));
 
-        assert!(second >= Duration::from_millis(320));
-        assert!(second <= Duration::from_millis(480));
+        assert!(second >= Duration::from_millis(160));
+        assert!(second <= Duration::from_millis(240));
     }
 
     #[test]
@@ -200,7 +200,7 @@ mod tests {
         backoff.reset();
 
         let delay = backoff.next_delay_with_jitter();
-        assert!(delay >= Duration::from_millis(160));
-        assert!(delay <= Duration::from_millis(240));
+        assert!(delay >= Duration::from_millis(80));
+        assert!(delay <= Duration::from_millis(120));
     }
 }

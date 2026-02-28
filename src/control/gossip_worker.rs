@@ -26,9 +26,9 @@ use crate::transport::tcp::{
 };
 
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
-const TCP_STABLE_HEARTBEAT_THRESHOLD: u32 = 3;
-const QUIC_PROBE_INITIAL_INTERVAL_MS: u64 = 5_000;
-const QUIC_PROBE_MAX_INTERVAL_MS: u64 = 120_000;
+const TCP_STABLE_HEARTBEAT_THRESHOLD: u32 = 2;
+const QUIC_PROBE_INITIAL_INTERVAL_MS: u64 = 2_000;
+const QUIC_PROBE_MAX_INTERVAL_MS: u64 = 30_000;
 
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
@@ -541,11 +541,6 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-fn is_fatal_send_error(e: &anyhow::Error) -> bool {
-    let err_str = e.to_string();
-    err_str.contains("Closed") || err_str.contains("channel closed")
 }
 
 async fn attempt_session_rebind(
