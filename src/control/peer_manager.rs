@@ -348,6 +348,12 @@ impl PeerManager {
         })
     }
 
+    pub fn get_hostname(&self, node_id: NodeId) -> Option<String> {
+        self.by_node
+            .get(&node_id)
+            .and_then(|state| state.node_record.hostname.clone())
+    }
+
     pub fn list_peers(&self) -> Vec<PeerInfo> {
         self.by_node
             .iter()

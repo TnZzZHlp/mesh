@@ -191,13 +191,15 @@ impl GossipWorker {
 
     pub fn maybe_connect_new_peer(&self, record: NodeRecord, transport_tx: mpsc::Sender<Vec<u8>>) {
         let node_id = record.node_id;
+        let hostname = record.hostname.clone().unwrap_or_else(|| "-".to_string());
         let local_node_id = self.local_record.read().unwrap().node_id;
         if self.sessions.contains(&node_id) || node_id == local_node_id {
             return;
         }
 
         let Some(endpoint) = self.endpoint.clone() else {
-            error!(%node_id, "未设置 QuicEndpoint，无法连接新节点");
+            let hostname = hostname.as_str();
+            error!(%node_id, %hostname, "未设置 QuicEndpoint，无法连接新节点");
             return;
         };
 
@@ -206,7 +208,8 @@ impl GossipWorker {
         let local_record = self.get_local_record();
 
         tokio::spawn(async move {
-            info!(%node_id, "尝试连接新发现的节点");
+            let hostname = hostname.as_str();
+            info!(%node_id, %hostname, "尝试连接新发现的节点");
 
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -218,7 +221,7 @@ impl GossipWorker {
                     .connection_candidates(node_id, now_ms, LEARNED_ENDPOINT_MAX_AGE_MS);
 
             if quic_endpoints.is_empty() {
-                warn!(%node_id, "未找到发现节点的 QUIC 端点，尝试向已连接节点查询 EndpointInfo");
+                warn!(%node_id, %hostname, "未找到发现节点的 QUIC 端点，尝试向已连接节点查询 EndpointInfo");
                 request_endpoint_info(sessions.clone(), node_id).await;
                 return;
             }
@@ -231,13 +234,13 @@ impl GossipWorker {
                         break;
                     }
                     Err(e) => {
-                        warn!(%node_id, %candidate, error = %e, "连接发现节点失败，尝试下一个端点");
+                        warn!(%node_id, %hostname, %candidate, error = %e, "连接发现节点失败，尝试下一个端点");
                     }
                 }
             }
 
             let Some(link) = maybe_link else {
-                warn!(%node_id, "连接发现节点失败：全部端点均不可达，尝试查询 EndpointInfo");
+                warn!(%node_id, %hostname, "连接发现节点失败：全部端点均不可达，尝试查询 EndpointInfo");
                 request_endpoint_info(sessions.clone(), node_id).await;
                 return;
             };
@@ -265,7 +268,7 @@ impl GossipWorker {
                 },
             );
 
-            info!(%node_id, "已连接到发现节点");
+            info!(%node_id, %hostname, "已连接到发现节点");
             crate::control::gossip_worker::spawn_session_loop(session, worker, transport_tx);
         });
     }
@@ -324,6 +327,10 @@ pub fn spawn_session_loop(
     transport_tx: mpsc::Sender<Vec<u8>>,
 ) {
     let node_id = *session.node_id();
+    let hostname = worker
+        .peers
+        .get_hostname(node_id)
+        .unwrap_or_else(|| "-".to_string());
     let sessions = worker.sessions.clone();
 
     tokio::spawn(async move {
@@ -344,12 +351,14 @@ pub fn spawn_session_loop(
                     }
                 }
                 WireMessage::HeartbeatPong { ts_ms, seq } => {
-                    debug!(ts_ms, seq, from = %node_id, "收到 HeartbeatPong");
+                    debug!(ts_ms, seq, from = %node_id, %hostname, "收到 HeartbeatPong");
                 }
                 WireMessage::NodeRecord(wire) => {
                     let record = NodeRecord::from(wire);
+                    let record_hostname = record.hostname.as_deref().unwrap_or("-");
                     debug!(
                         node_id = %record.node_id,
+                        %record_hostname,
                         virtual_ip = %record.virtual_ip,
                         endpoints = ?record.endpoints,
                         epoch = record.epoch,
@@ -366,7 +375,11 @@ pub fn spawn_session_loop(
                 } => {
                     let reporter = NodeId(report_node_id);
                     if reporter != node_id {
-                        warn!(expected = %node_id, got = %reporter, "EndpointReport node_id 与会话身份不一致，已忽略");
+                        let reporter_hostname = worker
+                            .peers
+                            .get_hostname(reporter)
+                            .unwrap_or_else(|| "-".to_string());
+                        warn!(expected = %node_id, %hostname, got = %reporter, %reporter_hostname, "EndpointReport node_id 与会话身份不一致，已忽略");
                         continue;
                     }
 
@@ -413,7 +426,7 @@ pub fn spawn_session_loop(
             }
         }
         sessions.remove(&node_id);
-        info!(%node_id, "会话已关闭");
+        info!(%node_id, %hostname, "会话已关闭");
     });
 }
 

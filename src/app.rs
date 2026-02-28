@@ -319,12 +319,15 @@ async fn tun_to_transport(
 
         match Router::route_outbound(&payload, &peer_manager) {
             Ok(decision) => {
+                let hostname = peer_manager
+                    .get_hostname(decision.node_id)
+                    .unwrap_or_else(|| "-".to_string());
                 if let Some(res) = session_manager.send_data(&decision.node_id, payload).await {
                     if let Err(e) = res {
-                        error!(%decision.node_id, error = %e, "向节点发送数据失败");
+                        error!(%decision.node_id, %hostname, error = %e, "向节点发送数据失败");
                     }
                 } else {
-                    warn!(%decision.node_id, "路由目标没有活跃会话");
+                    warn!(%decision.node_id, %hostname, "路由目标没有活跃会话");
                 }
             }
             Err(e) => {
@@ -380,6 +383,7 @@ async fn handle_incoming_link(
         Ok((_path, WireMessage::NodeRecord(wire))) => {
             let record = NodeRecord::from(wire);
             let node_id = record.node_id;
+            let hostname = record.hostname.as_deref().unwrap_or("-");
 
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -388,12 +392,12 @@ async fn handle_incoming_link(
             let result = worker.peers.upsert_record(record.clone(), now_ms);
 
             if matches!(result, UpdateResult::RejectedInvalidSignature) {
-                warn!(%node_id, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
+                warn!(%node_id, %hostname, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
                 return;
             }
 
             if matches!(result, UpdateResult::Inserted) {
-                info!(%node_id, "发现新节点，广播到网络");
+                info!(%node_id, %hostname, "发现新节点，广播到网络");
                 let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
                     records: vec![record.clone()],
                 }));
@@ -494,6 +498,7 @@ async fn connect_to_peer(
         Ok((_path, WireMessage::NodeRecord(wire))) => {
             let record = NodeRecord::from(wire);
             let node_id = record.node_id;
+            let hostname = record.hostname.as_deref().unwrap_or("-");
 
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -502,7 +507,7 @@ async fn connect_to_peer(
             let result = worker.peers.upsert_record(record.clone(), now_ms);
 
             if matches!(result, UpdateResult::RejectedInvalidSignature) {
-                warn!(%node_id, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
+                warn!(%node_id, %hostname, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
                 return Ok(());
             }
 
@@ -514,7 +519,7 @@ async fn connect_to_peer(
                 .add_observed_endpoint_at(node_id, remote_addr, now_ms);
 
             if matches!(result, UpdateResult::Inserted) {
-                info!(%node_id, "发现新节点，广播到网络");
+                info!(%node_id, %hostname, "发现新节点，广播到网络");
                 let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
                     records: vec![record.clone()],
                 }));
@@ -581,10 +586,14 @@ fn register_and_spawn_session(
             .add_configured_endpoint(node_id, configured, now_ms);
     }
 
+    let hostname = worker
+        .peers
+        .get_hostname(node_id)
+        .unwrap_or_else(|| "-".to_string());
     if let Some(obs) = observed_addr {
-        info!(%node_id, %remote_addr, observed = %obs, "会话已识别并注册（获知外部地址）");
+        info!(%node_id, %hostname, %remote_addr, observed = %obs, "会话已识别并注册（获知外部地址）");
     } else {
-        info!(%node_id, %remote_addr, "会话已识别并注册");
+        info!(%node_id, %hostname, %remote_addr, "会话已识别并注册");
     }
 
     spawn_session_loop(actual_session, worker, transport_tx);
