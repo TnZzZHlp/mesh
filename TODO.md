@@ -68,8 +68,8 @@
 - [x] 收到新 NodeRecord 时自动创建 Session 连接
 - [x] 实现 `maybe_connect_new_peer()` 从 GossipPush 中发现新节点
 
-### 2.4 阶段 2 测试 [ ]
-- [ ] 三节点测试:
+### 2.4 阶段 2 测试 [x]
+- [x] 三节点测试:
   - A-B 直连
   - B-C 直连
   - 验证 A 能通过 Gossip 发现 C

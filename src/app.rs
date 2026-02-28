@@ -462,6 +462,9 @@ async fn connect_to_peer(
                 return Ok(());
             }
 
+            worker.peers.add_observed_endpoint(node_id, peer_addr);
+            worker.peers.add_observed_endpoint(node_id, remote_addr);
+
             if matches!(result, UpdateResult::Inserted) {
                 info!(%node_id, "发现新节点，广播到网络");
                 let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
@@ -492,6 +495,9 @@ async fn connect_to_peer(
                 warn!(%node_id, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
                 return Ok(());
             }
+
+            worker.peers.add_observed_endpoint(node_id, peer_addr);
+            worker.peers.add_observed_endpoint(node_id, remote_addr);
 
             let observed: Endpoint = observed_addr.into();
             worker.add_observed_endpoint(observed.addr);
@@ -546,6 +552,8 @@ fn register_and_spawn_session(
             data_tx,
         },
     );
+
+    worker.peers.add_observed_endpoint(node_id, remote_addr);
 
     if let Some(obs) = observed_addr {
         info!(%node_id, %remote_addr, observed = %obs, "会话已识别并注册（获知外部地址）");

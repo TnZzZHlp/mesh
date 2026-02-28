@@ -1,4 +1,5 @@
-use std::net::IpAddr;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ pub enum PeerHealth {
 #[derive(Clone, Debug)]
 pub struct PeerState {
     pub node_record: NodeRecord,
+    pub observed_endpoints: Vec<SocketAddr>,
     pub path_state: LinkState,
     pub last_seen_ms: u64,
     pub health: PeerHealth,
@@ -112,6 +114,7 @@ impl PeerManager {
                     node_id,
                     PeerState {
                         node_record: record,
+                        observed_endpoints: Vec::new(),
                         path_state: LinkState::new(),
                         last_seen_ms: now_ms,
                         health: PeerHealth::Alive,
@@ -173,6 +176,14 @@ impl PeerManager {
         }
     }
 
+    pub fn add_observed_endpoint(&self, node_id: NodeId, addr: SocketAddr) {
+        if let Some(mut state) = self.by_node.get_mut(&node_id)
+            && !state.observed_endpoints.contains(&addr)
+        {
+            state.observed_endpoints.push(addr);
+        }
+    }
+
     pub fn list_peers(&self) -> Vec<PeerInfo> {
         self.by_node
             .iter()
@@ -182,12 +193,24 @@ impl PeerManager {
                     node_id: format!("{:.16}", entry.key()),
                     virtual_ip: state.node_record.virtual_ip.to_string(),
                     hostname: state.node_record.hostname.clone(),
-                    endpoints: state
-                        .node_record
-                        .endpoints
-                        .iter()
-                        .map(|e| e.addr.to_string())
-                        .collect(),
+                    endpoints: {
+                        let mut seen = HashSet::new();
+                        let mut output = Vec::new();
+                        for endpoint in &state.node_record.endpoints {
+                            let addr = endpoint.addr.to_string();
+                            if seen.insert(addr.clone()) {
+                                output.push(addr);
+                            }
+                        }
+                        for addr in &state.observed_endpoints {
+                            let rendered = addr.to_string();
+                            if seen.insert(rendered.clone()) {
+                                output.push(rendered);
+                            }
+                        }
+
+                        output
+                    },
                     health: match state.health {
                         PeerHealth::Alive => "alive".to_string(),
                         PeerHealth::Suspect => "suspect".to_string(),
@@ -292,5 +315,46 @@ mod tests {
             .resolve_dst(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)))
             .unwrap();
         assert_eq!(route.node_id, node_id);
+    }
+
+    #[test]
+    fn list_peers_keeps_record_and_observed_for_same_addr() {
+        let manager = PeerManager::new();
+        let r = record(4, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 8)), 1, 1);
+        let node_id = r.node_id;
+        let same_addr = r.endpoints[0].addr;
+
+        assert_eq!(manager.upsert_record(r, 10), UpdateResult::Inserted);
+        manager.add_observed_endpoint(node_id, same_addr);
+
+        let peers = manager.list_peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].endpoints, vec![same_addr.to_string()]);
+    }
+
+    #[test]
+    fn observed_endpoint_visible_when_record_has_none() {
+        let manager = PeerManager::new();
+        let key = signing_key(5);
+        let mut r = NodeRecord::new(
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 9)),
+            vec![],
+            1,
+            1,
+            0,
+            None,
+        );
+        r.sign(&key).unwrap();
+        let node_id = r.node_id;
+
+        assert_eq!(manager.upsert_record(r, 10), UpdateResult::Inserted);
+
+        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 2, 10), 39521));
+        manager.add_observed_endpoint(node_id, observed);
+        manager.add_observed_endpoint(node_id, observed);
+
+        let peers = manager.list_peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].endpoints, vec![observed.to_string()]);
     }
 }
