@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::OnceLock;
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -78,13 +79,35 @@ pub struct PeerInfo {
     pub health: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointReportRow {
+    pub node_id: String,
+    pub virtual_ip: String,
+    pub hostname: Option<String>,
+    pub observed_addrs: Vec<String>,
+    pub private_addrs: Vec<String>,
+    pub configured_addrs: Vec<String>,
+    pub latest_ts_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointReportSnapshot {
+    pub local: Option<EndpointReportRow>,
+    pub learned: Vec<EndpointReportRow>,
+}
+
 #[derive(Debug, Default)]
 pub struct PeerManager {
     by_node: DashMap<NodeId, PeerState>,
     by_virtual_ip: DashMap<IpAddr, NodeId>,
+    local_node_id: OnceLock<NodeId>,
 }
 
 impl PeerManager {
+    pub fn set_local_node_id(&self, node_id: NodeId) {
+        let _ = self.local_node_id.set(node_id);
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -374,6 +397,26 @@ impl PeerManager {
             .collect()
     }
 
+    pub fn endpoint_report_snapshot(&self) -> EndpointReportSnapshot {
+        let local_node_id = self.local_node_id.get().copied();
+        let mut local = None;
+        let mut learned = Vec::new();
+
+        for entry in &self.by_node {
+            let node_id = *entry.key();
+            let state = entry.value();
+            let row = Self::build_endpoint_report_row(node_id, state);
+            if local_node_id == Some(node_id) {
+                local = Some(row);
+            } else {
+                learned.push(row);
+            }
+        }
+
+        learned.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        EndpointReportSnapshot { local, learned }
+    }
+
     fn upsert_timed_addr(items: &mut Vec<ObservedAddr>, addr: SocketAddr, ts_ms: u64) {
         if let Some(existing) = items.iter_mut().find(|entry| entry.addr == addr) {
             existing.ts_ms = existing.ts_ms.max(ts_ms);
@@ -495,6 +538,42 @@ impl PeerManager {
         }
 
         output
+    }
+
+    fn stringify_timed_addrs(items: &[ObservedAddr]) -> Vec<String> {
+        let mut ordered = items.to_vec();
+        ordered.sort_by_key(|e| std::cmp::Reverse(e.ts_ms));
+
+        let mut seen = HashSet::new();
+        let mut output = Vec::new();
+        for entry in ordered {
+            let rendered = entry.addr.to_string();
+            if seen.insert(rendered.clone()) {
+                output.push(rendered);
+            }
+        }
+        output
+    }
+
+    fn build_endpoint_report_row(node_id: NodeId, state: &PeerState) -> EndpointReportRow {
+        let latest_ts_ms = state
+            .observed_endpoints
+            .iter()
+            .chain(state.private_endpoints.iter())
+            .chain(state.configured_endpoints.iter())
+            .map(|e| e.ts_ms)
+            .max()
+            .unwrap_or(state.last_seen_ms);
+
+        EndpointReportRow {
+            node_id: format!("{:.16}", node_id),
+            virtual_ip: state.node_record.virtual_ip.to_string(),
+            hostname: state.node_record.hostname.clone(),
+            observed_addrs: Self::stringify_timed_addrs(&state.observed_endpoints),
+            private_addrs: Self::stringify_timed_addrs(&state.private_endpoints),
+            configured_addrs: Self::stringify_timed_addrs(&state.configured_endpoints),
+            latest_ts_ms,
+        }
     }
 }
 
@@ -698,5 +777,34 @@ mod tests {
         assert_eq!(snapshot.observed_addrs, vec![observed]);
         assert_eq!(snapshot.private_addrs, vec![private]);
         assert_eq!(snapshot.ts_ms, 555);
+    }
+
+    #[test]
+    fn endpoint_report_snapshot_splits_local_and_learned_rows() {
+        let manager = PeerManager::new();
+
+        let local = record(9, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)), 1, 1);
+        let local_node_id = local.node_id;
+        assert_eq!(manager.upsert_record(local, 10), UpdateResult::Inserted);
+        manager.set_local_node_id(local_node_id);
+
+        let remote = record(10, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 2)), 1, 1);
+        let remote_node_id = remote.node_id;
+        assert_eq!(manager.upsert_record(remote, 11), UpdateResult::Inserted);
+
+        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 33), 44000));
+        let private = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 23), 44001));
+        manager.add_observed_endpoint_at(remote_node_id, observed, 2000);
+        manager.add_private_endpoint_at(remote_node_id, private, 1999);
+
+        let report = manager.endpoint_report_snapshot();
+        let local_row = report.local.expect("local row should exist");
+        assert_eq!(local_row.virtual_ip, "10.10.0.1");
+
+        assert_eq!(report.learned.len(), 1);
+        assert_eq!(report.learned[0].virtual_ip, "10.10.0.2");
+        assert_eq!(report.learned[0].observed_addrs, vec![observed.to_string()]);
+        assert_eq!(report.learned[0].private_addrs, vec![private.to_string()]);
+        assert_eq!(report.learned[0].latest_ts_ms, 2000);
     }
 }

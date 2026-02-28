@@ -10,6 +10,7 @@ async fn main() -> Result<()> {
     let verbose = match &cli.command {
         mesh::app::Command::Daemon(args) => args.verbose,
         mesh::app::Command::Peers(_) => false,
+        mesh::app::Command::ReportEndpoint(_) => false,
     };
     let level = if verbose { Level::DEBUG } else { Level::INFO };
 

@@ -17,7 +17,7 @@ use crate::control::gossip_worker::{
 use crate::control::peer_manager::{PeerManager, UpdateResult};
 use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionManager};
-use crate::control::socket::{self, print_peers_table};
+use crate::control::socket::{self, print_endpoint_report_table, print_peers_table};
 use crate::core::router::Router;
 use crate::nat::collect_private_addrs;
 use crate::proto::gossip::GossipPush;
@@ -40,6 +40,7 @@ pub struct Cli {
 pub enum Command {
     Daemon(DaemonArgs),
     Peers(PeersArgs),
+    ReportEndpoint(ReportEndpointArgs),
 }
 
 #[derive(Debug, Args)]
@@ -90,6 +91,12 @@ pub struct PeersArgs {
     pub socket: PathBuf,
 }
 
+#[derive(Debug, Args)]
+pub struct ReportEndpointArgs {
+    #[arg(long, default_value = "/var/run/mesh.sock")]
+    pub socket: PathBuf,
+}
+
 fn get_hostname() -> Option<String> {
     hostname::get().ok().and_then(|h| h.into_string().ok())
 }
@@ -98,12 +105,19 @@ pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Daemon(args) => run_daemon(args).await,
         Command::Peers(args) => run_peers(args).await,
+        Command::ReportEndpoint(args) => run_report_endpoint(args).await,
     }
 }
 
 async fn run_peers(args: PeersArgs) -> Result<()> {
     let peers = socket::list_peers_client(&args.socket).await?;
     print_peers_table(&peers);
+    Ok(())
+}
+
+async fn run_report_endpoint(args: ReportEndpointArgs) -> Result<()> {
+    let report = socket::report_endpoint_client(&args.socket).await?;
+    print_endpoint_report_table(&report);
     Ok(())
 }
 
@@ -140,6 +154,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     local_record.sign(&signing_key)?;
 
     let peer_manager = Arc::new(PeerManager::new());
+    peer_manager.set_local_node_id(local_record.node_id);
     peer_manager.upsert_record(local_record.clone(), now_ms);
 
     let session_manager = Arc::new(SessionManager::new(local_record.node_id));
@@ -611,4 +626,21 @@ async fn send_endpoint_report(
         ts_ms,
     };
     let _ = worker.sessions.send_to(&remote_node_id, &msg).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn cli_parses_report_endpoint_subcommand() {
+        let cli = Cli::parse_from(["mesh", "report-endpoint"]);
+        match cli.command {
+            Command::ReportEndpoint(args) => {
+                assert_eq!(args.socket, PathBuf::from("/var/run/mesh.sock"));
+            }
+            _ => panic!("expected report-endpoint subcommand"),
+        }
+    }
 }

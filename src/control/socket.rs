@@ -7,18 +7,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{error, info, warn};
 
-use super::peer_manager::{PeerInfo, PeerManager};
+use super::peer_manager::{EndpointReportSnapshot, PeerInfo, PeerManager};
 
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlRequest {
     ListPeers,
+    EndpointReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlResponse {
     PeersList(Vec<PeerInfo>),
+    EndpointReport(EndpointReportSnapshot),
     Error(String),
 }
 
@@ -69,6 +71,10 @@ async fn handle_client(mut stream: UnixStream, peer_manager: Arc<PeerManager>) -
             let peers = peer_manager.list_peers();
             ControlResponse::PeersList(peers)
         }
+        ControlRequest::EndpointReport => {
+            let report = peer_manager.endpoint_report_snapshot();
+            ControlResponse::EndpointReport(report)
+        }
     };
 
     let encoded = bincode::serialize(&response).context("failed to serialize response")?;
@@ -107,6 +113,43 @@ pub async fn list_peers_client(socket_path: &Path) -> Result<Vec<PeerInfo>> {
 
     match response {
         ControlResponse::PeersList(peers) => Ok(peers),
+        ControlResponse::EndpointReport(_) => {
+            anyhow::bail!("unexpected endpoint report response for peers request")
+        }
+        ControlResponse::Error(msg) => anyhow::bail!("server error: {}", msg),
+    }
+}
+
+pub async fn report_endpoint_client(socket_path: &Path) -> Result<EndpointReportSnapshot> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .with_context(|| format!("failed to connect to control socket at {:?}", socket_path))?;
+
+    let request = ControlRequest::EndpointReport;
+    let encoded = bincode::serialize(&request).context("failed to serialize control request")?;
+    stream
+        .write_all(&encoded)
+        .await
+        .context("failed to send request")?;
+
+    let mut buf = vec![0u8; MAX_FRAME_SIZE];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .context("failed to read response")?;
+
+    if n == 0 {
+        anyhow::bail!("control socket returned empty response");
+    }
+
+    let response: ControlResponse =
+        bincode::deserialize(&buf[..n]).context("failed to deserialize response")?;
+
+    match response {
+        ControlResponse::EndpointReport(report) => Ok(report),
+        ControlResponse::PeersList(_) => {
+            anyhow::bail!("unexpected peers list response for endpoint report request")
+        }
         ControlResponse::Error(msg) => anyhow::bail!("server error: {}", msg),
     }
 }
@@ -135,4 +178,61 @@ pub fn print_peers_table(peers: &[PeerInfo]) {
             peer.node_id, peer.virtual_ip, hostname, peer.health, endpoints
         );
     }
+}
+
+pub fn print_endpoint_report_table(report: &EndpointReportSnapshot) {
+    match &report.local {
+        Some(local) => {
+            println!("Local Report:");
+            println!(
+                "{:<16} {:<15} {:<12} {:<12} {:<12} {:<12} LATEST_TS",
+                "NODE ID", "VIRTUAL IP", "HOSTNAME", "OBSERVED", "PRIVATE", "CONFIGURED"
+            );
+            println!("{}", "-".repeat(112));
+            print_endpoint_report_row(local);
+        }
+        None => {
+            println!("Local Report: unavailable (local node id not set)");
+        }
+    }
+
+    println!();
+    println!("Learned Endpoint Info:");
+    if report.learned.is_empty() {
+        println!("No learned endpoint info.");
+        return;
+    }
+
+    println!(
+        "{:<16} {:<15} {:<12} {:<12} {:<12} {:<12} LATEST_TS",
+        "NODE ID", "VIRTUAL IP", "HOSTNAME", "OBSERVED", "PRIVATE", "CONFIGURED"
+    );
+    println!("{}", "-".repeat(112));
+    for row in &report.learned {
+        print_endpoint_report_row(row);
+    }
+}
+
+fn print_endpoint_report_row(row: &super::peer_manager::EndpointReportRow) {
+    let hostname = row.hostname.as_deref().unwrap_or("-");
+    let observed = if row.observed_addrs.is_empty() {
+        "-".to_string()
+    } else {
+        row.observed_addrs.join(",")
+    };
+    let private = if row.private_addrs.is_empty() {
+        "-".to_string()
+    } else {
+        row.private_addrs.join(",")
+    };
+    let configured = if row.configured_addrs.is_empty() {
+        "-".to_string()
+    } else {
+        row.configured_addrs.join(",")
+    };
+
+    println!(
+        "{:<16} {:<15} {:<12} {:<12} {:<12} {:<12} {}",
+        row.node_id, row.virtual_ip, hostname, observed, private, configured, row.latest_ts_ms
+    );
 }
