@@ -17,7 +17,12 @@ use crate::proto::wire::{
     GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireEndpoint, WireMessage,
 };
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
+use crate::transport::link_state::LinkEvent;
 use crate::transport::quic::QuicEndpoint;
+use crate::transport::tcp::{
+    HEARTBEAT_INTERVAL, HEARTBEAT_MAX_CONSECUTIVE_LOSSES, HEARTBEAT_TIMEOUT, ReconnectBackoff,
+    TcpConnectionState,
+};
 
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 
@@ -260,16 +265,22 @@ impl GossipWorker {
                 .await;
 
             let (data_tx, _data_rx) = mpsc::channel(1024);
-            sessions.insert(
+            let session_id = sessions.insert(
                 node_id,
                 SessionHandle {
+                    session_id: 0,
                     session: session.clone(),
                     data_tx,
                 },
             );
 
             info!(%node_id, %hostname, "已连接到发现节点");
-            crate::control::gossip_worker::spawn_session_loop(session, worker, transport_tx);
+            crate::control::gossip_worker::spawn_session_loop(
+                session,
+                session_id,
+                worker,
+                transport_tx,
+            );
         });
     }
 
@@ -323,6 +334,7 @@ impl GossipWorker {
 
 pub fn spawn_session_loop(
     session: Session,
+    session_id: u64,
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
 ) {
@@ -334,100 +346,210 @@ pub fn spawn_session_loop(
     let sessions = worker.sessions.clone();
 
     tokio::spawn(async move {
-        while let Ok((_path, msg)) = session.recv().await {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
+        let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+        let mut awaiting_pong_deadline_ms: Option<u64> = None;
 
-            match msg {
-                WireMessage::Data(payload) => {
-                    let _ = transport_tx.send(payload).await;
-                }
-                WireMessage::HeartbeatPing { ts_ms, seq } => {
-                    let pong = WireMessage::HeartbeatPong { ts_ms, seq };
-                    if let Err(e) = session.send(&pong).await {
-                        debug!(error = %e, "发送 HeartbeatPong 失败");
+        loop {
+            tokio::select! {
+                recv = session.recv() => {
+                    let Ok((_path, msg)) = recv else {
+                        break;
+                    };
+
+                    let now_ms = now_ms();
+                    match msg {
+                        WireMessage::Data(payload) => {
+                            let _ = transport_tx.send(payload).await;
+                        }
+                        WireMessage::HeartbeatPing { ts_ms, seq } => {
+                            let pong = WireMessage::HeartbeatPong { ts_ms, seq };
+                            if let Err(e) = session.send(&pong).await {
+                                debug!(error = %e, "发送 HeartbeatPong 失败");
+                            }
+                        }
+                        WireMessage::HeartbeatPong { ts_ms, seq } => {
+                            awaiting_pong_deadline_ms = None;
+                            let _ = session.on_heartbeat_pong(now_ms);
+                            let _ = worker.peers.report_link_event(node_id, LinkEvent::TcpOk, now_ms);
+                            debug!(ts_ms, seq, from = %node_id, %hostname, "收到 HeartbeatPong");
+                        }
+                        WireMessage::NodeRecord(wire) => {
+                            let record = NodeRecord::from(wire);
+                            let record_hostname = record.hostname.as_deref().unwrap_or("-");
+                            debug!(
+                                node_id = %record.node_id,
+                                %record_hostname,
+                                virtual_ip = %record.virtual_ip,
+                                endpoints = ?record.endpoints,
+                                epoch = record.epoch,
+                                ts_ms = record.ts_ms,
+                                "收到节点记录消息"
+                            );
+                            worker.peers.upsert_record(record, now_ms);
+                        }
+                        WireMessage::EndpointReport {
+                            node_id: report_node_id,
+                            observed_addrs,
+                            private_addrs,
+                            ts_ms,
+                        } => {
+                            let reporter = NodeId(report_node_id);
+                            if reporter != node_id {
+                                let reporter_hostname = worker
+                                    .peers
+                                    .get_hostname(reporter)
+                                    .unwrap_or_else(|| "-".to_string());
+                                warn!(expected = %node_id, %hostname, got = %reporter, %reporter_hostname, "EndpointReport node_id 与会话身份不一致，已忽略");
+                                continue;
+                            }
+
+                            let observed = wire_endpoints_to_socket_addrs(observed_addrs);
+                            let private = wire_endpoints_to_socket_addrs(private_addrs);
+                            worker
+                                .peers
+                                .apply_endpoint_info(reporter, observed, private, ts_ms);
+                        }
+                        WireMessage::EndpointQuery { target } => {
+                            let target = NodeId(target);
+                            if let Some(snapshot) = worker.peers.endpoint_info(target) {
+                                let reply = WireMessage::EndpointInfo {
+                                    target: target.0,
+                                    observed_addrs: socket_addrs_to_wire_endpoints(snapshot.observed_addrs),
+                                    private_addrs: socket_addrs_to_wire_endpoints(snapshot.private_addrs),
+                                    ts_ms: snapshot.ts_ms,
+                                };
+                                let _ = session.send(&reply).await;
+                            }
+                        }
+                        WireMessage::EndpointInfo {
+                            target,
+                            observed_addrs,
+                            private_addrs,
+                            ts_ms,
+                        } => {
+                            let target = NodeId(target);
+                            worker.peers.apply_endpoint_info(
+                                target,
+                                wire_endpoints_to_socket_addrs(observed_addrs),
+                                wire_endpoints_to_socket_addrs(private_addrs),
+                                ts_ms,
+                            );
+                        }
+                        WireMessage::GossipSync(_)
+                        | WireMessage::GossipPull(_)
+                        | WireMessage::GossipPush(_) => {
+                            let replies = worker.handle_gossip_message(&msg, now_ms, transport_tx.clone());
+                            for reply in replies {
+                                let _ = session.send(&reply).await;
+                            }
+                        }
                     }
                 }
-                WireMessage::HeartbeatPong { ts_ms, seq } => {
-                    debug!(ts_ms, seq, from = %node_id, %hostname, "收到 HeartbeatPong");
-                }
-                WireMessage::NodeRecord(wire) => {
-                    let record = NodeRecord::from(wire);
-                    let record_hostname = record.hostname.as_deref().unwrap_or("-");
-                    debug!(
-                        node_id = %record.node_id,
-                        %record_hostname,
-                        virtual_ip = %record.virtual_ip,
-                        endpoints = ?record.endpoints,
-                        epoch = record.epoch,
-                        ts_ms = record.ts_ms,
-                        "收到节点记录消息"
-                    );
-                    worker.peers.upsert_record(record, now_ms);
-                }
-                WireMessage::EndpointReport {
-                    node_id: report_node_id,
-                    observed_addrs,
-                    private_addrs,
-                    ts_ms,
-                } => {
-                    let reporter = NodeId(report_node_id);
-                    if reporter != node_id {
-                        let reporter_hostname = worker
-                            .peers
-                            .get_hostname(reporter)
-                            .unwrap_or_else(|| "-".to_string());
-                        warn!(expected = %node_id, %hostname, got = %reporter, %reporter_hostname, "EndpointReport node_id 与会话身份不一致，已忽略");
-                        continue;
+                _ = heartbeat_tick.tick() => {
+                    let now_ms = now_ms();
+                    if let Some(deadline) = awaiting_pong_deadline_ms
+                        && now_ms >= deadline
+                    {
+                        let state = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
+                        let losses = session.consecutive_heartbeat_losses();
+                        warn!(%node_id, %hostname, losses, ?state, "心跳超时");
+
+                        if state == TcpConnectionState::Reconnecting {
+                            session.mark_reconnecting();
+                            let rebind_ok = attempt_session_rebind(node_id, worker.clone(), transport_tx.clone()).await;
+                            if rebind_ok {
+                                info!(%node_id, %hostname, "重连成功，已重绑定新会话");
+                            }
+                            break;
+                        }
+                        awaiting_pong_deadline_ms = Some(now_ms.saturating_add(HEARTBEAT_TIMEOUT.as_millis() as u64));
                     }
 
-                    let observed = wire_endpoints_to_socket_addrs(observed_addrs);
-                    let private = wire_endpoints_to_socket_addrs(private_addrs);
-                    worker
-                        .peers
-                        .apply_endpoint_info(reporter, observed, private, ts_ms);
-                }
-                WireMessage::EndpointQuery { target } => {
-                    let target = NodeId(target);
-                    if let Some(snapshot) = worker.peers.endpoint_info(target) {
-                        let reply = WireMessage::EndpointInfo {
-                            target: target.0,
-                            observed_addrs: socket_addrs_to_wire_endpoints(snapshot.observed_addrs),
-                            private_addrs: socket_addrs_to_wire_endpoints(snapshot.private_addrs),
-                            ts_ms: snapshot.ts_ms,
-                        };
-                        let _ = session.send(&reply).await;
-                    }
-                }
-                WireMessage::EndpointInfo {
-                    target,
-                    observed_addrs,
-                    private_addrs,
-                    ts_ms,
-                } => {
-                    let target = NodeId(target);
-                    worker.peers.apply_endpoint_info(
-                        target,
-                        wire_endpoints_to_socket_addrs(observed_addrs),
-                        wire_endpoints_to_socket_addrs(private_addrs),
-                        ts_ms,
-                    );
-                }
-                WireMessage::GossipSync(_)
-                | WireMessage::GossipPull(_)
-                | WireMessage::GossipPush(_) => {
-                    let replies = worker.handle_gossip_message(&msg, now_ms, transport_tx.clone());
-                    for reply in replies {
-                        let _ = session.send(&reply).await;
+                    let (seq, ts_ms) = session.next_heartbeat_ping(now_ms);
+                    let ping = WireMessage::HeartbeatPing { ts_ms, seq };
+                    if let Err(e) = session.send(&ping).await {
+                        warn!(%node_id, %hostname, error = %e, "发送 HeartbeatPing 失败");
+                        let _ = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
+                    } else {
+                        awaiting_pong_deadline_ms = Some(now_ms.saturating_add(HEARTBEAT_TIMEOUT.as_millis() as u64));
                     }
                 }
             }
         }
-        sessions.remove(&node_id);
+
+        sessions.remove_if_session(&node_id, session_id);
         info!(%node_id, %hostname, "会话已关闭");
     });
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+async fn attempt_session_rebind(
+    node_id: NodeId,
+    worker: GossipWorker,
+    transport_tx: mpsc::Sender<Vec<u8>>,
+) -> bool {
+    let Some(endpoint) = worker.endpoint.clone() else {
+        return false;
+    };
+
+    let mut backoff = ReconnectBackoff::phase_4_2_defaults();
+    let local_record = worker.get_local_record();
+
+    for _ in 0..8 {
+        let candidates =
+            worker
+                .peers
+                .connection_candidates(node_id, now_ms(), LEARNED_ENDPOINT_MAX_AGE_MS);
+        if candidates.is_empty() {
+            return false;
+        }
+
+        for candidate in candidates {
+            match endpoint.connect(candidate).await {
+                Ok(link) => {
+                    let (transport, runtime) = DualLinkTransport::with_quic_only(
+                        link,
+                        SelectionPolicy::PreferQuic,
+                        SendTimeouts::default(),
+                        1024,
+                    );
+                    let rebound = Session::new(node_id, transport, runtime);
+                    let _ = rebound
+                        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
+                            &local_record,
+                        )))
+                        .await;
+
+                    let (data_tx, _data_rx) = mpsc::channel(1024);
+                    let session_id = worker.sessions.insert(
+                        node_id,
+                        SessionHandle {
+                            session_id: 0,
+                            session: rebound.clone(),
+                            data_tx,
+                        },
+                    );
+
+                    spawn_session_loop(rebound, session_id, worker, transport_tx);
+                    return true;
+                }
+                Err(err) => {
+                    debug!(%node_id, %candidate, error = %err, "重连候选失败");
+                }
+            }
+        }
+
+        let delay = backoff.next_delay_with_jitter();
+        tokio::time::sleep(delay).await;
+    }
+
+    false
 }
 
 fn wire_endpoints_to_socket_addrs(endpoints: Vec<WireEndpoint>) -> Vec<std::net::SocketAddr> {

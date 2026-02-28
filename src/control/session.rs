@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::proto::node_record::NodeId;
 use crate::proto::wire::WireMessage;
 use crate::transport::dual_link::{DualLinkRuntime, DualLinkTransport};
 use crate::transport::link_state::LinkPath;
+use crate::transport::tcp::TcpConnectionState;
 
 #[derive(Debug)]
 pub enum RecvError {
@@ -17,6 +19,45 @@ pub struct Session {
     pub node_id: NodeId,
     pub transport: Arc<DualLinkTransport>,
     pub _runtime: Arc<DualLinkRuntime>,
+    heartbeat: Arc<SessionHeartbeat>,
+}
+
+#[derive(Debug)]
+struct SessionHeartbeat {
+    next_seq: AtomicU64,
+    last_ping_ts_ms: AtomicU64,
+    last_pong_ts_ms: AtomicU64,
+    consecutive_losses: AtomicU32,
+    state: AtomicU32,
+}
+
+impl SessionHeartbeat {
+    fn new() -> Self {
+        Self {
+            next_seq: AtomicU64::new(1),
+            last_ping_ts_ms: AtomicU64::new(0),
+            last_pong_ts_ms: AtomicU64::new(0),
+            consecutive_losses: AtomicU32::new(0),
+            state: AtomicU32::new(TcpConnectionState::Connected as u32),
+        }
+    }
+
+    fn load_state(&self) -> TcpConnectionState {
+        match self.state.load(Ordering::Relaxed) {
+            1 => TcpConnectionState::Degraded,
+            2 => TcpConnectionState::Reconnecting,
+            _ => TcpConnectionState::Connected,
+        }
+    }
+
+    fn store_state(&self, state: TcpConnectionState) {
+        let raw = match state {
+            TcpConnectionState::Connected => 0,
+            TcpConnectionState::Degraded => 1,
+            TcpConnectionState::Reconnecting => 2,
+        };
+        self.state.store(raw, Ordering::Relaxed);
+    }
 }
 
 impl Session {
@@ -25,11 +66,21 @@ impl Session {
             node_id,
             transport: Arc::new(transport),
             _runtime: Arc::new(runtime),
+            heartbeat: Arc::new(SessionHeartbeat::new()),
         }
     }
 
     pub fn node_id(&self) -> &NodeId {
         &self.node_id
+    }
+
+    pub fn clone_with_node_id(&self, node_id: NodeId) -> Self {
+        Self {
+            node_id,
+            transport: self.transport.clone(),
+            _runtime: self._runtime.clone(),
+            heartbeat: Arc::new(SessionHeartbeat::new()),
+        }
     }
 
     pub async fn send(&self, msg: &WireMessage) -> Result<LinkPath> {
@@ -49,6 +100,53 @@ impl Session {
             None => Err(RecvError::Closed),
         }
     }
+
+    pub fn next_heartbeat_ping(&self, now_ms: u64) -> (u64, u64) {
+        let seq = self.heartbeat.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.heartbeat
+            .last_ping_ts_ms
+            .store(now_ms, Ordering::Relaxed);
+        (seq, now_ms)
+    }
+
+    pub fn on_heartbeat_pong(&self, ts_ms: u64) -> TcpConnectionState {
+        self.heartbeat
+            .last_pong_ts_ms
+            .store(ts_ms, Ordering::Relaxed);
+        self.heartbeat
+            .consecutive_losses
+            .store(0, Ordering::Relaxed);
+        self.heartbeat.store_state(TcpConnectionState::Connected);
+        TcpConnectionState::Connected
+    }
+
+    pub fn on_heartbeat_timeout(&self, max_losses: u32) -> TcpConnectionState {
+        let losses = self
+            .heartbeat
+            .consecutive_losses
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+
+        let state = if losses >= max_losses {
+            TcpConnectionState::Reconnecting
+        } else {
+            TcpConnectionState::Degraded
+        };
+        self.heartbeat.store_state(state);
+        state
+    }
+
+    pub fn mark_reconnecting(&self) {
+        self.heartbeat.store_state(TcpConnectionState::Reconnecting);
+    }
+
+    pub fn connection_state(&self) -> TcpConnectionState {
+        self.heartbeat.load_state()
+    }
+
+    pub fn consecutive_heartbeat_losses(&self) -> u32 {
+        self.heartbeat.consecutive_losses.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(test)]
@@ -58,6 +156,7 @@ mod tests {
     use super::*;
     use crate::transport::channel::OutboundPacket;
     use crate::transport::dual_link::{SelectionPolicy, SendTimeouts};
+    use crate::transport::tcp::TcpConnectionState;
 
     type MockSessionParts = (
         Session,
@@ -185,5 +284,29 @@ mod tests {
 
         let result = session.recv().await;
         assert!(matches!(result, Err(RecvError::Decode(_))));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_timeout_transitions_connected_to_reconnecting() {
+        let (session, _, _, _, _) = build_mock_session();
+
+        assert_eq!(session.connection_state(), TcpConnectionState::Connected);
+
+        let first = session.on_heartbeat_timeout(3);
+        assert_eq!(first, TcpConnectionState::Degraded);
+        assert_eq!(session.consecutive_heartbeat_losses(), 1);
+
+        let second = session.on_heartbeat_timeout(3);
+        assert_eq!(second, TcpConnectionState::Degraded);
+        assert_eq!(session.consecutive_heartbeat_losses(), 2);
+
+        let third = session.on_heartbeat_timeout(3);
+        assert_eq!(third, TcpConnectionState::Reconnecting);
+        assert_eq!(session.connection_state(), TcpConnectionState::Reconnecting);
+
+        let recovered = session.on_heartbeat_pong(1234);
+        assert_eq!(recovered, TcpConnectionState::Connected);
+        assert_eq!(session.connection_state(), TcpConnectionState::Connected);
+        assert_eq!(session.consecutive_heartbeat_losses(), 0);
     }
 }

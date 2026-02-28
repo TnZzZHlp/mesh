@@ -11,6 +11,61 @@ use tracing::warn;
 use crate::transport::channel::OutboundPacket;
 use crate::transport::crypto;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TcpConnectionState {
+    Connected,
+    Degraded,
+    Reconnecting,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReconnectBackoff {
+    base_delay: Duration,
+    max_delay: Duration,
+    factor: f64,
+    jitter_ratio: f64,
+    attempts: u32,
+}
+
+impl ReconnectBackoff {
+    pub fn new(base_delay: Duration, max_delay: Duration, factor: f64, jitter_ratio: f64) -> Self {
+        Self {
+            base_delay,
+            max_delay,
+            factor,
+            jitter_ratio,
+            attempts: 0,
+        }
+    }
+
+    pub fn phase_4_2_defaults() -> Self {
+        Self::new(
+            Duration::from_millis(200),
+            Duration::from_secs(10),
+            2.0,
+            0.20,
+        )
+    }
+
+    pub fn reset(&mut self) {
+        self.attempts = 0;
+    }
+
+    pub fn next_delay_with_jitter(&mut self) -> Duration {
+        let exponential = self.factor.powi(self.attempts as i32);
+        let raw_secs = self.base_delay.as_secs_f64() * exponential;
+        let capped_secs = raw_secs.min(self.max_delay.as_secs_f64());
+
+        self.attempts = self.attempts.saturating_add(1);
+
+        let random_unit: f64 = rand::random();
+        let lower = (1.0 - self.jitter_ratio).max(0.0);
+        let upper = 1.0 + self.jitter_ratio;
+        let jitter_scale = lower + (upper - lower) * random_unit;
+        Duration::from_secs_f64(capped_secs * jitter_scale)
+    }
+}
+
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const HEARTBEAT_MAX_CONSECUTIVE_LOSSES: u32 = 3;
@@ -120,5 +175,32 @@ mod tests {
         assert_eq!(HEARTBEAT_INTERVAL, Duration::from_secs(5));
         assert_eq!(HEARTBEAT_TIMEOUT, Duration::from_secs(3));
         assert_eq!(HEARTBEAT_MAX_CONSECUTIVE_LOSSES, 3);
+    }
+
+    #[test]
+    fn reconnect_backoff_defaults_match_phase_4_2_contract() {
+        let mut backoff = ReconnectBackoff::phase_4_2_defaults();
+
+        let first = backoff.next_delay_with_jitter();
+        let second = backoff.next_delay_with_jitter();
+
+        assert!(first >= Duration::from_millis(160));
+        assert!(first <= Duration::from_millis(240));
+
+        assert!(second >= Duration::from_millis(320));
+        assert!(second <= Duration::from_millis(480));
+    }
+
+    #[test]
+    fn reconnect_backoff_reset_restarts_sequence() {
+        let mut backoff = ReconnectBackoff::phase_4_2_defaults();
+
+        let _ = backoff.next_delay_with_jitter();
+        let _ = backoff.next_delay_with_jitter();
+        backoff.reset();
+
+        let delay = backoff.next_delay_with_jitter();
+        assert!(delay >= Duration::from_millis(160));
+        assert!(delay <= Duration::from_millis(240));
     }
 }

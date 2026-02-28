@@ -117,11 +117,11 @@
   - `HeartbeatPong { ts_ms: u64, seq: u64 }`
 - [x] 约定心跳周期、超时阈值、最大连续丢失次数（默认：5s / 3s / 3）
 
-### 4.2 长连接实现 [ ]
-- [ ] 在 `transport/tcp.rs` 增加连接状态: `Connected/Degraded/Reconnecting`
-- [ ] 实现心跳发送任务与超时检测
-- [ ] 实现指数退避重连（带抖动）
-- [ ] 连接恢复后触发会话重绑定，避免上层感知抖动
+### 4.2 长连接实现 [x]
+- [x] 在 `transport/tcp.rs` 增加连接状态: `Connected/Degraded/Reconnecting`
+- [x] 实现心跳发送任务与超时检测
+- [x] 实现指数退避重连（带抖动）
+- [x] 连接恢复后触发会话重绑定，避免上层感知抖动
 
 ### 4.3 链路策略集成 [ ]
 - [ ] 在 `LinkState` 中把“心跳失败”纳入切换事件

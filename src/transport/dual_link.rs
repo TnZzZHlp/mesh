@@ -194,6 +194,49 @@ impl DualLinkTransport {
         )
     }
 
+    pub fn with_tcp_only(
+        tcp: TcpLink,
+        policy: SelectionPolicy,
+        send_timeouts: SendTimeouts,
+        channel_capacity: usize,
+    ) -> (Self, DualLinkRuntime) {
+        let capacity = channel_capacity.max(1);
+
+        let (quic_send_tx, _quic_send_rx) = mpsc::channel(capacity);
+        let (tcp_send_tx, tcp_send_rx) = mpsc::channel(capacity);
+        let (_quic_in_tx, quic_in_rx) = mpsc::channel(capacity);
+        let (tcp_in_tx, tcp_in_rx) = mpsc::channel(capacity);
+
+        // Dummy tasks for QUIC that do nothing but wait.
+        let quic_send_task = tokio::spawn(async move {
+            let _forever = tokio::sync::oneshot::channel::<()>().1;
+            let _ = _forever.await;
+        });
+        let quic_recv_task = tokio::spawn(async move {
+            let _forever = tokio::sync::oneshot::channel::<()>().1;
+            let _ = _forever.await;
+        });
+
+        let (tcp_send_task, tcp_recv_task) = tcp.spawn(tcp_send_rx, tcp_in_tx);
+
+        (
+            Self::new(
+                quic_send_tx,
+                tcp_send_tx,
+                quic_in_rx,
+                tcp_in_rx,
+                policy,
+                send_timeouts,
+            ),
+            DualLinkRuntime {
+                quic_send_task,
+                quic_recv_task,
+                tcp_send_task,
+                tcp_recv_task,
+            },
+        )
+    }
+
     pub async fn send(&self, payload: Vec<u8>) -> Result<LinkPath, SendError> {
         match self.policy {
             SelectionPolicy::PreferQuic => self.send_prefer_quic(payload).await,
@@ -521,5 +564,30 @@ mod tests {
         let received = right.recv().await.unwrap();
         assert_eq!(received.0, LinkPath::TcpRelay);
         assert_eq!(received.1, vec![4, 5, 6]);
+    }
+
+    #[tokio::test]
+    async fn tcp_only_transport_exchanges_payload() {
+        let (left_tcp, right_tcp) = tcp_pair().await;
+
+        let (left, _left_runtime) = DualLinkTransport::with_tcp_only(
+            left_tcp,
+            SelectionPolicy::PreferTcp,
+            SendTimeouts::default(),
+            16,
+        );
+        let (right, _right_runtime) = DualLinkTransport::with_tcp_only(
+            right_tcp,
+            SelectionPolicy::PreferTcp,
+            SendTimeouts::default(),
+            16,
+        );
+
+        let send_path = left.send(vec![10, 11, 12]).await.unwrap();
+        assert_eq!(send_path, LinkPath::TcpRelay);
+
+        let received = right.recv().await.unwrap();
+        assert_eq!(received.0, LinkPath::TcpRelay);
+        assert_eq!(received.1, vec![10, 11, 12]);
     }
 }

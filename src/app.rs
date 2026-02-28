@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
+use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -25,6 +26,7 @@ use crate::proto::node_record::{Endpoint, NatType, NodeId, NodeRecord, Transport
 use crate::proto::wire::{GossipPushWire, NodeRecordWire, WireEndpoint, WireMessage};
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::QuicEndpoint;
+use crate::transport::tcp::TcpLink;
 use crate::tun::device::{Ipv6Config, TunQueue};
 
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
@@ -169,6 +171,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let endpoint = Arc::new(QuicEndpoint::bind(args.bind)?);
     let local_addr = endpoint.local_addr()?;
     gossip_worker.set_endpoint(endpoint.clone());
+    let tcp_listener = Arc::new(TcpListener::bind(args.bind).await?);
 
     let mut configured_private_sources = Vec::new();
     if let Some(peer) = args.peer {
@@ -262,6 +265,34 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         Ok(())
     });
 
+    let listener = tcp_listener.clone();
+    let worker = gossip_worker.clone();
+    let tx = transport_tx.clone();
+    let g_tx = gossip_tx.clone();
+    let private = private_addrs.clone();
+    set.spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, remote_addr)) => {
+                    info!(%remote_addr, "接受传入 TCP 连接");
+                    tokio::spawn(handle_incoming_tcp_stream(
+                        stream,
+                        remote_addr,
+                        worker.clone(),
+                        tx.clone(),
+                        g_tx.clone(),
+                        private.clone(),
+                    ));
+                }
+                Err(e) => {
+                    error!(error = %e, "TCP accept 失败，退出循环");
+                    break;
+                }
+            }
+        }
+        Ok(())
+    });
+
     if let Some(peer_addr) = args.peer {
         let ep = endpoint.clone();
         let worker = gossip_worker.clone();
@@ -269,6 +300,12 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         let g_tx = gossip_tx.clone();
         let private = private_addrs.clone();
         set.spawn(async move { connect_to_peer(ep, peer_addr, worker, tx, g_tx, private).await });
+
+        let worker = gossip_worker.clone();
+        let tx = transport_tx.clone();
+        let g_tx = gossip_tx.clone();
+        let private = private_addrs.clone();
+        set.spawn(async move { connect_to_peer_tcp(peer_addr, worker, tx, g_tx, private).await });
     }
 
     while let Some(result) = set.join_next().await {
@@ -424,6 +461,82 @@ async fn handle_incoming_link(
     }
 }
 
+async fn handle_incoming_tcp_stream(
+    stream: tokio::net::TcpStream,
+    remote_addr: SocketAddr,
+    worker: GossipWorker,
+    transport_tx: mpsc::Sender<Vec<u8>>,
+    gossip_tx: broadcast::Sender<WireMessage>,
+    private_addrs: Arc<Vec<SocketAddr>>,
+) {
+    let tcp = match TcpLink::accept(stream).await {
+        Ok(link) => link,
+        Err(e) => {
+            warn!(%remote_addr, error = %e, "接受 TCP 连接失败");
+            return;
+        }
+    };
+
+    let (transport, runtime) = DualLinkTransport::with_tcp_only(
+        tcp,
+        SelectionPolicy::PreferTcp,
+        SendTimeouts::default(),
+        1024,
+    );
+
+    let session = Session::new(NodeId([0; 32]), transport, runtime);
+    let local_record = worker.get_local_record();
+    let _ = session
+        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
+            &local_record,
+        )))
+        .await;
+
+    match session.recv().await {
+        Ok((_path, WireMessage::NodeRecord(wire))) => {
+            let record = NodeRecord::from(wire);
+            let node_id = record.node_id;
+            let hostname = record.hostname.as_deref().unwrap_or("-");
+
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            let result = worker.peers.upsert_record(record.clone(), now_ms);
+
+            if matches!(result, UpdateResult::RejectedInvalidSignature) {
+                warn!(%node_id, %hostname, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册 TCP 会话");
+                return;
+            }
+
+            if matches!(result, UpdateResult::Inserted) {
+                info!(%node_id, %hostname, "发现新节点（TCP），广播到网络");
+                let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
+                    records: vec![record.clone()],
+                }));
+                let _ = gossip_tx.send(msg);
+            }
+
+            register_and_spawn_session(
+                session,
+                node_id,
+                worker.clone(),
+                transport_tx,
+                remote_addr,
+                None,
+                None,
+            );
+            send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
+        }
+        Ok(_) => {
+            warn!(%remote_addr, "匿名 TCP 会话首条消息不是 NodeRecord；正在关闭");
+        }
+        Err(e) => {
+            error!(%remote_addr, error = ?e, "TCP 会话身份识别失败");
+        }
+    }
+}
+
 async fn connect_to_peer(
     endpoint: Arc<QuicEndpoint>,
     peer_addr: SocketAddr,
@@ -549,6 +662,81 @@ async fn connect_to_peer(
     Ok(())
 }
 
+async fn connect_to_peer_tcp(
+    peer_addr: SocketAddr,
+    worker: GossipWorker,
+    transport_tx: mpsc::Sender<Vec<u8>>,
+    gossip_tx: broadcast::Sender<WireMessage>,
+    private_addrs: Arc<Vec<SocketAddr>>,
+) -> Result<()> {
+    let tcp = TcpLink::connect(peer_addr).await?;
+    let (transport, runtime) = DualLinkTransport::with_tcp_only(
+        tcp,
+        SelectionPolicy::PreferTcp,
+        SendTimeouts::default(),
+        1024,
+    );
+
+    let session = Session::new(NodeId([0; 32]), transport, runtime);
+    let local_record = worker.get_local_record();
+    let _ = session
+        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
+            &local_record,
+        )))
+        .await;
+
+    match session.recv().await {
+        Ok((_path, WireMessage::NodeRecord(wire))) => {
+            let record = NodeRecord::from(wire);
+            let node_id = record.node_id;
+            let hostname = record.hostname.as_deref().unwrap_or("-");
+
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            let result = worker.peers.upsert_record(record.clone(), now_ms);
+
+            if matches!(result, UpdateResult::RejectedInvalidSignature) {
+                warn!(%node_id, %hostname, %peer_addr, "远端 NodeRecord 验签失败，拒绝注册 TCP 会话");
+                return Ok(());
+            }
+
+            worker
+                .peers
+                .add_configured_endpoint(node_id, peer_addr, now_ms);
+
+            if matches!(result, UpdateResult::Inserted) {
+                info!(%node_id, %hostname, "发现新节点（TCP），广播到网络");
+                let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
+                    records: vec![record.clone()],
+                }));
+                let _ = gossip_tx.send(msg);
+            }
+
+            register_and_spawn_session(
+                session,
+                node_id,
+                worker.clone(),
+                transport_tx,
+                peer_addr,
+                Some(peer_addr),
+                None,
+            );
+
+            send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
+        }
+        Ok(_) => {
+            warn!(%peer_addr, "匿名 TCP 会话首条消息不是 NodeRecord；正在关闭");
+        }
+        Err(e) => {
+            error!(%peer_addr, error = ?e, "TCP 会话身份识别失败");
+        }
+    }
+
+    Ok(())
+}
+
 fn register_and_spawn_session(
     session: Session,
     node_id: NodeId,
@@ -558,16 +746,13 @@ fn register_and_spawn_session(
     configured_addr: Option<SocketAddr>,
     observed_addr: Option<SocketAddr>,
 ) {
-    let actual_session = Session {
-        node_id,
-        transport: session.transport.clone(),
-        _runtime: session._runtime.clone(),
-    };
+    let actual_session = session.clone_with_node_id(node_id);
 
     let (data_tx, _data_rx) = mpsc::channel(1024);
-    worker.sessions.insert(
+    let session_id = worker.sessions.insert(
         node_id,
         SessionHandle {
+            session_id: 0,
             session: actual_session.clone(),
             data_tx,
         },
@@ -596,7 +781,7 @@ fn register_and_spawn_session(
         info!(%node_id, %hostname, %remote_addr, "会话已识别并注册");
     }
 
-    spawn_session_loop(actual_session, worker, transport_tx);
+    spawn_session_loop(actual_session, session_id, worker, transport_tx);
 }
 
 fn socket_addrs_to_wire(addrs: &[SocketAddr]) -> Vec<WireEndpoint> {

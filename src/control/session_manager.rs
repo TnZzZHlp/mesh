@@ -1,4 +1,5 @@
 use dashmap::DashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 use crate::control::session::Session;
@@ -8,6 +9,7 @@ use crate::transport::link_state::LinkPath;
 
 #[derive(Debug)]
 pub struct SessionHandle {
+    pub session_id: u64,
     pub session: Session,
     pub data_tx: mpsc::Sender<Vec<u8>>,
 }
@@ -16,6 +18,7 @@ pub struct SessionHandle {
 pub struct SessionManager {
     sessions: DashMap<NodeId, SessionHandle>,
     local_node_id: NodeId,
+    next_session_id: AtomicU64,
 }
 
 impl SessionManager {
@@ -23,6 +26,7 @@ impl SessionManager {
         Self {
             sessions: DashMap::new(),
             local_node_id,
+            next_session_id: AtomicU64::new(1),
         }
     }
 
@@ -30,8 +34,11 @@ impl SessionManager {
         &self.local_node_id
     }
 
-    pub fn insert(&self, node_id: NodeId, handle: SessionHandle) {
+    pub fn insert(&self, node_id: NodeId, mut handle: SessionHandle) -> u64 {
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        handle.session_id = session_id;
         self.sessions.insert(node_id, handle);
+        session_id
     }
 
     pub fn get(&self, node_id: &NodeId) -> bool {
@@ -40,6 +47,15 @@ impl SessionManager {
 
     pub fn remove(&self, node_id: &NodeId) {
         self.sessions.remove(node_id);
+    }
+
+    pub fn remove_if_session(&self, node_id: &NodeId, session_id: u64) -> bool {
+        if let Some(entry) = self.sessions.get(node_id)
+            && entry.session_id != session_id
+        {
+            return false;
+        }
+        self.sessions.remove(node_id).is_some()
     }
 
     pub fn contains(&self, node_id: &NodeId) -> bool {
@@ -127,7 +143,14 @@ mod tests {
         );
 
         let (data_tx, _) = mpsc::channel(8);
-        (SessionHandle { session, data_tx }, quic_send_rx)
+        (
+            SessionHandle {
+                session_id: 0,
+                session,
+                data_tx,
+            },
+            quic_send_rx,
+        )
     }
 
     #[tokio::test]
@@ -191,6 +214,27 @@ mod tests {
 
         manager.remove(&node_id);
         assert_eq!(manager.len(), 0);
+        assert!(!manager.get(&node_id));
+    }
+
+    #[tokio::test]
+    async fn remove_if_session_does_not_remove_newer_rebound_session() {
+        let manager = SessionManager::new(NodeId([0u8; 32]));
+
+        let (first_handle, _) = build_mock_session_handle(1);
+        let node_id = *first_handle.session.node_id();
+        let first_id = manager.insert(node_id, first_handle);
+
+        let (second_handle, _) = build_mock_session_handle(1);
+        let second_id = manager.insert(node_id, second_handle);
+        assert_ne!(first_id, second_id);
+
+        let removed = manager.remove_if_session(&node_id, first_id);
+        assert!(!removed);
+        assert!(manager.get(&node_id));
+
+        let removed_new = manager.remove_if_session(&node_id, second_id);
+        assert!(removed_new);
         assert!(!manager.get(&node_id));
     }
 }
