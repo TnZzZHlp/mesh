@@ -14,7 +14,7 @@ use crate::proto::gossip::{
 };
 use crate::proto::node_record::{NodeId, NodeRecord, TransportKind};
 use crate::proto::wire::{
-    GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireMessage,
+    GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireEndpoint, WireMessage,
 };
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::QuicEndpoint;
@@ -214,7 +214,8 @@ impl GossipWorker {
                 .collect();
 
             if quic_endpoints.is_empty() {
-                error!(%node_id, "未找到发现节点的 QUIC 端点");
+                warn!(%node_id, "未找到发现节点的 QUIC 端点，尝试向已连接节点查询 EndpointInfo");
+                request_endpoint_info(sessions.clone(), node_id).await;
                 return;
             }
 
@@ -232,7 +233,8 @@ impl GossipWorker {
             }
 
             let Some(link) = maybe_link else {
-                error!(%node_id, "连接发现节点失败：全部端点均不可达");
+                warn!(%node_id, "连接发现节点失败：全部端点均不可达，尝试查询 EndpointInfo");
+                request_endpoint_info(sessions.clone(), node_id).await;
                 return;
             };
 
@@ -343,23 +345,53 @@ pub fn spawn_session_loop(
                     );
                     worker.peers.upsert_record(record, now_ms);
                 }
-                WireMessage::NodeRecordWithObserved {
-                    record: wire,
-                    observed_addr,
+                WireMessage::EndpointReport {
+                    node_id: report_node_id,
+                    observed_addrs,
+                    private_addrs,
+                    ts_ms,
                 } => {
-                    let record = NodeRecord::from(wire);
-                    debug!(
-                        node_id = %record.node_id,
-                        virtual_ip = %record.virtual_ip,
-                        observed = ?observed_addr,
-                        "收到节点记录（含观察地址）"
-                    );
-                    worker.peers.upsert_record(record, now_ms);
+                    let reporter = NodeId(report_node_id);
+                    if reporter != node_id {
+                        warn!(expected = %node_id, got = %reporter, "EndpointReport node_id 与会话身份不一致，已忽略");
+                        continue;
+                    }
 
-                    let endpoint: crate::proto::node_record::Endpoint = observed_addr.into();
-                    worker.add_observed_endpoint(endpoint.addr);
+                    let observed = wire_endpoints_to_socket_addrs(observed_addrs);
+                    let private = wire_endpoints_to_socket_addrs(private_addrs);
+                    worker
+                        .peers
+                        .apply_endpoint_info(reporter, observed, private, ts_ms);
                 }
-                _ => {
+                WireMessage::EndpointQuery { target } => {
+                    let target = NodeId(target);
+                    if let Some(snapshot) = worker.peers.endpoint_info(target) {
+                        let reply = WireMessage::EndpointInfo {
+                            target: target.0,
+                            observed_addrs: socket_addrs_to_wire_endpoints(snapshot.observed_addrs),
+                            private_addrs: socket_addrs_to_wire_endpoints(snapshot.private_addrs),
+                            ts_ms: snapshot.ts_ms,
+                        };
+                        let _ = session.send(&reply).await;
+                    }
+                }
+                WireMessage::EndpointInfo {
+                    target,
+                    observed_addrs,
+                    private_addrs,
+                    ts_ms,
+                } => {
+                    let target = NodeId(target);
+                    worker.peers.apply_endpoint_info(
+                        target,
+                        wire_endpoints_to_socket_addrs(observed_addrs),
+                        wire_endpoints_to_socket_addrs(private_addrs),
+                        ts_ms,
+                    );
+                }
+                WireMessage::GossipSync(_)
+                | WireMessage::GossipPull(_)
+                | WireMessage::GossipPush(_) => {
                     let replies = worker.handle_gossip_message(&msg, now_ms, transport_tx.clone());
                     for reply in replies {
                         let _ = session.send(&reply).await;
@@ -370,6 +402,29 @@ pub fn spawn_session_loop(
         sessions.remove(&node_id);
         info!(%node_id, "会话已关闭");
     });
+}
+
+fn wire_endpoints_to_socket_addrs(endpoints: Vec<WireEndpoint>) -> Vec<std::net::SocketAddr> {
+    endpoints
+        .into_iter()
+        .map(crate::proto::node_record::Endpoint::from)
+        .map(|e| e.addr)
+        .collect()
+}
+
+fn socket_addrs_to_wire_endpoints(addrs: Vec<std::net::SocketAddr>) -> Vec<WireEndpoint> {
+    addrs
+        .into_iter()
+        .map(crate::proto::node_record::Endpoint::new_quic)
+        .map(|e| WireEndpoint::from(&e))
+        .collect()
+}
+
+async fn request_endpoint_info(sessions: Arc<SessionManager>, target: NodeId) {
+    let msg = WireMessage::EndpointQuery { target: target.0 };
+    for peer in sessions.node_ids() {
+        let _ = sessions.send_to(&peer, &msg).await;
+    }
 }
 
 pub async fn gossip_sync_loop(

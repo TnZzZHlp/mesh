@@ -18,6 +18,7 @@ use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionManager};
 use crate::control::socket::{self, print_peers_table};
 use crate::core::router::Router;
+use crate::nat::collect_private_addrs;
 use crate::proto::gossip::GossipPush;
 use crate::proto::node_record::{Endpoint, NatType, NodeId, NodeRecord, TransportKind};
 use crate::proto::wire::{GossipPushWire, NodeRecordWire, WireEndpoint, WireMessage};
@@ -149,6 +150,18 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let local_addr = endpoint.local_addr()?;
     gossip_worker.set_endpoint(endpoint.clone());
 
+    let mut configured_private_sources = Vec::new();
+    if let Some(peer) = args.peer {
+        configured_private_sources.push(peer);
+    }
+    if let Some(advertise) = args.advertise_addr {
+        configured_private_sources.push(advertise);
+    }
+    let private_addrs = Arc::new(collect_private_addrs(
+        local_addr,
+        &configured_private_sources,
+    ));
+
     info!(
         node_id = %local_record.node_id,
         hostname = ?local_record.hostname,
@@ -206,6 +219,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let worker = gossip_worker.clone();
     let tx = transport_tx.clone();
     let g_tx = gossip_tx.clone();
+    let private = private_addrs.clone();
     set.spawn(async move {
         loop {
             match ep.accept().await {
@@ -216,6 +230,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
                         worker.clone(),
                         tx.clone(),
                         g_tx.clone(),
+                        private.clone(),
                     ));
                 }
                 Err(e) => {
@@ -232,7 +247,8 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         let worker = gossip_worker.clone();
         let tx = transport_tx.clone();
         let g_tx = gossip_tx.clone();
-        set.spawn(async move { connect_to_peer(ep, peer_addr, worker, tx, g_tx).await });
+        let private = private_addrs.clone();
+        set.spawn(async move { connect_to_peer(ep, peer_addr, worker, tx, g_tx, private).await });
     }
 
     while let Some(result) = set.join_next().await {
@@ -321,6 +337,7 @@ async fn handle_incoming_link(
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
     gossip_tx: broadcast::Sender<WireMessage>,
+    private_addrs: Arc<Vec<SocketAddr>>,
 ) {
     let remote_addr = link.remote_address();
     let (transport, runtime) = DualLinkTransport::with_quic_only(
@@ -333,13 +350,10 @@ async fn handle_incoming_link(
     let session = Session::new(NodeId([0; 32]), transport, runtime);
 
     let local_record = worker.get_local_record();
-    let observed_wire = WireEndpoint::from(&Endpoint::new_quic(remote_addr));
-
     let _ = session
-        .send(&WireMessage::NodeRecordWithObserved {
-            record: NodeRecordWire::from(&local_record),
-            observed_addr: observed_wire,
-        })
+        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
+            &local_record,
+        )))
         .await;
 
     match session.recv().await {
@@ -366,48 +380,16 @@ async fn handle_incoming_link(
                 let _ = gossip_tx.send(msg);
             }
 
-            register_and_spawn_session(session, node_id, worker, transport_tx, remote_addr, None);
-        }
-        Ok((
-            _path,
-            WireMessage::NodeRecordWithObserved {
-                record: wire,
-                observed_addr,
-            },
-        )) => {
-            let record = NodeRecord::from(wire);
-            let node_id = record.node_id;
-
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            let result = worker.peers.upsert_record(record.clone(), now_ms);
-
-            if matches!(result, UpdateResult::RejectedInvalidSignature) {
-                warn!(%node_id, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
-                return;
-            }
-
-            let observed: Endpoint = observed_addr.into();
-            worker.add_observed_endpoint(observed.addr);
-
-            if matches!(result, UpdateResult::Inserted) {
-                info!(%node_id, "发现新节点，广播到网络");
-                let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
-                    records: vec![record.clone()],
-                }));
-                let _ = gossip_tx.send(msg);
-            }
-
             register_and_spawn_session(
                 session,
                 node_id,
-                worker,
+                worker.clone(),
                 transport_tx,
                 remote_addr,
-                Some(observed.addr),
+                None,
+                None,
             );
+            send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
         }
         Ok(_) => {
             warn!("匿名会话的首条消息不是 NodeRecord；正在关闭");
@@ -424,6 +406,7 @@ async fn connect_to_peer(
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
     gossip_tx: broadcast::Sender<WireMessage>,
+    private_addrs: Arc<Vec<SocketAddr>>,
 ) -> Result<()> {
     info!(%peer_addr, "正在连接初始节点");
     let link = endpoint.connect(peer_addr).await?;
@@ -462,45 +445,12 @@ async fn connect_to_peer(
                 return Ok(());
             }
 
-            worker.peers.add_observed_endpoint(node_id, peer_addr);
-            worker.peers.add_observed_endpoint(node_id, remote_addr);
-
-            if matches!(result, UpdateResult::Inserted) {
-                info!(%node_id, "发现新节点，广播到网络");
-                let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
-                    records: vec![record.clone()],
-                }));
-                let _ = gossip_tx.send(msg);
-            }
-
-            register_and_spawn_session(session, node_id, worker, transport_tx, remote_addr, None);
-        }
-        Ok((
-            _path,
-            WireMessage::NodeRecordWithObserved {
-                record: wire,
-                observed_addr,
-            },
-        )) => {
-            let record = NodeRecord::from(wire);
-            let node_id = record.node_id;
-
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            let result = worker.peers.upsert_record(record.clone(), now_ms);
-
-            if matches!(result, UpdateResult::RejectedInvalidSignature) {
-                warn!(%node_id, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
-                return Ok(());
-            }
-
-            worker.peers.add_observed_endpoint(node_id, peer_addr);
-            worker.peers.add_observed_endpoint(node_id, remote_addr);
-
-            let observed: Endpoint = observed_addr.into();
-            worker.add_observed_endpoint(observed.addr);
+            worker
+                .peers
+                .add_configured_endpoint(node_id, peer_addr, now_ms);
+            worker
+                .peers
+                .add_observed_endpoint_at(node_id, remote_addr, now_ms);
 
             if matches!(result, UpdateResult::Inserted) {
                 info!(%node_id, "发现新节点，广播到网络");
@@ -513,11 +463,14 @@ async fn connect_to_peer(
             register_and_spawn_session(
                 session,
                 node_id,
-                worker,
+                worker.clone(),
                 transport_tx,
                 remote_addr,
-                Some(observed.addr),
+                Some(peer_addr),
+                None,
             );
+
+            send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
         }
         Ok(_) => {
             warn!("匿名会话的首条消息不是 NodeRecord；正在关闭");
@@ -536,6 +489,7 @@ fn register_and_spawn_session(
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Vec<u8>>,
     remote_addr: SocketAddr,
+    configured_addr: Option<SocketAddr>,
     observed_addr: Option<SocketAddr>,
 ) {
     let actual_session = Session {
@@ -553,7 +507,18 @@ fn register_and_spawn_session(
         },
     );
 
-    worker.peers.add_observed_endpoint(node_id, remote_addr);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    worker
+        .peers
+        .add_observed_endpoint_at(node_id, remote_addr, now_ms);
+    if let Some(configured) = configured_addr {
+        worker
+            .peers
+            .add_configured_endpoint(node_id, configured, now_ms);
+    }
 
     if let Some(obs) = observed_addr {
         info!(%node_id, %remote_addr, observed = %obs, "会话已识别并注册（获知外部地址）");
@@ -562,4 +527,42 @@ fn register_and_spawn_session(
     }
 
     spawn_session_loop(actual_session, worker, transport_tx);
+}
+
+fn socket_addrs_to_wire(addrs: &[SocketAddr]) -> Vec<WireEndpoint> {
+    addrs
+        .iter()
+        .copied()
+        .map(Endpoint::new_quic)
+        .map(|e| WireEndpoint::from(&e))
+        .collect()
+}
+
+async fn send_endpoint_report(
+    local_record: &NodeRecord,
+    worker: &GossipWorker,
+    private_addrs: &[SocketAddr],
+    remote_node_id: NodeId,
+) {
+    let observed = socket_addrs_to_wire(
+        &local_record
+            .endpoints
+            .iter()
+            .map(|e| e.addr)
+            .collect::<Vec<_>>(),
+    );
+    let private = socket_addrs_to_wire(private_addrs);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let node_id = local_record.node_id;
+    let msg = WireMessage::EndpointReport {
+        node_id: node_id.0,
+        observed_addrs: observed,
+        private_addrs: private,
+        ts_ms,
+    };
+    let _ = worker.sessions.send_to(&remote_node_id, &msg).await;
 }

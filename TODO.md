@@ -77,65 +77,66 @@
 
 ---
 
-## 阶段 3：NAT 探测
+## 阶段 3：初始节点辅助连接信息发现
 
-**目标**: 探测本地 NAT 类型，获取公网地址
+**目标**: 通过初始节点交换公网/可达地址信息，不依赖 STUN/TURN 与 UDP 打洞
 
-### 3.1 STUN 客户端 [ ]
-- [ ] 创建 `src/nat/mod.rs`
-- [ ] 创建 `src/nat/stun.rs`
-- [ ] 实现 STUN Binding Request/Response 解析
-- [ ] 实现 `StunClient::query_public_addr(stun_server)` 获取公网地址
-- [ ] 测试: 查询 `stun.l.google.com:19302`
+### 3.1 连接信息协议 [x]
+- [x] 创建 `src/nat/mod.rs`（重命名为连接发现模块亦可）
+- [x] 在 `WireMessage` 添加:
+  - `EndpointReport { node_id: NodeId, observed_addrs: Vec<SocketAddr>, private_addrs: Vec<SocketAddr>, ts_ms: u64 }`
+  - `EndpointQuery { target: NodeId }`
+  - `EndpointInfo { target: NodeId, observed_addrs: Vec<SocketAddr>, private_addrs: Vec<SocketAddr>, ts_ms: u64 }`
+- [x] 由初始节点（Bootstrap/已知入口节点）记录“对端观察到的源地址”并回传
 
-### 3.2 NAT 类型探测 [ ]
-- [ ] 创建 `src/nat/probe.rs`
-- [ ] 实现 RFC 3489 NAT 类型探测算法
-- [ ] 定义 `NatType` enum: Cone, Symmetric, Unknown (已有在 node_record.rs)
-- [ ] 实现 `probe_nat_type()` 返回完整 NAT 信息
+### 3.2 地址学习与交换 [x]
+- [x] 启动后向初始节点发送 `EndpointReport`
+- [x] 收到 `EndpointInfo` 后更新本地 peer 候选地址池（public + private）
+- [x] 定义地址优先级策略：`recent public > configured peer > private`
+- [x] 增加地址过期机制（基于 `ts_ms`）避免脏地址长期污染
 
-### 3.3 NAT 信息存储 [ ]
-- [ ] 在 `NodeRecord.Endpoint` 中填充正确的 NAT 类型
-- [ ] 在启动时自动探测并更新本地记录
+### 3.3 节点记录与路由集成 [ ]
+- [ ] 在 `NodeRecord.Endpoint` 中存储 `observed_addrs` 与 `private_addrs`
+- [ ] 保留 `NatType` 字段但允许 `Unknown`（不再作为连接前置条件）
+- [ ] `PeerManager` 统一维护并去重地址集合，供 `connect_to_peer()` 迭代尝试
 
 ### 3.4 阶段 3 测试 [ ]
-- [ ] 打印 NAT 类型: `./mesh --probe-nat`
-- [ ] 在不同网络环境下验证探测结果
+- [ ] 新增命令: `./mesh --report-endpoint` 打印本地上报与回传结果
+- [ ] 两节点同 NAT + 一个公网初始节点，验证可获取对端公网映射地址
+- [ ] 节点重连后验证地址学习可复用（无需 STUN）
 
 ---
 
-## 阶段 4：UDP 打洞
+## 阶段 4：TCP 长连接与心跳保活
 
-**目标**: NAT 后节点可以通过打洞直连
+**目标**: 对 TCP 路径保持长连接，降低重连抖动并提升可达性
 
-### 4.1 打洞协议 [ ]
+### 4.1 保活协议 [ ]
 - [ ] 在 `WireMessage` 添加:
-  - `PunchRequest { local_public: SocketAddr, local_private: SocketAddr }`
-  - `PunchResponse { remote_public: SocketAddr, remote_private: SocketAddr }`
-  - `PunchReady`
+  - `HeartbeatPing { ts_ms: u64, seq: u64 }`
+  - `HeartbeatPong { ts_ms: u64, seq: u64 }`
+- [ ] 约定心跳周期、超时阈值、最大连续丢失次数
 
-### 4.2 打洞实现 [ ]
-- [ ] 创建 `src/nat/punch.rs`
-- [ ] 实现 `HolePuncher` struct
-- [ ] 实现 `punch_cone_to_cone()` 双向打洞
-- [ ] 实现 `punch_symmetric_to_cone()` 单侧打洞
-- [ ] 处理 Symmetric-Symmetric 情况 (跳过打洞，使用 Relay)
+### 4.2 长连接实现 [ ]
+- [ ] 在 `transport/tcp.rs` 增加连接状态: `Connected/Degraded/Reconnecting`
+- [ ] 实现心跳发送任务与超时检测
+- [ ] 实现指数退避重连（带抖动）
+- [ ] 连接恢复后触发会话重绑定，避免上层感知抖动
 
-### 4.3 打洞流程集成 [ ]
-- [ ] 新连接建立前先尝试打洞
-- [ ] 打洞成功后升级 QUIC 直连
-- [ ] 打洞失败则使用 Relay 或 TCP fallback
+### 4.3 链路策略集成 [ ]
+- [ ] 在 `LinkState` 中把“心跳失败”纳入切换事件
+- [ ] QUIC 不可用时优先复用现存 TCP 长连接
+- [ ] 若 TCP 长连接稳定，允许延后 QUIC 重试频率（降低无效探测）
 
 ### 4.4 阶段 4 测试 [ ]
-- [ ] 在 NAT 环境下测试两节点打洞
-- [ ] 验证 Cone-Cone 场景
-- [ ] 验证 Cone-Symmetric 场景
+- [ ] 打印连接状态: `./mesh --show-link-state`
+- [ ] 人为断网 10-30 秒后恢复，验证 TCP 自动重连与会话连续性
 
 ---
 
 ## 阶段 5：Relay 中继服务
 
-**目标**: 打洞失败时通过 Relay 转发
+**目标**: 直连不可达时通过 Relay 转发
 
 ### 5.1 Relay 协议 [ ]
 - [ ] 创建 `src/relay/mod.rs`
@@ -163,7 +164,7 @@
 
 ### 5.5 阶段 5 测试 [ ]
 - [ ] 启动 Relay 服务器
-- [ ] Symmetric-Symmetric NAT 节点通过 Relay 通信
+- [ ] 无法直连的节点通过 Relay 通信
 - [ ] 验证数据正确转发
 
 ---

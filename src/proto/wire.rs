@@ -58,9 +58,20 @@ pub struct GossipPushWire {
 pub enum WireMessage {
     Data(Vec<u8>),
     NodeRecord(NodeRecordWire),
-    NodeRecordWithObserved {
-        record: NodeRecordWire,
-        observed_addr: WireEndpoint,
+    EndpointReport {
+        node_id: [u8; 32],
+        observed_addrs: Vec<WireEndpoint>,
+        private_addrs: Vec<WireEndpoint>,
+        ts_ms: u64,
+    },
+    EndpointQuery {
+        target: [u8; 32],
+    },
+    EndpointInfo {
+        target: [u8; 32],
+        observed_addrs: Vec<WireEndpoint>,
+        private_addrs: Vec<WireEndpoint>,
+        ts_ms: u64,
     },
     GossipSync(GossipSyncWire),
     GossipPull(GossipPullWire),
@@ -389,6 +400,89 @@ mod tests {
             assert!(matches!(recovered.virtual_ip, IpAddr::V6(_)));
         } else {
             panic!("expected NodeRecord variant");
+        }
+    }
+
+    #[test]
+    fn endpoint_report_roundtrip() {
+        let msg = WireMessage::EndpointReport {
+            node_id: [9u8; 32],
+            observed_addrs: vec![WireEndpoint {
+                ip: WireIpAddr::V4([203, 0, 113, 5]),
+                port: 40123,
+                transport: 0,
+                nat: 0,
+            }],
+            private_addrs: vec![WireEndpoint {
+                ip: WireIpAddr::V4([192, 168, 1, 23]),
+                port: 11000,
+                transport: 0,
+                nat: 0,
+            }],
+            ts_ms: 123456,
+        };
+
+        let encoded = msg.encode().unwrap();
+        let decoded = WireMessage::decode(&encoded).unwrap();
+
+        if let WireMessage::EndpointReport {
+            node_id,
+            observed_addrs,
+            private_addrs,
+            ts_ms,
+        } = decoded
+        {
+            assert_eq!(node_id, [9u8; 32]);
+            assert_eq!(observed_addrs.len(), 1);
+            assert_eq!(private_addrs.len(), 1);
+            assert_eq!(ts_ms, 123456);
+        } else {
+            panic!("expected EndpointReport variant");
+        }
+    }
+
+    #[test]
+    fn endpoint_query_roundtrip() {
+        let msg = WireMessage::EndpointQuery { target: [7u8; 32] };
+        let encoded = msg.encode().unwrap();
+        let decoded = WireMessage::decode(&encoded).unwrap();
+
+        if let WireMessage::EndpointQuery { target } = decoded {
+            assert_eq!(target, [7u8; 32]);
+        } else {
+            panic!("expected EndpointQuery variant");
+        }
+    }
+
+    #[test]
+    fn endpoint_info_roundtrip() {
+        let msg = WireMessage::EndpointInfo {
+            target: [8u8; 32],
+            observed_addrs: vec![WireEndpoint {
+                ip: WireIpAddr::V6(Ipv6Addr::LOCALHOST.octets()),
+                port: 443,
+                transport: 0,
+                nat: 0,
+            }],
+            private_addrs: vec![],
+            ts_ms: 999,
+        };
+        let encoded = msg.encode().unwrap();
+        let decoded = WireMessage::decode(&encoded).unwrap();
+
+        if let WireMessage::EndpointInfo {
+            target,
+            observed_addrs,
+            private_addrs,
+            ts_ms,
+        } = decoded
+        {
+            assert_eq!(target, [8u8; 32]);
+            assert_eq!(observed_addrs.len(), 1);
+            assert!(private_addrs.is_empty());
+            assert_eq!(ts_ms, 999);
+        } else {
+            panic!("expected EndpointInfo variant");
         }
     }
 }
