@@ -1,5 +1,7 @@
 use std::collections::HashSet;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -118,6 +120,46 @@ fn get_hostname() -> Option<String> {
     hostname::get().ok().and_then(|h| h.into_string().ok())
 }
 
+const KEY_DIR: &str = "/var/lib/mesh/keys";
+
+fn key_path_for_ip(ipv4: Ipv4Addr) -> PathBuf {
+    PathBuf::from(KEY_DIR).join(format!("{}.key", ipv4))
+}
+
+fn load_or_generate_key(ipv4: Ipv4Addr) -> Result<SigningKey> {
+    let key_path = key_path_for_ip(ipv4);
+
+    if key_path.exists() {
+        let bytes = fs::read(&key_path)
+            .with_context(|| format!("failed to read key file: {:?}", key_path))?;
+        if bytes.len() != 32 {
+            anyhow::bail!("invalid key file length: expected 32, got {}", bytes.len());
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        info!("loaded existing signing key from {:?}", key_path);
+        return Ok(SigningKey::from_bytes(&arr));
+    }
+
+    if let Some(parent) = key_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create key directory: {:?}", parent))?;
+    }
+
+    let mut bytes = [0u8; 32];
+    use rand::RngExt;
+    rand::rng().fill(&mut bytes);
+    let signing_key = SigningKey::from_bytes(&bytes);
+
+    fs::write(&key_path, bytes)
+        .with_context(|| format!("failed to write key file: {:?}", key_path))?;
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to set key file permissions: {:?}", key_path))?;
+
+    info!("generated and saved new signing key to {:?}", key_path);
+    Ok(signing_key)
+}
+
 pub async fn run(cli: Cli) -> Result<()> {
     if cli.show_link_state {
         return run_show_link_state(ShowLinkStateArgs { socket: cli.socket }).await;
@@ -155,10 +197,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         anyhow::bail!("queues must be >= 1");
     }
 
-    let mut bytes = [0u8; 32];
-    use rand::RngExt;
-    rand::rng().fill(&mut bytes);
-    let signing_key = SigningKey::from_bytes(&bytes);
+    let signing_key = load_or_generate_key(args.ipv4)?;
 
     let mut endpoints = Vec::new();
     if let Some(advertise) = args.advertise_addr {
