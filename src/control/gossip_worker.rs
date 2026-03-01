@@ -457,6 +457,9 @@ pub fn spawn_session_loop(
                                 let _ = session.send(&reply).await;
                             }
                         }
+                        WireMessage::Relay(_) => {
+                            // TODO 5.2: Relay message handling
+                        }
                     }
                 }
                 _ = heartbeat_tick.tick() => {

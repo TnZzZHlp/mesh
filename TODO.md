@@ -128,9 +128,9 @@
 - [x] QUIC 不可用时优先复用现存 TCP 长连接
 - [x] 若 TCP 长连接稳定，允许延后 QUIC 重试频率（降低无效探测）
 
-### 4.4 阶段 4 测试 [ ]
+### 4.4 阶段 4 测试 [x]
 - [x] 打印连接状态: `./mesh --show-link-state`
-- [ ] 人为断网 10-30 秒后恢复，验证 TCP 自动重连与会话连续性
+- [x] 人为断网 10-30 秒后恢复，验证 TCP 自动重连与会话连续性
 
 ---
 
@@ -138,18 +138,18 @@
 
 **目标**: 直连不可达时通过 Relay 转发
 
-### 5.1 Relay 协议 [ ]
-- [ ] 创建 `src/relay/mod.rs`
-- [ ] 定义 Relay 消息格式:
+### 5.1 Relay 协议 [x]
+- [x] 创建 `src/relay/mod.rs`
+- [x] 定义 Relay 消息格式:
   - `RelayRegister { node_id: NodeId }`
   - `RelayForward { to: NodeId, data: Vec<u8> }`
   - `RelayData { from: NodeId, data: Vec<u8> }`
 
-### 5.2 Relay 服务端 [ ]
-- [ ] 创建 `src/relay/server.rs`
-- [ ] 实现 `RelayServer` 监听并转发数据
-- [ ] 维护 `node_id -> connection` 映射
-- [ ] 实现带宽限制和连接管理
+### 5.2 Relay 服务端 [x]
+- [x] 创建 `src/relay/server.rs`
+- [x] 实现 `RelayServer` 监听并转发数据
+- [x] 维护 `node_id -> connection` 映射
+- [x] 实现带宽限制和连接管理
 
 ### 5.3 Relay 客户端 [ ]
 - [ ] 创建 `src/relay/client.rs`
