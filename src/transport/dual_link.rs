@@ -457,8 +457,9 @@ impl DualLinkTransport {
 
         let result = if tcp_enabled {
             let tcp_payload = payload.clone();
-            let tcp_fut =
-                async move { timed_send(tcp_tx, tcp_payload, LinkPath::TcpRelay, tcp_timeout).await };
+            let tcp_fut = async move {
+                timed_send(tcp_tx, tcp_payload, LinkPath::TcpRelay, tcp_timeout).await
+            };
 
             tokio::pin!(quic_fut);
             tokio::pin!(tcp_fut);
@@ -499,8 +500,9 @@ impl DualLinkTransport {
         let tcp_fut =
             async move { timed_send(tcp_tx, tcp_payload, LinkPath::TcpRelay, tcp_timeout).await };
 
-        let quic_fut =
-            async move { timed_send(quic_tx, quic_payload, LinkPath::QuicDirect, quic_timeout).await };
+        let quic_fut = async move {
+            timed_send(quic_tx, quic_payload, LinkPath::QuicDirect, quic_timeout).await
+        };
 
         tokio::pin!(tcp_fut);
         tokio::pin!(quic_fut);

@@ -80,11 +80,11 @@ impl QuicEndpoint {
                             }
                         }
                         Err(e) => {
-                            debug!(%addr, error = %e, "QUIC handshake failed");
+                            debug!(%addr, error = %e, "QUIC 握手失败");
                         }
                     },
                     Err(e) => {
-                        debug!(%addr, error = %e, "QUIC connect start failed");
+                        debug!(%addr, error = %e, "QUIC 连接启动失败");
                     }
                 }
             });

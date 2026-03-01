@@ -70,9 +70,6 @@ pub struct DaemonArgs {
     #[arg(long, default_value_t = 1280)]
     pub mtu: i32,
 
-    #[arg(long, default_value_t = 2)]
-    pub queues: usize,
-
     #[arg(long, default_value = "0.0.0.0:0")]
     pub bind: SocketAddr,
 
@@ -128,7 +125,7 @@ fn load_or_generate_key(ipv4: Ipv4Addr) -> Result<SigningKey> {
         }
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&bytes);
-        info!("loaded existing signing key from {:?}", key_path);
+        info!("已从 {:?} 加载现有签名密钥", key_path);
         return Ok(SigningKey::from_bytes(&arr));
     }
 
@@ -147,7 +144,7 @@ fn load_or_generate_key(ipv4: Ipv4Addr) -> Result<SigningKey> {
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("failed to set key file permissions: {:?}", key_path))?;
 
-    info!("generated and saved new signing key to {:?}", key_path);
+    info!("已生成并保存新签名密钥到 {:?}", key_path);
     Ok(signing_key)
 }
 
@@ -173,10 +170,6 @@ async fn run_report_endpoint(args: ReportEndpointArgs) -> Result<()> {
 }
 
 async fn run_daemon(args: DaemonArgs) -> Result<()> {
-    if args.queues == 0 {
-        anyhow::bail!("queues must be >= 1");
-    }
-
     let signing_key = load_or_generate_key(args.ipv4)?;
 
     let mut endpoints = Vec::new();
@@ -240,7 +233,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let pm = peer_manager.clone();
     tokio::spawn(async move {
         if let Err(e) = socket::run_server(&socket_path, pm).await {
-            error!(error = %e, "control socket server failed");
+            error!(error = %e, "控制套接字服务器失败");
         }
     });
 
@@ -376,13 +369,6 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
 fn open_tun_queues(args: &DaemonArgs) -> Result<Vec<TunQueue>> {
     if args.ipv6.is_some() && args.ipv6_prefix_len > 128 {
         anyhow::bail!("ipv6-prefix-len must be <= 128");
-    }
-
-    if args.queues > 1 {
-        warn!(
-            requested_queues = args.queues,
-            "tun crate 目前仅支持单队列；回退到 1 个队列"
-        );
     }
 
     let ipv6 = args.ipv6.map(|addr| Ipv6Config {

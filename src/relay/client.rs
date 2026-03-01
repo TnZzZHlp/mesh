@@ -19,7 +19,7 @@ impl RelayClient {
 
     /// Register with the relay server
     pub async fn register(&self) -> Result<(), mpsc::error::SendError<RelayMessage>> {
-        debug!(node_id = %self.node_id, "Registering with relay server");
+        debug!(node_id = %self.node_id, "正在向中继服务器注册");
         self.sender
             .send(RelayMessage::Register {
                 node_id: self.node_id,
@@ -33,9 +33,7 @@ impl RelayClient {
         to: NodeId,
         data: Vec<u8>,
     ) -> Result<(), mpsc::error::SendError<RelayMessage>> {
-        debug!(from = %self.node_id, to = %to, data_len = data.len(), "Sending data via relay");
-        self.sender
-            .send(RelayMessage::Forward { to, data })
-            .await
+        debug!(from = %self.node_id, to = %to, data_len = data.len(), "正在通过中继发送数据");
+        self.sender.send(RelayMessage::Forward { to, data }).await
     }
 }

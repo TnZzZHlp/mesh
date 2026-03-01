@@ -129,7 +129,7 @@ impl PeerManager {
                     .iter()
                     .map(|e| e.addr.to_string())
                     .collect();
-                info!(node_id = %record.node_id, hostname, endpoints = ?endpoints, "peer record updated");
+                info!(node_id = %record.node_id, hostname, endpoints = ?endpoints, "节点记录已更新");
 
                 let old_ip = existing.node_record.virtual_ip;
                 existing.node_record = record.clone();
@@ -150,7 +150,7 @@ impl PeerManager {
                     .iter()
                     .map(|e| e.addr.to_string())
                     .collect();
-                info!(node_id = %record.node_id, hostname, endpoints = ?endpoints, "new peer discovered");
+                info!(node_id = %record.node_id, hostname, endpoints = ?endpoints, "发现新节点");
 
                 let node_id = record.node_id;
                 self.by_virtual_ip.insert(record.virtual_ip, node_id);

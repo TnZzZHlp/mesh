@@ -281,9 +281,17 @@ impl From<RelayMessage> for RelayMessageWire {
 impl From<RelayMessageWire> for RelayMessage {
     fn from(value: RelayMessageWire) -> Self {
         match value {
-            RelayMessageWire::Register { node_id } => Self::Register { node_id: NodeId(node_id) },
-            RelayMessageWire::Forward { to, data } => Self::Forward { to: NodeId(to), data },
-            RelayMessageWire::Data { from, data } => Self::Data { from: NodeId(from), data },
+            RelayMessageWire::Register { node_id } => Self::Register {
+                node_id: NodeId(node_id),
+            },
+            RelayMessageWire::Forward { to, data } => Self::Forward {
+                to: NodeId(to),
+                data,
+            },
+            RelayMessageWire::Data { from, data } => Self::Data {
+                from: NodeId(from),
+                data,
+            },
         }
     }
 }
@@ -578,9 +586,7 @@ mod tests {
 
     #[test]
     fn relay_message_roundtrip() {
-        let msg = WireMessage::Relay(RelayMessageWire::Register {
-            node_id: [1u8; 32],
-        });
+        let msg = WireMessage::Relay(RelayMessageWire::Register { node_id: [1u8; 32] });
         let encoded = msg.encode().unwrap();
         let decoded = WireMessage::decode(&encoded).unwrap();
 

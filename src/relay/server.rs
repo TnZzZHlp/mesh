@@ -4,7 +4,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use tokio::sync::mpsc;
-use tokio::time::{interval, Duration};
+use tokio::time::{Duration, interval};
 use tracing::{debug, warn};
 
 use crate::proto::node_record::NodeId;
@@ -136,7 +136,7 @@ impl RelayServer {
                 }
                 for node_id in stale_nodes {
                     if connections.remove(&node_id).is_some() {
-                        debug!(%node_id, "Relay client removed due to inactivity");
+                        debug!(%node_id, "中继客户端因不活跃已被移除");
                     }
                 }
             }
@@ -148,14 +148,14 @@ impl RelayServer {
         let (tx, rx) = mpsc::channel(self.config.channel_capacity);
         let conn = Arc::new(RelayConnection::new(tx, self.config.bw_limit));
         self.connections.insert(node_id, conn);
-        debug!(%node_id, "Relay client registered");
+        debug!(%node_id, "中继客户端已注册");
         rx
     }
 
     /// 取消注册
     pub fn unregister(&self, node_id: &NodeId) {
         if self.connections.remove(node_id).is_some() {
-            debug!(%node_id, "Relay client unregistered");
+            debug!(%node_id, "中继客户端已取消注册");
         }
     }
 
@@ -182,7 +182,7 @@ impl RelayServer {
                 if let Some(sender_conn) = self.connections.get(&sender_node_id) {
                     sender_conn.update_activity();
                 } else {
-                    debug!(%sender_node_id, "Sender node not connected to relay");
+                    debug!(%sender_node_id, "发送节点未连接到中继");
                     return;
                 }
 
@@ -198,18 +198,17 @@ impl RelayServer {
                             data,
                         };
                         if let Err(e) = target_conn.sender.try_send(fwd_msg) {
-                            warn!(%to, error = %e, "Failed to forward data to target, channel might be full");
+                            warn!(%to, error = %e, "向目标转发数据失败，通道可能已满");
                         }
                     } else {
-                        warn!(%to, "Rate limit exceeded for target node");
+                        warn!(%to, "目标节点已超过速率限制");
                     }
                 } else {
-                    debug!(%to, "Target node not connected to relay");
+                    debug!(%to, "目标节点未连接到中继");
                 }
             }
             RelayMessage::Data { .. } => {
-                // Clients shouldn't send Data to the relay server.
-                warn!(%sender_node_id, "Received Data message from client, which is invalid");
+                warn!(%sender_node_id, "收到来自客户端的无效 Data 消息");
             }
         }
     }

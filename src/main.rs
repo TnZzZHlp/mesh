@@ -15,8 +15,10 @@ async fn main() -> Result<()> {
     };
     let level = if verbose { Level::DEBUG } else { Level::INFO };
 
+    let env_filter = tracing_subscriber::EnvFilter::new(format!("mesh={}", level));
+
     tracing_subscriber::fmt()
-        .with_max_level(level)
+        .with_env_filter(env_filter)
         .with_target(false)
         .compact()
         .init();

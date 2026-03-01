@@ -26,14 +26,14 @@ pub enum ControlResponse {
 
 pub async fn run_server(socket_path: &Path, peer_manager: Arc<PeerManager>) -> Result<()> {
     if socket_path.exists() {
-        warn!(path = ?socket_path, "removing existing socket file");
+        warn!(path = ?socket_path, "正在移除已存在的套接字文件");
         std::fs::remove_file(socket_path)?;
     }
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("failed to bind control socket at {:?}", socket_path))?;
 
-    info!(path = ?socket_path, "control socket server started");
+    info!(path = ?socket_path, "控制套接字服务器已启动");
 
     loop {
         match listener.accept().await {
@@ -41,12 +41,12 @@ pub async fn run_server(socket_path: &Path, peer_manager: Arc<PeerManager>) -> R
                 let pm = peer_manager.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_client(stream, pm).await {
-                        error!(error = %e, "control socket client error");
+                        error!(error = %e, "控制套接字客户端错误");
                     }
                 });
             }
             Err(e) => {
-                error!(error = %e, "failed to accept control socket connection");
+                error!(error = %e, "接受控制套接字连接失败");
             }
         }
     }
