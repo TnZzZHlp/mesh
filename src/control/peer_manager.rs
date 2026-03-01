@@ -1,9 +1,9 @@
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
 use dashmap::DashMap;
-use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::proto::gossip::{GossipDigest, GossipPush, records_to_digests};
@@ -68,7 +68,7 @@ pub struct GossipApplyStats {
     pub rejected: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct PeerInfo {
     pub node_id: String,
     pub virtual_ip: String,
@@ -80,7 +80,7 @@ pub struct PeerInfo {
     pub last_seen_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct EndpointReportRow {
     pub node_id: String,
     pub virtual_ip: String,
@@ -90,7 +90,7 @@ pub struct EndpointReportRow {
     pub latest_ts_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct EndpointReportSnapshot {
     pub local: Option<EndpointReportRow>,
     pub learned: Vec<EndpointReportRow>,

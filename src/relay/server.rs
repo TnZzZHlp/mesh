@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use tokio::sync::mpsc;
@@ -15,8 +15,6 @@ use crate::relay::RelayMessage;
 pub struct RelayConfig {
     /// 每个连接允许的最大并发消息数（channel size）
     pub channel_capacity: usize,
-    /// 每个连接的带宽上限 (Bytes/s)
-    pub bw_limit: u64,
     /// 连接超时时间（秒）
     pub timeout_secs: u64,
 }
@@ -25,65 +23,24 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             channel_capacity: 1024,
-            bw_limit: 10 * 1024 * 1024, // 10 MB/s per connection default
             timeout_secs: 60,
-        }
-    }
-}
-
-/// 简单的令牌桶，用于带宽限制
-struct TokenBucket {
-    capacity: u64,
-    tokens: u64,
-    fill_rate: u64, // tokens (bytes) per second
-    last_update: Instant,
-}
-
-impl TokenBucket {
-    fn new(capacity: u64, fill_rate: u64) -> Self {
-        Self {
-            capacity,
-            tokens: capacity,
-            fill_rate,
-            last_update: Instant::now(),
-        }
-    }
-
-    fn consume(&mut self, amount: u64) -> bool {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_update).as_secs_f64();
-        if elapsed > 0.0 {
-            let new_tokens = (elapsed * self.fill_rate as f64) as u64;
-            if new_tokens > 0 {
-                self.tokens = std::cmp::min(self.capacity, self.tokens + new_tokens);
-                self.last_update = now;
-            }
-        }
-
-        if self.tokens >= amount {
-            self.tokens -= amount;
-            true
-        } else {
-            false
         }
     }
 }
 
 struct RelayConnection {
     sender: mpsc::Sender<RelayMessage>,
-    bandwidth_limiter: Mutex<TokenBucket>,
     last_active: AtomicU64,
 }
 
 impl RelayConnection {
-    fn new(sender: mpsc::Sender<RelayMessage>, bw_limit: u64) -> Self {
+    fn new(sender: mpsc::Sender<RelayMessage>) -> Self {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
         Self {
             sender,
-            bandwidth_limiter: Mutex::new(TokenBucket::new(bw_limit, bw_limit)),
             last_active: AtomicU64::new(now),
         }
     }
@@ -146,7 +103,7 @@ impl RelayServer {
     /// 注册一个节点并返回接收通道
     pub fn register(&self, node_id: NodeId) -> mpsc::Receiver<RelayMessage> {
         let (tx, rx) = mpsc::channel(self.config.channel_capacity);
-        let conn = Arc::new(RelayConnection::new(tx, self.config.bw_limit));
+        let conn = Arc::new(RelayConnection::new(tx));
         self.connections.insert(node_id, conn);
         debug!(%node_id, "中继客户端已注册");
         rx
@@ -177,8 +134,6 @@ impl RelayServer {
                 }
             }
             RelayMessage::Forward { to, data } => {
-                let data_len = data.len() as u64;
-
                 if let Some(sender_conn) = self.connections.get(&sender_node_id) {
                     sender_conn.update_activity();
                 } else {
@@ -187,21 +142,12 @@ impl RelayServer {
                 }
 
                 if let Some(target_conn) = self.connections.get(&to) {
-                    let can_forward = {
-                        let mut limiter = target_conn.bandwidth_limiter.lock().unwrap();
-                        limiter.consume(data_len)
+                    let fwd_msg = RelayMessage::Data {
+                        from: sender_node_id,
+                        data,
                     };
-
-                    if can_forward {
-                        let fwd_msg = RelayMessage::Data {
-                            from: sender_node_id,
-                            data,
-                        };
-                        if let Err(e) = target_conn.sender.try_send(fwd_msg) {
-                            warn!(%to, error = %e, "向目标转发数据失败，通道可能已满");
-                        }
-                    } else {
-                        warn!(%to, "目标节点已超过速率限制");
+                    if let Err(e) = target_conn.sender.try_send(fwd_msg) {
+                        warn!(%to, error = %e, "向目标转发数据失败，通道可能已满");
                     }
                 } else {
                     debug!(%to, "目标节点未连接到中继");
