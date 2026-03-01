@@ -134,7 +134,7 @@ impl DualLinkTransport {
         relay_rx: mpsc::Receiver<Vec<u8>>,
     ) {
         self.relay_tx = Some(relay_tx);
-        *self.relay_rx.blocking_lock() = Some(relay_rx);
+        *self.relay_rx.get_mut() = Some(relay_rx);
     }
 
     pub fn with_links(
