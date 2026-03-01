@@ -4,7 +4,8 @@ use std::sync::Once;
 
 use anyhow::{Context, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -25,8 +26,8 @@ fn ensure_crypto_provider() {
 
 fn load_embedded_identity() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let mut cert_reader = BufReader::new(EMBEDDED_CERT_PEM);
-    let cert_chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<std::io::Result<Vec<_>>>()
+    let cert_chain: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
         .context("failed to parse embedded certificate chain")?;
 
     if cert_chain.is_empty() {
@@ -34,17 +35,16 @@ fn load_embedded_identity() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyD
     }
 
     let mut key_reader = BufReader::new(EMBEDDED_KEY_PEM);
-    let private_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .context("failed to parse embedded private key")?
-        .context("embedded private key is missing")?;
+    let private_key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_reader(&mut key_reader)
+        .context("failed to parse embedded private key")?;
 
     Ok((cert_chain, private_key))
 }
 
 fn load_embedded_roots() -> Result<RootCertStore> {
     let mut ca_reader = BufReader::new(EMBEDDED_CA_PEM);
-    let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_reader)
-        .collect::<std::io::Result<Vec<_>>>()
+    let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut ca_reader)
+        .collect::<Result<Vec<_>, _>>()
         .context("failed to parse embedded CA certificate")?;
     let mut roots = RootCertStore::empty();
     for cert in ca_certs {
