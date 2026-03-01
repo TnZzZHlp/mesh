@@ -427,15 +427,33 @@ async fn tun_to_transport(
                                 .unwrap_or_default()
                                 .as_millis() as u64;
                             match path {
-                                crate::transport::link_state::LinkPath::QuicDirect
-                                | crate::transport::link_state::LinkPath::QuicRelay => {
+                                crate::transport::link_state::LinkPath::QuicDirect => {
                                     let _ = peer_manager.report_link_event(
                                         decision.node_id,
                                         crate::transport::link_state::LinkEvent::QuicOk,
                                         now_ms,
                                     );
                                 }
+                                crate::transport::link_state::LinkPath::QuicRelay => {
+                                    // Let LinkState know that QUIC direct might have timed out
+                                    // if it had to fallback to relay for this packet.
+                                    let _ = peer_manager.report_link_event(
+                                        decision.node_id,
+                                        crate::transport::link_state::LinkEvent::QuicTimeout,
+                                        now_ms,
+                                    );
+                                    let _ = peer_manager.report_link_event(
+                                        decision.node_id,
+                                        crate::transport::link_state::LinkEvent::RelayOk,
+                                        now_ms,
+                                    );
+                                }
                                 crate::transport::link_state::LinkPath::TcpRelay => {
+                                    let _ = peer_manager.report_link_event(
+                                        decision.node_id,
+                                        crate::transport::link_state::LinkEvent::QuicTimeout,
+                                        now_ms,
+                                    );
                                     let _ = peer_manager.report_link_event(
                                         decision.node_id,
                                         crate::transport::link_state::LinkEvent::TcpOk,
@@ -482,12 +500,16 @@ async fn handle_incoming_link(
     private_addrs: Arc<Vec<SocketAddr>>,
 ) {
     let remote_addr = link.remote_address();
-    let (transport, runtime) = DualLinkTransport::with_quic_only(
+    let (mut transport, runtime) = DualLinkTransport::with_quic_only(
         link,
         SelectionPolicy::PreferQuic,
         SendTimeouts::default(),
         1024,
     );
+
+    let (relay_out_tx, mut relay_out_rx) = mpsc::channel(1024);
+    let (relay_in_tx, relay_in_rx) = mpsc::channel(1024);
+    transport.attach_relay(relay_out_tx, relay_in_rx);
 
     let session = Session::new(NodeId([0; 32]), transport, runtime);
 
@@ -523,6 +545,14 @@ async fn handle_incoming_link(
                 let _ = gossip_tx.send(msg);
             }
 
+            let sm = worker.sessions.clone();
+            tokio::spawn(async move {
+                while let Some(packet) = relay_out_rx.recv().await {
+                    sm.forward_via_relay(node_id, packet.payload).await;
+                    let _ = packet.ack.send(Ok(()));
+                }
+            });
+
             register_and_spawn_session(
                 session,
                 node_id,
@@ -531,6 +561,7 @@ async fn handle_incoming_link(
                 transport_tx,
                 remote_addr,
                 None,
+                Some(relay_in_tx),
             );
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
         }
@@ -559,12 +590,16 @@ async fn handle_incoming_tcp_stream(
         }
     };
 
-    let (transport, runtime) = DualLinkTransport::with_tcp_only(
+    let (mut transport, runtime) = DualLinkTransport::with_tcp_only(
         tcp,
         SelectionPolicy::PreferTcp,
         SendTimeouts::default(),
         1024,
     );
+
+    let (relay_out_tx, mut relay_out_rx) = mpsc::channel(1024);
+    let (relay_in_tx, relay_in_rx) = mpsc::channel(1024);
+    transport.attach_relay(relay_out_tx, relay_in_rx);
 
     let session = Session::new(NodeId([0; 32]), transport, runtime);
     let local_record = worker.get_local_record();
@@ -599,6 +634,14 @@ async fn handle_incoming_tcp_stream(
                 let _ = gossip_tx.send(msg);
             }
 
+            let sm = worker.sessions.clone();
+            tokio::spawn(async move {
+                while let Some(packet) = relay_out_rx.recv().await {
+                    sm.forward_via_relay(node_id, packet.payload).await;
+                    let _ = packet.ack.send(Ok(()));
+                }
+            });
+
             register_and_spawn_session(
                 session,
                 node_id,
@@ -607,6 +650,7 @@ async fn handle_incoming_tcp_stream(
                 transport_tx,
                 remote_addr,
                 None,
+                Some(relay_in_tx),
             );
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
         }
@@ -649,12 +693,16 @@ async fn connect_to_peer(
     info!(candidate = %selected_addr, rtt_ms = selected_rtt.as_millis(), "已连接初始节点（最小时延候选）");
 
     let remote_addr = link.remote_address();
-    let (transport, runtime) = DualLinkTransport::with_quic_only(
+    let (mut transport, runtime) = DualLinkTransport::with_quic_only(
         link,
         SelectionPolicy::PreferQuic,
         SendTimeouts::default(),
         1024,
     );
+
+    let (relay_out_tx, mut relay_out_rx) = mpsc::channel(1024);
+    let (relay_in_tx, relay_in_rx) = mpsc::channel(1024);
+    transport.attach_relay(relay_out_tx, relay_in_rx);
 
     let session = Session::new(NodeId([0; 32]), transport, runtime);
 
@@ -697,6 +745,14 @@ async fn connect_to_peer(
                 let _ = gossip_tx.send(msg);
             }
 
+            let sm = worker.sessions.clone();
+            tokio::spawn(async move {
+                while let Some(packet) = relay_out_rx.recv().await {
+                    sm.forward_via_relay(node_id, packet.payload).await;
+                    let _ = packet.ack.send(Ok(()));
+                }
+            });
+
             register_and_spawn_session(
                 session,
                 node_id,
@@ -705,6 +761,7 @@ async fn connect_to_peer(
                 transport_tx,
                 remote_addr,
                 Some(peer_addr),
+                Some(relay_in_tx),
             );
 
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
@@ -734,12 +791,16 @@ async fn connect_to_peer_tcp(
             return Ok(());
         }
     };
-    let (transport, runtime) = DualLinkTransport::with_tcp_only(
+    let (mut transport, runtime) = DualLinkTransport::with_tcp_only(
         tcp,
         SelectionPolicy::PreferTcp,
         SendTimeouts::default(),
         1024,
     );
+
+    let (relay_out_tx, mut relay_out_rx) = mpsc::channel(1024);
+    let (relay_in_tx, relay_in_rx) = mpsc::channel(1024);
+    transport.attach_relay(relay_out_tx, relay_in_rx);
 
     let session = Session::new(NodeId([0; 32]), transport, runtime);
     let local_record = worker.get_local_record();
@@ -778,6 +839,14 @@ async fn connect_to_peer_tcp(
                 let _ = gossip_tx.send(msg);
             }
 
+            let sm = worker.sessions.clone();
+            tokio::spawn(async move {
+                while let Some(packet) = relay_out_rx.recv().await {
+                    sm.forward_via_relay(node_id, packet.payload).await;
+                    let _ = packet.ack.send(Ok(()));
+                }
+            });
+
             register_and_spawn_session(
                 session,
                 node_id,
@@ -786,6 +855,7 @@ async fn connect_to_peer_tcp(
                 transport_tx,
                 peer_addr,
                 Some(peer_addr),
+                Some(relay_in_tx),
             );
 
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
@@ -801,6 +871,7 @@ async fn connect_to_peer_tcp(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_and_spawn_session(
     session: Session,
     node_id: NodeId,
@@ -809,6 +880,7 @@ fn register_and_spawn_session(
     transport_tx: mpsc::Sender<Vec<u8>>,
     remote_addr: SocketAddr,
     configured_addr: Option<SocketAddr>,
+    relay_in_tx: Option<mpsc::Sender<Vec<u8>>>,
 ) {
     let actual_session = session.clone_with_node_id(node_id);
 
@@ -819,6 +891,7 @@ fn register_and_spawn_session(
             session_id: 0,
             session: actual_session.clone(),
             data_tx,
+            relay_in_tx,
             kind: session_kind,
         },
     );

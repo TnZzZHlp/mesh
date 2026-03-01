@@ -93,19 +93,24 @@ impl Drop for DualLinkRuntime {
 pub struct DualLinkTransport {
     quic_tx: mpsc::Sender<OutboundPacket>,
     tcp_tx: mpsc::Sender<OutboundPacket>,
+    relay_tx: Option<mpsc::Sender<OutboundPacket>>,
     quic_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     tcp_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    relay_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     policy: SelectionPolicy,
     send_timeouts: SendTimeouts,
     tcp_enabled: bool,
 }
 
 impl DualLinkTransport {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         quic_tx: mpsc::Sender<OutboundPacket>,
         tcp_tx: mpsc::Sender<OutboundPacket>,
+        relay_tx: Option<mpsc::Sender<OutboundPacket>>,
         quic_rx: mpsc::Receiver<Vec<u8>>,
         tcp_rx: mpsc::Receiver<Vec<u8>>,
+        relay_rx: Option<mpsc::Receiver<Vec<u8>>>,
         policy: SelectionPolicy,
         send_timeouts: SendTimeouts,
         tcp_enabled: bool,
@@ -113,12 +118,23 @@ impl DualLinkTransport {
         Self {
             quic_tx,
             tcp_tx,
+            relay_tx,
             quic_rx: Mutex::new(quic_rx),
             tcp_rx: Mutex::new(tcp_rx),
+            relay_rx: Mutex::new(relay_rx),
             policy,
             send_timeouts,
             tcp_enabled,
         }
+    }
+
+    pub fn attach_relay(
+        &mut self,
+        relay_tx: mpsc::Sender<OutboundPacket>,
+        relay_rx: mpsc::Receiver<Vec<u8>>,
+    ) {
+        self.relay_tx = Some(relay_tx);
+        *self.relay_rx.blocking_lock() = Some(relay_rx);
     }
 
     pub fn with_links(
@@ -142,8 +158,10 @@ impl DualLinkTransport {
             Self::new(
                 quic_send_tx,
                 tcp_send_tx,
+                None,
                 quic_in_rx,
                 tcp_in_rx,
+                None,
                 policy,
                 send_timeouts,
                 true,
@@ -186,8 +204,10 @@ impl DualLinkTransport {
             Self::new(
                 quic_send_tx,
                 tcp_send_tx,
+                None,
                 quic_in_rx,
                 tcp_in_rx,
+                None,
                 policy,
                 send_timeouts,
                 false,
@@ -230,8 +250,10 @@ impl DualLinkTransport {
             Self::new(
                 quic_send_tx,
                 tcp_send_tx,
+                None,
                 quic_in_rx,
                 tcp_in_rx,
+                None,
                 policy,
                 send_timeouts,
                 true,
@@ -255,38 +277,165 @@ impl DualLinkTransport {
     pub async fn recv(&self) -> Option<(LinkPath, Vec<u8>)> {
         let mut quic_rx = self.quic_rx.lock().await;
         let mut tcp_rx = self.tcp_rx.lock().await;
+        let mut relay_rx_guard = self.relay_rx.lock().await;
 
         match self.policy {
             SelectionPolicy::PreferQuic => {
+                let relay_fut = async {
+                    if let Some(rx) = relay_rx_guard.as_mut() {
+                        rx.recv().await
+                    } else {
+                        None
+                    }
+                };
+                tokio::pin!(relay_fut);
+
                 tokio::select! {
                     biased;
                     quic = quic_rx.recv() => {
                         match quic {
                             Some(p) => Some((LinkPath::QuicDirect, p)),
-                            None => tcp_rx.recv().await.map(|p| (LinkPath::TcpRelay, p)),
+                            None => {
+                                tokio::select! {
+                                    biased;
+                                    tcp = tcp_rx.recv() => {
+                                        match tcp {
+                                            Some(p) => Some((LinkPath::TcpRelay, p)),
+                                            None => relay_fut.await.map(|p| (LinkPath::QuicRelay, p)),
+                                        }
+                                    }
+                                    relay = &mut relay_fut => {
+                                        match relay {
+                                            Some(p) => Some((LinkPath::QuicRelay, p)),
+                                            None => tcp_rx.recv().await.map(|p| (LinkPath::TcpRelay, p)),
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     tcp = tcp_rx.recv() => {
                         match tcp {
                             Some(p) => Some((LinkPath::TcpRelay, p)),
-                            None => quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
+                            None => {
+                                tokio::select! {
+                                    biased;
+                                    quic = quic_rx.recv() => {
+                                        match quic {
+                                            Some(p) => Some((LinkPath::QuicDirect, p)),
+                                            None => relay_fut.await.map(|p| (LinkPath::QuicRelay, p)),
+                                        }
+                                    }
+                                    relay = &mut relay_fut => {
+                                        match relay {
+                                            Some(p) => Some((LinkPath::QuicRelay, p)),
+                                            None => quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    relay = &mut relay_fut => {
+                        match relay {
+                            Some(p) => Some((LinkPath::QuicRelay, p)),
+                            None => {
+                                tokio::select! {
+                                    biased;
+                                    quic = quic_rx.recv() => {
+                                        match quic {
+                                            Some(p) => Some((LinkPath::QuicDirect, p)),
+                                            None => tcp_rx.recv().await.map(|p| (LinkPath::TcpRelay, p)),
+                                        }
+                                    }
+                                    tcp = tcp_rx.recv() => {
+                                        match tcp {
+                                            Some(p) => Some((LinkPath::TcpRelay, p)),
+                                            None => quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
             SelectionPolicy::PreferTcp => {
+                let relay_fut = async {
+                    if let Some(rx) = relay_rx_guard.as_mut() {
+                        rx.recv().await
+                    } else {
+                        None
+                    }
+                };
+                tokio::pin!(relay_fut);
+
                 tokio::select! {
                     biased;
                     tcp = tcp_rx.recv() => {
                         match tcp {
                             Some(p) => Some((LinkPath::TcpRelay, p)),
-                            None => quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
+                            None => {
+                                tokio::select! {
+                                    biased;
+                                    quic = quic_rx.recv() => {
+                                        match quic {
+                                            Some(p) => Some((LinkPath::QuicDirect, p)),
+                                            None => relay_fut.await.map(|p| (LinkPath::QuicRelay, p)),
+                                        }
+                                    }
+                                    relay = &mut relay_fut => {
+                                        match relay {
+                                            Some(p) => Some((LinkPath::QuicRelay, p)),
+                                            None => quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     quic = quic_rx.recv() => {
                         match quic {
                             Some(p) => Some((LinkPath::QuicDirect, p)),
-                            None => tcp_rx.recv().await.map(|p| (LinkPath::TcpRelay, p)),
+                            None => {
+                                tokio::select! {
+                                    biased;
+                                    tcp = tcp_rx.recv() => {
+                                        match tcp {
+                                            Some(p) => Some((LinkPath::TcpRelay, p)),
+                                            None => relay_fut.await.map(|p| (LinkPath::QuicRelay, p)),
+                                        }
+                                    }
+                                    relay = &mut relay_fut => {
+                                        match relay {
+                                            Some(p) => Some((LinkPath::QuicRelay, p)),
+                                            None => tcp_rx.recv().await.map(|p| (LinkPath::TcpRelay, p)),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    relay = &mut relay_fut => {
+                        match relay {
+                            Some(p) => Some((LinkPath::QuicRelay, p)),
+                            None => {
+                                tokio::select! {
+                                    biased;
+                                    tcp = tcp_rx.recv() => {
+                                        match tcp {
+                                            Some(p) => Some((LinkPath::TcpRelay, p)),
+                                            None => quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
+                                        }
+                                    }
+                                    quic = quic_rx.recv() => {
+                                        match quic {
+                                            Some(p) => Some((LinkPath::QuicDirect, p)),
+                                            None => tcp_rx.recv().await.map(|p| (LinkPath::TcpRelay, p)),
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -306,30 +455,42 @@ impl DualLinkTransport {
             timed_send(quic_tx, quic_payload, LinkPath::QuicDirect, quic_timeout).await
         };
 
-        if !tcp_enabled {
-            return quic_fut.await;
-        }
+        let result = if tcp_enabled {
+            let tcp_payload = payload.clone();
+            let tcp_fut =
+                async move { timed_send(tcp_tx, tcp_payload, LinkPath::TcpRelay, tcp_timeout).await };
 
-        let tcp_fut =
-            async move { timed_send(tcp_tx, payload, LinkPath::TcpRelay, tcp_timeout).await };
-
-        tokio::pin!(quic_fut);
-        tokio::pin!(tcp_fut);
-        tokio::select! {
-            biased;
-            first = &mut quic_fut => match first {
-                Ok(path) => Ok(path),
-                Err(_) => tcp_fut.await,
-            },
-            first = &mut tcp_fut => match first {
-                Ok(path) => Ok(path),
-                Err(_) => quic_fut.await,
+            tokio::pin!(quic_fut);
+            tokio::pin!(tcp_fut);
+            tokio::select! {
+                biased;
+                first = &mut quic_fut => match first {
+                    Ok(path) => Ok(path),
+                    Err(_) => tcp_fut.await,
+                },
+                first = &mut tcp_fut => match first {
+                    Ok(path) => Ok(path),
+                    Err(_) => quic_fut.await,
+                }
             }
+        } else {
+            quic_fut.await
+        };
+
+        if result.is_ok() {
+            return result;
         }
+
+        if let Some(relay_tx) = &self.relay_tx {
+            return timed_send(relay_tx.clone(), payload, LinkPath::QuicRelay, tcp_timeout).await;
+        }
+
+        result
     }
 
     async fn send_prefer_tcp(&self, payload: Vec<u8>) -> Result<LinkPath, SendError> {
         let tcp_payload = payload.clone();
+        let quic_payload = payload.clone();
         let quic_tx = self.quic_tx.clone();
         let tcp_tx = self.tcp_tx.clone();
         let quic_timeout = self.send_timeouts.quic;
@@ -339,11 +500,11 @@ impl DualLinkTransport {
             async move { timed_send(tcp_tx, tcp_payload, LinkPath::TcpRelay, tcp_timeout).await };
 
         let quic_fut =
-            async move { timed_send(quic_tx, payload, LinkPath::QuicDirect, quic_timeout).await };
+            async move { timed_send(quic_tx, quic_payload, LinkPath::QuicDirect, quic_timeout).await };
 
         tokio::pin!(tcp_fut);
         tokio::pin!(quic_fut);
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             first = &mut tcp_fut => match first {
                 Ok(path) => Ok(path),
@@ -353,7 +514,17 @@ impl DualLinkTransport {
                 Ok(path) => Ok(path),
                 Err(_) => tcp_fut.await,
             }
+        };
+
+        if result.is_ok() {
+            return result;
         }
+
+        if let Some(relay_tx) = &self.relay_tx {
+            return timed_send(relay_tx.clone(), payload, LinkPath::QuicRelay, tcp_timeout).await;
+        }
+
+        result
     }
 }
 
@@ -434,8 +605,10 @@ mod tests {
         let transport = DualLinkTransport::new(
             quic_send_tx,
             tcp_send_tx,
+            None,
             quic_in_rx,
             tcp_in_rx,
+            None,
             policy,
             SendTimeouts::default(),
             true,

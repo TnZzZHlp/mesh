@@ -274,6 +274,7 @@ impl GossipWorker {
                     session_id: 0,
                     session: session.clone(),
                     data_tx,
+                    relay_in_tx: None,
                     kind: SessionKind::Quic,
                 },
             );
@@ -457,8 +458,22 @@ pub fn spawn_session_loop(
                                 let _ = session.send(&reply).await;
                             }
                         }
-                        WireMessage::Relay(_) => {
-                            // TODO 5.2: Relay message handling
+                        WireMessage::Relay(relay_msg) => {
+                            match relay_msg {
+                                crate::proto::wire::RelayMessageWire::Forward { to, data } => {
+                                    let fwd_msg = WireMessage::Relay(crate::proto::wire::RelayMessageWire::Data {
+                                        from: node_id.0,
+                                        data,
+                                    });
+                                    let target_id = crate::proto::node_record::NodeId(to);
+                                    let _ = worker.sessions.send_to(&target_id, &fwd_msg, None).await;
+                                }
+                                crate::proto::wire::RelayMessageWire::Data { from, data } => {
+                                    let source_id = crate::proto::node_record::NodeId(from);
+                                    worker.sessions.inject_relay_data(&source_id, data).await;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -603,6 +618,7 @@ async fn attempt_session_rebind(
                     session_id: 0,
                     session: rebound.clone(),
                     data_tx,
+                    relay_in_tx: None,
                     kind: SessionKind::Quic,
                 },
             );
@@ -676,6 +692,7 @@ pub async fn establish_tcp_fallback(
                     session_id: 0,
                     session: session.clone(),
                     data_tx,
+                    relay_in_tx: None,
                     kind: SessionKind::Tcp,
                 },
             );

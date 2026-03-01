@@ -157,13 +157,12 @@
 - [x] 实现 `register()` 注册到服务器
 - [x] 实现 `send(to, data)` 通过 Relay 发送
 
-### 5.4 Relay 集成 [ ]
-- [ ] 在 `DualLinkTransport` 中添加 Relay 路径
-- [ ] 在 `LinkState` 中处理 Relay 相关事件
-- [ ] 当直连失败时自动切换到延迟最低的 Relay 路径
+### 5.4 Relay 集成 [x]
+- [x] 在 `DualLinkTransport` 中添加 Relay 路径
+- [x] 在 `LinkState` 中处理 Relay 相关事件
+- [x] 当直连失败时自动切换到延迟最低的 Relay 路径
 
 ### 5.5 阶段 5 测试 [ ]
-- [ ] 启动 Relay 服务器
 - [ ] 无法直连的节点通过 Relay 通信
 - [ ] 验证数据正确转发
 
@@ -179,26 +178,3 @@
 - [ ] 存储本地密钥对
 - [ ] 存储连接历史
 
-### 6.2 Bootstrap 集成 [ ]
-- [ ] 新增命令行参数: `--bootstrap <addr>` 指定 Bootstrap 服务器
-- [ ] 启动时从 Bootstrap 获取初始 peer 列表
-- [ ] 定期向 Bootstrap 报告在线状态
-
----
-
-## 当前状态
-
-- [x] TUN 设备创建和读取
-- [x] IPv4/IPv6 路由解析
-- [x] QUIC/TCP 双链路传输
-- [x] NodeRecord 签名验证
-- [x] Gossip 协议定义
-- [x] LinkState 状态机
-- [x] 阶段 1: WireMessage 协议
-- [x] 阶段 1: Session 管理
-- [x] 阶段 1: TUN 双向通信
-- [x] 阶段 1: 两节点连通测试
-- [x] 阶段 2: Gossip 消息集成
-- [x] 阶段 2: Session 管理
-- [x] 阶段 2: 节点发现
-- [ ] **阶段 2: 三节点测试** ← 当前
