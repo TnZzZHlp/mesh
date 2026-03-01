@@ -1,3 +1,4 @@
+pub mod client;
 pub mod server;
 
 use crate::proto::node_record::NodeId;

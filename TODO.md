@@ -151,16 +151,16 @@
 - [x] 维护 `node_id -> connection` 映射
 - [x] 实现带宽限制和连接管理
 
-### 5.3 Relay 客户端 [ ]
-- [ ] 创建 `src/relay/client.rs`
-- [ ] 实现 `RelayClient` 连接到 Relay 服务器
-- [ ] 实现 `register()` 注册到服务器
-- [ ] 实现 `send(to, data)` 通过 Relay 发送
+### 5.3 Relay 客户端 [x]
+- [x] 创建 `src/relay/client.rs`
+- [x] 实现 `RelayClient` 连接到 Relay 服务器
+- [x] 实现 `register()` 注册到服务器
+- [x] 实现 `send(to, data)` 通过 Relay 发送
 
 ### 5.4 Relay 集成 [ ]
 - [ ] 在 `DualLinkTransport` 中添加 Relay 路径
 - [ ] 在 `LinkState` 中处理 Relay 相关事件
-- [ ] 新增命令行参数: `--relay <addr>` 指定 Relay 服务器
+- [ ] 当直连失败时自动切换到延迟最低的 Relay 路径
 
 ### 5.5 阶段 5 测试 [ ]
 - [ ] 启动 Relay 服务器
