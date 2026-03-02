@@ -21,6 +21,7 @@ use crate::control::gossip_worker::{
     GossipConfig, GossipWorker, gossip_sync_loop, spawn_session_loop,
 };
 use crate::control::peer_manager::{PeerManager, UpdateResult};
+use crate::control::route_manager::RouteManager;
 use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionKind, SessionManager};
 use crate::control::socket::{self, print_endpoint_report_table, print_peers_table};
@@ -36,6 +37,7 @@ use crate::tun::device::{Ipv6Config, TunQueue};
 
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
+const ROUTE_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(target_os = "freebsd")]
 const FREEBSD_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -212,6 +214,41 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let peer_manager = Arc::new(PeerManager::new());
     peer_manager.set_local_node_id(local_record.node_id);
     peer_manager.upsert_record(local_record.clone(), now_ms);
+
+    if RouteManager::is_supported_platform() {
+        let route_manager = Arc::new(RouteManager::new(args.name.clone()));
+        let route_peer_manager = peer_manager.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(ROUTE_SYNC_INTERVAL);
+            loop {
+                ticker.tick().await;
+                let routes = route_peer_manager.effective_advertised_routes();
+                match route_manager.sync_from_snapshot(routes) {
+                    Ok(stats) => {
+                        if stats.added > 0
+                            || stats.skipped_existing > 0
+                            || stats.deleted > 0
+                            || stats.failed > 0
+                        {
+                            info!(
+                                desired = stats.desired,
+                                added = stats.added,
+                                skipped_existing = stats.skipped_existing,
+                                deleted = stats.deleted,
+                                failed = stats.failed,
+                                "本地系统路由同步完成"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "本地系统路由同步失败");
+                    }
+                }
+            }
+        });
+    } else {
+        warn!("当前平台不支持系统路由同步，已跳过");
+    }
 
     let session_manager = Arc::new(SessionManager::new(local_record.node_id));
     let mut gossip_worker = GossipWorker::new(

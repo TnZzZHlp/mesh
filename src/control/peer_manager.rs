@@ -334,6 +334,16 @@ impl PeerManager {
             .map(|entry| entry.node_id)
     }
 
+    pub fn effective_advertised_routes(&self) -> Vec<(AdvertisedRoute, NodeId)> {
+        let Ok(table) = self.advertised_routes.read() else {
+            return Vec::new();
+        };
+        table
+            .iter()
+            .map(|entry| (entry.route, entry.node_id))
+            .collect()
+    }
+
     pub fn report_link_event(
         &self,
         node_id: NodeId,
@@ -877,6 +887,10 @@ mod tests {
             .resolve_dst(IpAddr::V4(Ipv4Addr::new(172, 16, 10, 1)))
             .unwrap();
         assert_eq!(decision.node_id, first_node_id);
+
+        let effective = manager.effective_advertised_routes();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].1, first_node_id);
     }
 
     #[test]
