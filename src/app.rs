@@ -30,11 +30,12 @@ use crate::proto::gossip::GossipPush;
 use crate::proto::node_record::{Endpoint, NodeId, NodeRecord, TransportKind};
 use crate::proto::wire::{GossipPushWire, NodeRecordWire, WireEndpoint, WireMessage};
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
-use crate::transport::quic::QuicEndpoint;
+use crate::transport::quic::{QuicAcceptError, QuicEndpoint};
 use crate::transport::tcp::TcpLink;
 use crate::tun::device::{Ipv6Config, TunQueue};
 
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
 #[cfg(target_os = "freebsd")]
 const FREEBSD_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -299,8 +300,12 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
                         private.clone(),
                     ));
                 }
-                Err(e) => {
-                    error!(error = %e, "accept 失败，退出循环");
+                Err(QuicAcceptError::HandshakeFailed(err)) => {
+                    debug!(error = %err, "accept 握手失败，继续监听");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                }
+                Err(QuicAcceptError::EndpointClosed) => {
+                    warn!("QUIC endpoint 已关闭，退出 accept 循环");
                     break;
                 }
             }
@@ -328,7 +333,13 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
                     ));
                 }
                 Err(e) => {
-                    error!(error = %e, "TCP accept 失败，退出循环");
+                    let kind = e.kind();
+                    if is_recoverable_tcp_accept_error(kind) {
+                        warn!(error = %e, kind = ?kind, "TCP accept 失败，继续监听");
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        continue;
+                    }
+                    warn!(error = %e, kind = ?kind, "TCP accept 不可恢复错误，退出循环");
                     break;
                 }
             }
@@ -1032,6 +1043,17 @@ fn is_propagatable_addr(addr: SocketAddr) -> bool {
     !ip.is_loopback() && !ip.is_unspecified()
 }
 
+fn is_recoverable_tcp_accept_error(kind: std::io::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        std::io::ErrorKind::AddrInUse
+            | std::io::ErrorKind::AddrNotAvailable
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Unsupported
+    )
+}
+
 async fn send_endpoint_report(
     local_record: &NodeRecord,
     worker: &GossipWorker,
@@ -1085,5 +1107,19 @@ mod tests {
             propagated[0],
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 1005))
         );
+    }
+
+    #[test]
+    fn tcp_accept_error_connection_aborted_is_recoverable() {
+        assert!(is_recoverable_tcp_accept_error(
+            std::io::ErrorKind::ConnectionAborted
+        ));
+    }
+
+    #[test]
+    fn tcp_accept_error_permission_denied_is_not_recoverable() {
+        assert!(!is_recoverable_tcp_accept_error(
+            std::io::ErrorKind::PermissionDenied
+        ));
     }
 }

@@ -20,6 +20,18 @@ pub struct QuicEndpoint {
     endpoint: Endpoint,
 }
 
+#[derive(Debug)]
+pub enum QuicAcceptError {
+    EndpointClosed,
+    HandshakeFailed(anyhow::Error),
+}
+
+impl QuicAcceptError {
+    pub fn is_recoverable(&self) -> bool {
+        matches!(self, Self::HandshakeFailed(_))
+    }
+}
+
 impl QuicEndpoint {
     pub fn bind(addr: SocketAddr) -> Result<Self> {
         let server_config = crypto::shared_quic_server_config()?;
@@ -33,13 +45,15 @@ impl QuicEndpoint {
         self.endpoint.local_addr()
     }
 
-    pub async fn accept(&self) -> Result<QuicLink> {
+    pub async fn accept(&self) -> std::result::Result<QuicLink, QuicAcceptError> {
         let connecting = self
             .endpoint
             .accept()
             .await
-            .context("quic endpoint closed")?;
-        let conn = connecting.await.context("quic handshake failed")?;
+            .ok_or(QuicAcceptError::EndpointClosed)?;
+        let conn = connecting
+            .await
+            .map_err(|e| QuicAcceptError::HandshakeFailed(e.into()))?;
         Ok(QuicLink::from_connection(self.endpoint.clone(), conn))
     }
 
@@ -309,6 +323,18 @@ fn map_connection_error(err: quinn::ConnectionError) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quic_accept_error_marks_handshake_as_recoverable() {
+        let err = QuicAcceptError::HandshakeFailed(anyhow::anyhow!("handshake failed"));
+        assert!(err.is_recoverable());
+    }
+
+    #[test]
+    fn quic_accept_error_marks_endpoint_closed_as_non_recoverable() {
+        let err = QuicAcceptError::EndpointClosed;
+        assert!(!err.is_recoverable());
+    }
 
     fn should_skip_quic_test(err: &anyhow::Error) -> bool {
         err.chain().any(|cause| {

@@ -186,11 +186,27 @@ fn add_ipv6_address_freebsd(ifname: &str, ipv6: Ipv6Config) -> Result<()> {
 
 #[cfg(target_os = "freebsd")]
 fn interface_exists(ifname: &str) -> bool {
-    Command::new("ifconfig")
-        .arg(ifname)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    match Command::new("ifconfig").arg(ifname).output() {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            tracing::warn!(
+                %ifname,
+                status = ?output.status.code(),
+                %stderr,
+                "ifconfig interface probe failed"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                %ifname,
+                error = %err,
+                "failed to execute ifconfig for interface probe"
+            );
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "freebsd")]
