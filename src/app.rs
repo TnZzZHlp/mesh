@@ -26,7 +26,7 @@ use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionKind, SessionManager};
 use crate::control::socket::{self, print_endpoint_report_table, print_peers_table};
 use crate::core::router::Router;
-use crate::nat::collect_private_addrs;
+use crate::nat::{collect_private_addrs, is_public_routable_addr};
 use crate::proto::gossip::GossipPush;
 use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord, TransportKind};
 use crate::proto::wire::{GossipPushWire, NodeRecordWire, WireEndpoint, WireMessage};
@@ -1149,11 +1149,7 @@ async fn send_endpoint_report(
     local_addrs: &[SocketAddr],
     remote_node_id: NodeId,
 ) {
-    let mut addrs: Vec<SocketAddr> = local_record.endpoints.iter().map(|e| e.addr).collect();
-    addrs.extend(local_addrs.iter().copied());
-    let mut unique = HashSet::new();
-    addrs.retain(|addr| unique.insert(*addr) && is_propagatable_addr(*addr));
-    let addrs = socket_addrs_to_wire(&addrs);
+    let addrs = socket_addrs_to_wire(&build_endpoint_report_addrs(local_record, local_addrs));
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1166,6 +1162,27 @@ async fn send_endpoint_report(
         ts_ms,
     };
     let _ = worker.sessions.send_to(&remote_node_id, &msg, None).await;
+}
+
+fn build_endpoint_report_addrs(
+    local_record: &NodeRecord,
+    local_addrs: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let mut addrs: Vec<SocketAddr> = local_record
+        .endpoints
+        .iter()
+        .map(|e| e.addr)
+        .filter(|addr| is_propagatable_addr(*addr))
+        .collect();
+    addrs.extend(
+        local_addrs
+            .iter()
+            .copied()
+            .filter(|addr| is_public_routable_addr(*addr)),
+    );
+    let mut unique = HashSet::new();
+    addrs.retain(|addr| unique.insert(*addr));
+    addrs
 }
 
 #[cfg(test)]
@@ -1196,6 +1213,55 @@ mod tests {
             propagated[0],
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 1005))
         );
+    }
+
+    #[test]
+    fn build_endpoint_report_addrs_keeps_manual_private_and_filters_auto_private() {
+        let mut local_record = NodeRecord::new(
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+            vec![
+                Endpoint::new_quic(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(192, 168, 1, 20),
+                    12000,
+                ))),
+                Endpoint::new_quic(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::LOCALHOST,
+                    12001,
+                ))),
+            ],
+            vec![],
+            1,
+            1,
+            0,
+            None,
+        );
+        local_record
+            .sign(&SigningKey::from_bytes(&[9; 32]))
+            .unwrap();
+
+        let local_addrs = vec![
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 13000)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 1, 2, 3), 13001)),
+        ];
+
+        let addrs = build_endpoint_report_addrs(&local_record, &local_addrs);
+        assert_eq!(addrs.len(), 2);
+        assert!(addrs.contains(&SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(192, 168, 1, 20),
+            12000,
+        ))));
+        assert!(addrs.contains(&SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(8, 8, 8, 8),
+            13000,
+        ))));
+        assert!(!addrs.contains(&SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(10, 1, 2, 3),
+            13001,
+        ))));
+        assert!(!addrs.contains(&SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            12001,
+        ))));
     }
 
     #[test]

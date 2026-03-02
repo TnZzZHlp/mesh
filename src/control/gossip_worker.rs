@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 use crate::control::peer_manager::{GossipApplyStats, PeerManager, UpdateResult};
 use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionKind, SessionManager};
+use crate::nat::is_public_routable_addr;
 use crate::proto::gossip::{
     GossipPull, GossipPush, GossipSync, compute_missing_for_remote, compute_pull,
 };
@@ -82,7 +83,7 @@ impl GossipWorker {
     }
 
     pub fn add_observed_endpoint(&self, addr: std::net::SocketAddr) {
-        if !is_propagatable_addr(addr) {
+        if !is_public_routable_addr(addr) {
             return;
         }
 
@@ -337,11 +338,6 @@ impl GossipWorker {
     pub fn fanout(&self) -> usize {
         self.config.fanout
     }
-}
-
-fn is_propagatable_addr(addr: std::net::SocketAddr) -> bool {
-    let ip = addr.ip();
-    !ip.is_loopback() && !ip.is_unspecified()
 }
 
 pub fn spawn_session_loop(
@@ -754,7 +750,7 @@ fn wire_endpoints_to_socket_addrs(endpoints: Vec<WireEndpoint>) -> Vec<std::net:
 fn socket_addrs_to_wire_endpoints(addrs: Vec<std::net::SocketAddr>) -> Vec<WireEndpoint> {
     addrs
         .into_iter()
-        .filter(|addr| is_propagatable_addr(*addr))
+        .filter(|addr| is_public_routable_addr(*addr))
         .map(crate::proto::node_record::Endpoint::new_quic)
         .map(|e| WireEndpoint::from(&e))
         .collect()
@@ -968,7 +964,7 @@ mod tests {
             GossipConfig::default(),
         );
 
-        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 41000));
+        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 10), 41000));
         worker.add_observed_endpoint(observed);
 
         let updated_local = worker.get_local_record();
@@ -982,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn add_observed_endpoint_ignores_loopback_and_unspecified() {
+    fn add_observed_endpoint_ignores_non_public_addresses() {
         let peers = Arc::new(PeerManager::new());
         let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
         let local_vip = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1));
@@ -1018,6 +1014,10 @@ mod tests {
             0,
             0,
         )));
+        worker.add_observed_endpoint(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(192, 168, 10, 23),
+            41005,
+        )));
 
         let updated_local = worker.get_local_record();
         assert_eq!(updated_local.ts_ms, initial_ts);
@@ -1035,16 +1035,23 @@ mod tests {
                 0,
             )))
         );
+        assert!(
+            !updated_local.has_endpoint(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(192, 168, 10, 23),
+                41005,
+            )))
+        );
     }
 
     #[test]
-    fn socket_addrs_to_wire_endpoints_filters_loopback_and_unspecified() {
+    fn socket_addrs_to_wire_endpoints_filters_non_public_addresses() {
         let addrs = vec![
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42001)),
             SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 42002, 0, 0)),
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 42003)),
             SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 42004, 0, 0)),
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 42005)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 10, 10, 7), 42005)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 42006)),
         ];
 
         let wire = socket_addrs_to_wire_endpoints(addrs);
@@ -1057,7 +1064,7 @@ mod tests {
         assert_eq!(propagated.len(), 1);
         assert_eq!(
             propagated[0],
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 42005))
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 42006))
         );
     }
 }

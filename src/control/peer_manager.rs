@@ -7,6 +7,7 @@ use std::sync::{OnceLock, RwLock};
 use dashmap::DashMap;
 use tracing::{info, warn};
 
+use crate::nat::is_public_routable_addr;
 use crate::proto::gossip::{GossipDigest, GossipPush, records_to_digests};
 use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord};
 use crate::transport::link_state::{LinkEvent, LinkPath, LinkState, Transition};
@@ -406,18 +407,26 @@ impl PeerManager {
     }
 
     pub fn add_observed_endpoint_at(&self, node_id: NodeId, addr: SocketAddr, ts_ms: u64) {
+        if !is_public_routable_addr(addr) {
+            return;
+        }
         if let Some(mut state) = self.by_node.get_mut(&node_id) {
             Self::upsert_timed_addr(&mut state.learned_endpoints, addr, ts_ms);
         }
     }
 
     pub fn add_private_endpoint_at(&self, node_id: NodeId, addr: SocketAddr, ts_ms: u64) {
-        self.add_observed_endpoint_at(node_id, addr, ts_ms);
+        if let Some(mut state) = self.by_node.get_mut(&node_id) {
+            Self::upsert_timed_addr(&mut state.learned_endpoints, addr, ts_ms);
+        }
     }
 
     pub fn apply_endpoint_info(&self, node_id: NodeId, addrs: Vec<SocketAddr>, ts_ms: u64) {
         if let Some(mut state) = self.by_node.get_mut(&node_id) {
             for addr in addrs {
+                if !is_public_routable_addr(addr) {
+                    continue;
+                }
                 Self::upsert_timed_addr(&mut state.learned_endpoints, addr, ts_ms);
             }
         }
@@ -946,7 +955,7 @@ mod tests {
 
         assert_eq!(manager.upsert_record(r, 10), UpdateResult::Inserted);
 
-        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 2, 10), 39521));
+        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 10), 39521));
         manager.add_observed_endpoint(node_id, observed);
         manager.add_observed_endpoint(node_id, observed);
 
@@ -962,8 +971,8 @@ mod tests {
         let node_id = r.node_id;
         assert_eq!(manager.upsert_record(r, 10), UpdateResult::Inserted);
 
-        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 41001));
-        let configured = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 2), 41002));
+        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 1), 41001));
+        let configured = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 2), 41002));
         let private = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 2), 41003));
 
         manager.add_private_endpoint_at(node_id, private, 100);
@@ -987,7 +996,7 @@ mod tests {
         let node_id = r.node_id;
         assert_eq!(manager.upsert_record(r.clone(), 10), UpdateResult::Inserted);
 
-        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 42000));
+        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 9), 42000));
         manager.add_observed_endpoint_at(node_id, observed, 100);
 
         let route = manager
@@ -1000,21 +1009,21 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_info_snapshot_contains_all_addrs() {
+    fn endpoint_info_snapshot_contains_only_public_addrs() {
         let manager = PeerManager::new();
         let r = record(8, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 12)), 1, 1);
         let node_id = r.node_id;
         assert_eq!(manager.upsert_record(r, 10), UpdateResult::Inserted);
 
-        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 43000));
+        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 7), 43000));
         let private = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 43001));
 
         manager.apply_endpoint_info(node_id, vec![observed, private], 555);
 
         let snapshot = manager.endpoint_info(node_id).unwrap();
-        assert_eq!(snapshot.addrs.len(), 2);
+        assert_eq!(snapshot.addrs.len(), 1);
         assert!(snapshot.addrs.contains(&observed));
-        assert!(snapshot.addrs.contains(&private));
+        assert!(!snapshot.addrs.contains(&private));
         assert_eq!(snapshot.ts_ms, 555);
     }
 
@@ -1051,9 +1060,9 @@ mod tests {
         let node_id = r.node_id;
         assert_eq!(manager.upsert_record(r, 10), UpdateResult::Inserted);
 
-        let valid_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 5005));
+        let valid_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 20), 5005));
         let valid_v6 = SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 20),
+            Ipv6Addr::new(0x2001, 0x4860, 0, 0, 0, 0, 0, 20),
             5006,
             0,
             0,
@@ -1078,12 +1087,21 @@ mod tests {
             SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 6004, 0, 0)),
             104,
         );
+        manager.add_observed_endpoint_at(
+            node_id,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 1, 1, 8), 6005)),
+            105,
+        );
         manager.add_observed_endpoint_at(node_id, valid_v4, 105);
         manager.add_observed_endpoint_at(node_id, valid_v6, 106);
 
         let candidates = manager.connection_candidates(node_id, 200, 1_000);
         assert!(candidates.contains(&valid_v4));
         assert!(candidates.contains(&valid_v6));
+        assert!(!candidates.contains(&SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(10, 1, 1, 8),
+            6005,
+        ))));
         assert!(!candidates.iter().any(|a| a.ip().is_loopback()));
         assert!(!candidates.iter().any(|a| a.ip().is_unspecified()));
     }
@@ -1101,7 +1119,7 @@ mod tests {
         let remote_node_id = remote.node_id;
         assert_eq!(manager.upsert_record(remote, 11), UpdateResult::Inserted);
 
-        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 33), 44000));
+        let observed = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 33), 44000));
         let private = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 23), 44001));
         manager.add_observed_endpoint_at(remote_node_id, observed, 2000);
         manager.add_private_endpoint_at(remote_node_id, private, 1999);
