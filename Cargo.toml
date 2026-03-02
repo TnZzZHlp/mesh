@@ -30,6 +30,7 @@ tokio = { version = "1.49.0", features = [
     "time",
     "io-util",
     "signal",
+    "process",
 ] }
 tokio-rustls = "0.26.4"
 tracing = "0.1.44"

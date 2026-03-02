@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "freebsd")]
-use std::process::Command as ProcessCommand;
+use tokio::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -35,6 +35,8 @@ use crate::transport::tcp::TcpLink;
 use crate::tun::device::{Ipv6Config, TunQueue};
 
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
+#[cfg(target_os = "freebsd")]
+const FREEBSD_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Parser)]
 #[command(author, version, about = "Mesh P2P Network")]
@@ -384,15 +386,51 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
 
     #[cfg(target_os = "freebsd")]
     {
-        for name in &tun_names {
-            info!(name = %name, "destroying tun interface on shutdown");
-            let _ = ProcessCommand::new("ifconfig")
-                .args([name, "destroy"])
-                .output();
-        }
+        drop(opened_arc);
+        cleanup_freebsd_tuns(&tun_names).await;
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "freebsd")]
+async fn cleanup_freebsd_tuns(tun_names: &[String]) {
+    for name in tun_names {
+        info!(name = %name, "destroying tun interface on shutdown");
+        match tokio::time::timeout(
+            FREEBSD_DESTROY_TIMEOUT,
+            ProcessCommand::new("ifconfig")
+                .args([name, "destroy"])
+                .output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) if output.status.success() => {}
+            Ok(Ok(output)) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                warn!(
+                    name = %name,
+                    status = ?output.status.code(),
+                    %stderr,
+                    "failed to destroy tun interface on shutdown"
+                );
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    name = %name,
+                    error = %err,
+                    "failed to execute ifconfig destroy on shutdown"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    name = %name,
+                    timeout_secs = FREEBSD_DESTROY_TIMEOUT.as_secs(),
+                    "timed out destroying tun interface on shutdown"
+                );
+            }
+        }
+    }
 }
 
 fn open_tun_queues(args: &DaemonArgs) -> Result<Vec<TunQueue>> {

@@ -140,16 +140,6 @@ impl TunQueue {
     }
 }
 
-#[cfg(target_os = "freebsd")]
-impl Drop for TunQueue {
-    fn drop(&mut self) {
-        if let Some(name) = self.interface_name() {
-            tracing::info!(name = %name, "destroying tun interface on drop");
-            let _ = destroy_interface(&name);
-        }
-    }
-}
-
 fn validate_mtu(mtu: i32) -> Result<u16> {
     if mtu <= 0 {
         anyhow::bail!("mtu must be > 0");
