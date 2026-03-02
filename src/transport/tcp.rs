@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, split};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -99,7 +100,7 @@ impl TcpLink {
     pub fn spawn(
         self,
         mut outbound_rx: mpsc::Receiver<OutboundPacket>,
-        inbound_tx: mpsc::Sender<Vec<u8>>,
+        inbound_tx: mpsc::Sender<Bytes>,
     ) -> (JoinHandle<()>, JoinHandle<()>) {
         let (mut reader, mut writer) = split(self.stream);
 
@@ -152,7 +153,7 @@ impl TcpLink {
                     break;
                 }
 
-                if inbound_tx.send(payload).await.is_err() {
+                if inbound_tx.send(Bytes::from(payload)).await.is_err() {
                     break;
                 }
             }

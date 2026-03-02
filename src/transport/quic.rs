@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use quinn::{Connection, Endpoint, SendStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
@@ -181,7 +182,7 @@ impl QuicLink {
     pub fn spawn(
         self,
         outbound_rx: mpsc::Receiver<OutboundPacket>,
-        inbound_tx: mpsc::Sender<Vec<u8>>,
+        inbound_tx: mpsc::Sender<Bytes>,
     ) -> (JoinHandle<()>, JoinHandle<()>) {
         self.spawn_with_pool_size(outbound_rx, inbound_tx, DEFAULT_POOL_SIZE, MAX_POOL_SIZE)
     }
@@ -189,7 +190,7 @@ impl QuicLink {
     pub fn spawn_with_pool_size(
         self,
         mut outbound_rx: mpsc::Receiver<OutboundPacket>,
-        inbound_tx: mpsc::Sender<Vec<u8>>,
+        inbound_tx: mpsc::Sender<Bytes>,
         pool_size: usize,
         max_pool_size: usize,
     ) -> (JoinHandle<()>, JoinHandle<()>) {
@@ -267,7 +268,7 @@ impl QuicLink {
                             }
                         }
 
-                        if inbound_tx.send(payload).await.is_err() {
+                        if inbound_tx.send(Bytes::from(payload)).await.is_err() {
                             break;
                         }
                     }
@@ -438,7 +439,7 @@ mod tests {
         let (ack_tx, ack_rx) = oneshot::channel();
         client_send_tx
             .send(OutboundPacket {
-                payload: vec![1, 2, 3],
+                payload: Bytes::from(vec![1, 2, 3]),
                 ack: ack_tx,
             })
             .await
@@ -496,7 +497,7 @@ mod tests {
         let (ack_tx, ack_rx) = oneshot::channel();
         client_send_tx
             .send(OutboundPacket {
-                payload: large_payload.clone(),
+                payload: Bytes::from(large_payload.clone()),
                 ack: ack_tx,
             })
             .await
@@ -555,7 +556,7 @@ mod tests {
             let (ack_tx, ack_rx) = oneshot::channel();
             client_send_tx
                 .send(OutboundPacket {
-                    payload: vec![i; 100],
+                    payload: Bytes::from(vec![i; 100]),
                     ack: ack_tx,
                 })
                 .await

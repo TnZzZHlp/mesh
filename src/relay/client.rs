@@ -1,6 +1,8 @@
 use tokio::sync::mpsc;
 use tracing::debug;
 
+use bytes::Bytes;
+
 use crate::proto::node_record::NodeId;
 use crate::relay::RelayMessage;
 
@@ -31,7 +33,7 @@ impl RelayClient {
     pub async fn send(
         &self,
         to: NodeId,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> Result<(), mpsc::error::SendError<RelayMessage>> {
         debug!(from = %self.node_id, to = %to, data_len = data.len(), "正在通过中继发送数据");
         self.sender.send(RelayMessage::Forward { to, data }).await

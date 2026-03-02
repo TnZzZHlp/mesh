@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result};
+use bytes::{Bytes, BytesMut};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use tokio::net::TcpListener;
@@ -297,7 +298,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let tun_names: Vec<String> = opened.iter().filter_map(|q| q.interface_name()).collect();
     let opened_arc: Vec<_> = opened.into_iter().map(Arc::new).collect();
 
-    let (transport_tx, transport_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (transport_tx, transport_rx) = mpsc::channel::<Bytes>(1024);
     let mut set = JoinSet::new();
 
     for (queue_id, queue) in opened_arc.iter().enumerate() {
@@ -553,13 +554,16 @@ async fn tun_to_transport(
     peer_manager: Arc<PeerManager>,
     session_manager: Arc<SessionManager>,
 ) -> Result<()> {
-    let mut buf = vec![0_u8; 65535];
+    let mut buf = BytesMut::with_capacity(65535);
+    buf.resize(65535, 0);
     loop {
         let len = queue
-            .recv(&mut buf)
+            .recv(&mut buf[..])
             .await
             .with_context(|| format!("queue {queue_id}: read failed"))?;
-        let payload = buf[..len].to_vec();
+        buf.truncate(len);
+        let payload = buf.split().freeze();
+        buf.resize(65535, 0);
 
         match Router::route_outbound(&payload, &peer_manager) {
             Ok(decision) => {
@@ -635,7 +639,7 @@ fn trace_packet_error(payload: &[u8], e: anyhow::Error) {
 
 async fn transport_to_tun(
     queue: Arc<TunQueue>,
-    mut transport_rx: mpsc::Receiver<Vec<u8>>,
+    mut transport_rx: mpsc::Receiver<Bytes>,
 ) -> Result<()> {
     while let Some(payload) = transport_rx.recv().await {
         if let Err(e) = queue.send(&payload).await {
@@ -648,7 +652,7 @@ async fn transport_to_tun(
 async fn handle_incoming_link(
     link: crate::transport::quic::QuicLink,
     worker: GossipWorker,
-    transport_tx: mpsc::Sender<Vec<u8>>,
+    transport_tx: mpsc::Sender<Bytes>,
     gossip_tx: broadcast::Sender<WireMessage>,
     private_addrs: Arc<Vec<SocketAddr>>,
 ) {
@@ -741,7 +745,7 @@ async fn handle_incoming_tcp_stream(
     stream: tokio::net::TcpStream,
     remote_addr: SocketAddr,
     worker: GossipWorker,
-    transport_tx: mpsc::Sender<Vec<u8>>,
+    transport_tx: mpsc::Sender<Bytes>,
     gossip_tx: broadcast::Sender<WireMessage>,
     private_addrs: Arc<Vec<SocketAddr>>,
 ) {
@@ -840,7 +844,7 @@ async fn connect_to_peer(
     endpoint: Arc<QuicEndpoint>,
     peer_addr: SocketAddr,
     worker: GossipWorker,
-    transport_tx: mpsc::Sender<Vec<u8>>,
+    transport_tx: mpsc::Sender<Bytes>,
     gossip_tx: broadcast::Sender<WireMessage>,
     private_addrs: Arc<Vec<SocketAddr>>,
 ) -> Result<()> {
@@ -963,7 +967,7 @@ async fn connect_to_peer(
 async fn connect_to_peer_tcp(
     peer_addr: SocketAddr,
     worker: GossipWorker,
-    transport_tx: mpsc::Sender<Vec<u8>>,
+    transport_tx: mpsc::Sender<Bytes>,
     gossip_tx: broadcast::Sender<WireMessage>,
     private_addrs: Arc<Vec<SocketAddr>>,
 ) -> Result<()> {
@@ -1070,10 +1074,10 @@ fn register_and_spawn_session(
     node_id: NodeId,
     session_kind: SessionKind,
     worker: GossipWorker,
-    transport_tx: mpsc::Sender<Vec<u8>>,
+    transport_tx: mpsc::Sender<Bytes>,
     remote_addr: SocketAddr,
     configured_addr: Option<SocketAddr>,
-    relay_in_tx: Option<mpsc::Sender<Vec<u8>>>,
+    relay_in_tx: Option<mpsc::Sender<Bytes>>,
 ) {
     let actual_session = session.clone_with_node_id(node_id);
 

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -86,7 +87,7 @@ impl Session {
     pub async fn send(&self, msg: &WireMessage) -> Result<LinkPath> {
         let payload = msg.encode().context("failed to encode WireMessage")?;
         self.transport
-            .send(payload)
+            .send(Bytes::from(payload))
             .await
             .map_err(|e| anyhow::anyhow!("transport send error: {:?}", e))
     }
@@ -162,8 +163,8 @@ mod tests {
         Session,
         mpsc::Receiver<OutboundPacket>,
         mpsc::Receiver<OutboundPacket>,
-        mpsc::Sender<Vec<u8>>,
-        mpsc::Sender<Vec<u8>>,
+        mpsc::Sender<Bytes>,
+        mpsc::Sender<Bytes>,
     );
 
     fn build_mock_session() -> MockSessionParts {
@@ -203,7 +204,7 @@ mod tests {
     async fn session_send_encodes_wire_message() {
         let (session, mut quic_send_rx, _tcp_send_rx, _, _) = build_mock_session();
 
-        let msg = WireMessage::Data(vec![1, 2, 3]);
+        let msg = WireMessage::Data(Bytes::from(vec![1, 2, 3]));
         let send_task = tokio::spawn(async move { session.send(&msg).await.unwrap() });
 
         let packet = quic_send_rx.recv().await.unwrap();
@@ -212,20 +213,20 @@ mod tests {
         assert_eq!(path, LinkPath::QuicDirect);
 
         let decoded = WireMessage::decode(&packet.payload).unwrap();
-        assert!(matches!(decoded, WireMessage::Data(ref d) if d == &[1, 2, 3]));
+        assert!(matches!(decoded, WireMessage::Data(ref d) if d.as_ref() == [1_u8, 2, 3]));
     }
 
     #[tokio::test]
     async fn session_recv_decodes_wire_message() {
         let (session, _, _, quic_in_tx, _) = build_mock_session();
 
-        let msg = WireMessage::Data(vec![4, 5, 6]);
+        let msg = WireMessage::Data(Bytes::from(vec![4, 5, 6]));
         let encoded = msg.encode().unwrap();
-        quic_in_tx.send(encoded).await.unwrap();
+        quic_in_tx.send(Bytes::from(encoded)).await.unwrap();
 
         let (path, received) = session.recv().await.unwrap();
         assert_eq!(path, LinkPath::QuicDirect);
-        assert!(matches!(received, WireMessage::Data(ref d) if d == &[4, 5, 6]));
+        assert!(matches!(received, WireMessage::Data(ref d) if d.as_ref() == [4_u8, 5, 6]));
     }
 
     #[tokio::test]
@@ -259,8 +260,11 @@ mod tests {
             ),
         );
 
-        let send_task =
-            tokio::spawn(async move { session.send(&WireMessage::Data(vec![7, 8, 9])).await });
+        let send_task = tokio::spawn(async move {
+            session
+                .send(&WireMessage::Data(Bytes::from(vec![7, 8, 9])))
+                .await
+        });
 
         let packet = quic_send_rx.recv().await.unwrap();
         let payload = packet.payload.clone();
@@ -269,7 +273,7 @@ mod tests {
         assert!(send_result.is_ok());
 
         let decoded = WireMessage::decode(&payload).unwrap();
-        assert!(matches!(decoded, WireMessage::Data(ref d) if d == &[7, 8, 9]));
+        assert!(matches!(decoded, WireMessage::Data(ref d) if d.as_ref() == [7_u8, 8, 9]));
     }
 
     #[tokio::test]
@@ -286,7 +290,10 @@ mod tests {
     async fn session_recv_returns_decode_error_for_invalid_bytes() {
         let (session, _, _, quic_in_tx, _) = build_mock_session();
 
-        quic_in_tx.send(vec![0xff, 0xfe, 0xfd]).await.unwrap();
+        quic_in_tx
+            .send(Bytes::from(vec![0xff, 0xfe, 0xfd]))
+            .await
+            .unwrap();
 
         let result = session.recv().await;
         assert!(matches!(result, Err(RecvError::Decode(_))));

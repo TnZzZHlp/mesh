@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::proto::gossip::{GossipDigest, GossipPull, GossipPush, GossipSync};
@@ -70,13 +71,13 @@ pub struct GossipPushWire {
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum RelayMessageWire {
     Register { node_id: [u8; 32] },
-    Forward { to: [u8; 32], data: Vec<u8> },
-    Data { from: [u8; 32], data: Vec<u8> },
+    Forward { to: [u8; 32], data: Bytes },
+    Data { from: [u8; 32], data: Bytes },
 }
 
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum WireMessage {
-    Data(Vec<u8>),
+    Data(Bytes),
     HeartbeatPing {
         ts_ms: u64,
         seq: u64,
@@ -376,15 +377,15 @@ mod tests {
 
     #[test]
     fn data_roundtrip() {
-        let msg = WireMessage::Data(vec![1, 2, 3, 4, 5]);
+        let msg = WireMessage::Data(Bytes::from(vec![1, 2, 3, 4, 5]));
         let encoded = msg.encode().unwrap();
         let decoded = WireMessage::decode(&encoded).unwrap();
-        assert!(matches!(decoded, WireMessage::Data(ref d) if d == &[1, 2, 3, 4, 5]));
+        assert!(matches!(decoded, WireMessage::Data(ref d) if d.as_ref() == [1_u8, 2, 3, 4, 5]));
     }
 
     #[test]
     fn empty_data_roundtrip() {
-        let msg = WireMessage::Data(vec![]);
+        let msg = WireMessage::Data(Bytes::new());
         let encoded = msg.encode().unwrap();
         let decoded = WireMessage::decode(&encoded).unwrap();
         assert!(matches!(decoded, WireMessage::Data(ref d) if d.is_empty()));

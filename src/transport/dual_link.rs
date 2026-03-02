@@ -1,6 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -94,9 +95,9 @@ pub struct DualLinkTransport {
     quic_tx: mpsc::Sender<OutboundPacket>,
     tcp_tx: mpsc::Sender<OutboundPacket>,
     relay_tx: Option<mpsc::Sender<OutboundPacket>>,
-    quic_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
-    tcp_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
-    relay_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+    quic_rx: Mutex<mpsc::Receiver<Bytes>>,
+    tcp_rx: Mutex<mpsc::Receiver<Bytes>>,
+    relay_rx: Mutex<Option<mpsc::Receiver<Bytes>>>,
     policy: SelectionPolicy,
     send_timeouts: SendTimeouts,
     tcp_enabled: bool,
@@ -108,9 +109,9 @@ impl DualLinkTransport {
         quic_tx: mpsc::Sender<OutboundPacket>,
         tcp_tx: mpsc::Sender<OutboundPacket>,
         relay_tx: Option<mpsc::Sender<OutboundPacket>>,
-        quic_rx: mpsc::Receiver<Vec<u8>>,
-        tcp_rx: mpsc::Receiver<Vec<u8>>,
-        relay_rx: Option<mpsc::Receiver<Vec<u8>>>,
+        quic_rx: mpsc::Receiver<Bytes>,
+        tcp_rx: mpsc::Receiver<Bytes>,
+        relay_rx: Option<mpsc::Receiver<Bytes>>,
         policy: SelectionPolicy,
         send_timeouts: SendTimeouts,
         tcp_enabled: bool,
@@ -131,7 +132,7 @@ impl DualLinkTransport {
     pub fn attach_relay(
         &mut self,
         relay_tx: mpsc::Sender<OutboundPacket>,
-        relay_rx: mpsc::Receiver<Vec<u8>>,
+        relay_rx: mpsc::Receiver<Bytes>,
     ) {
         self.relay_tx = Some(relay_tx);
         *self.relay_rx.get_mut() = Some(relay_rx);
@@ -267,14 +268,14 @@ impl DualLinkTransport {
         )
     }
 
-    pub async fn send(&self, payload: Vec<u8>) -> Result<LinkPath, SendError> {
+    pub async fn send(&self, payload: Bytes) -> Result<LinkPath, SendError> {
         match self.policy {
             SelectionPolicy::PreferQuic => self.send_prefer_quic(payload).await,
             SelectionPolicy::PreferTcp => self.send_prefer_tcp(payload).await,
         }
     }
 
-    pub async fn recv(&self) -> Option<(LinkPath, Vec<u8>)> {
+    pub async fn recv(&self) -> Option<(LinkPath, Bytes)> {
         let mut quic_rx = self.quic_rx.lock().await;
         let mut tcp_rx = self.tcp_rx.lock().await;
         let mut relay_rx_guard = self.relay_rx.lock().await;
@@ -443,7 +444,7 @@ impl DualLinkTransport {
         }
     }
 
-    async fn send_prefer_quic(&self, payload: Vec<u8>) -> Result<LinkPath, SendError> {
+    async fn send_prefer_quic(&self, payload: Bytes) -> Result<LinkPath, SendError> {
         let quic_payload = payload.clone();
         let quic_tx = self.quic_tx.clone();
         let tcp_tx = self.tcp_tx.clone();
@@ -489,7 +490,7 @@ impl DualLinkTransport {
         result
     }
 
-    async fn send_prefer_tcp(&self, payload: Vec<u8>) -> Result<LinkPath, SendError> {
+    async fn send_prefer_tcp(&self, payload: Bytes) -> Result<LinkPath, SendError> {
         let tcp_payload = payload.clone();
         let quic_payload = payload.clone();
         let quic_tx = self.quic_tx.clone();
@@ -532,7 +533,7 @@ impl DualLinkTransport {
 
 async fn timed_send(
     tx: mpsc::Sender<OutboundPacket>,
-    payload: Vec<u8>,
+    payload: Bytes,
     path: LinkPath,
     deadline: Duration,
 ) -> Result<LinkPath, SendError> {
@@ -594,8 +595,8 @@ mod tests {
         DualLinkTransport,
         mpsc::Receiver<OutboundPacket>,
         mpsc::Receiver<OutboundPacket>,
-        mpsc::Sender<Vec<u8>>,
-        mpsc::Sender<Vec<u8>>,
+        mpsc::Sender<Bytes>,
+        mpsc::Sender<Bytes>,
     );
 
     fn build_transport(policy: SelectionPolicy) -> MockTransportParts {
@@ -647,14 +648,15 @@ mod tests {
         let (transport, mut quic_send_rx, mut _tcp_send_rx, _, _) =
             build_transport(SelectionPolicy::PreferQuic);
 
-        let send_task = tokio::spawn(async move { transport.send(vec![1, 2, 3]).await.unwrap() });
+        let send_task =
+            tokio::spawn(async move { transport.send(Bytes::from(vec![1, 2, 3])).await.unwrap() });
         let quic_packet = quic_send_rx.recv().await.unwrap();
         let quic_payload = quic_packet.payload.clone();
         let _ = quic_packet.ack.send(Ok(()));
         let path = send_task.await.unwrap();
 
         assert_eq!(path, LinkPath::QuicDirect);
-        assert_eq!(quic_payload, vec![1, 2, 3]);
+        assert_eq!(&quic_payload[..], &[1, 2, 3]);
     }
 
     #[tokio::test]
@@ -663,36 +665,37 @@ mod tests {
             build_transport(SelectionPolicy::PreferQuic);
         drop(quic_send_rx);
 
-        let send_task = tokio::spawn(async move { transport.send(vec![9]).await.unwrap() });
+        let send_task =
+            tokio::spawn(async move { transport.send(Bytes::from(vec![9])).await.unwrap() });
         let tcp_packet = tcp_send_rx.recv().await.unwrap();
         let tcp_payload = tcp_packet.payload.clone();
         let _ = tcp_packet.ack.send(Ok(()));
         let path = send_task.await.unwrap();
 
         assert_eq!(path, LinkPath::TcpRelay);
-        assert_eq!(tcp_payload, vec![9]);
+        assert_eq!(&tcp_payload[..], &[9]);
     }
 
     #[tokio::test]
     async fn recv_prefers_quic_when_both_have_packets() {
         let (transport, _, _, quic_in_tx, tcp_in_tx) = build_transport(SelectionPolicy::PreferQuic);
-        quic_in_tx.send(vec![1]).await.unwrap();
-        tcp_in_tx.send(vec![2]).await.unwrap();
+        quic_in_tx.send(Bytes::from(vec![1])).await.unwrap();
+        tcp_in_tx.send(Bytes::from(vec![2])).await.unwrap();
 
         let received = transport.recv().await.unwrap();
         assert_eq!(received.0, LinkPath::QuicDirect);
-        assert_eq!(received.1, vec![1]);
+        assert_eq!(&received.1[..], &[1]);
     }
 
     #[tokio::test]
     async fn recv_prefers_tcp_when_policy_is_prefer_tcp() {
         let (transport, _, _, quic_in_tx, tcp_in_tx) = build_transport(SelectionPolicy::PreferTcp);
-        quic_in_tx.send(vec![1]).await.unwrap();
-        tcp_in_tx.send(vec![2]).await.unwrap();
+        quic_in_tx.send(Bytes::from(vec![1])).await.unwrap();
+        tcp_in_tx.send(Bytes::from(vec![2])).await.unwrap();
 
         let received = transport.recv().await.unwrap();
         assert_eq!(received.0, LinkPath::TcpRelay);
-        assert_eq!(received.1, vec![2]);
+        assert_eq!(&received.1[..], &[2]);
     }
 
     #[tokio::test]
@@ -719,12 +722,12 @@ mod tests {
             16,
         );
 
-        let send_path = left.send(vec![7, 8, 9]).await.unwrap();
+        let send_path = left.send(Bytes::from(vec![7, 8, 9])).await.unwrap();
         assert_eq!(send_path, LinkPath::QuicDirect);
 
         let received = right.recv().await.unwrap();
         assert_eq!(received.0, LinkPath::QuicDirect);
-        assert_eq!(received.1, vec![7, 8, 9]);
+        assert_eq!(&received.1[..], &[7, 8, 9]);
     }
 
     #[tokio::test]
@@ -754,12 +757,12 @@ mod tests {
         left_runtime.abort_quic();
         sleep(Duration::from_millis(20)).await;
 
-        let send_path = left.send(vec![4, 5, 6]).await.unwrap();
+        let send_path = left.send(Bytes::from(vec![4, 5, 6])).await.unwrap();
         assert_eq!(send_path, LinkPath::TcpRelay);
 
         let received = right.recv().await.unwrap();
         assert_eq!(received.0, LinkPath::TcpRelay);
-        assert_eq!(received.1, vec![4, 5, 6]);
+        assert_eq!(&received.1[..], &[4, 5, 6]);
     }
 
     #[tokio::test]
@@ -779,11 +782,11 @@ mod tests {
             16,
         );
 
-        let send_path = left.send(vec![10, 11, 12]).await.unwrap();
+        let send_path = left.send(Bytes::from(vec![10, 11, 12])).await.unwrap();
         assert_eq!(send_path, LinkPath::TcpRelay);
 
         let received = right.recv().await.unwrap();
         assert_eq!(received.0, LinkPath::TcpRelay);
-        assert_eq!(received.1, vec![10, 11, 12]);
+        assert_eq!(&received.1[..], &[10, 11, 12]);
     }
 }

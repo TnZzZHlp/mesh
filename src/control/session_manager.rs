@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
@@ -26,8 +27,8 @@ impl std::fmt::Display for SessionKind {
 pub struct SessionHandle {
     pub session_id: u64,
     pub session: Session,
-    pub data_tx: mpsc::Sender<Vec<u8>>,
-    pub relay_in_tx: Option<mpsc::Sender<Vec<u8>>>,
+    pub data_tx: mpsc::Sender<Bytes>,
+    pub relay_in_tx: Option<mpsc::Sender<Bytes>>,
     pub kind: SessionKind,
 }
 
@@ -198,14 +199,14 @@ impl SessionManager {
     pub async fn send_data(
         &self,
         node_id: &NodeId,
-        data: Vec<u8>,
+        data: Bytes,
         preferred_path: Option<LinkPath>,
     ) -> Option<Result<LinkPath, anyhow::Error>> {
         self.send_to(node_id, &WireMessage::Data(data), preferred_path)
             .await
     }
 
-    pub async fn inject_relay_data(&self, node_id: &NodeId, data: Vec<u8>) {
+    pub async fn inject_relay_data(&self, node_id: &NodeId, data: Bytes) {
         if let Some(entry) = self.sessions.get(node_id)
             && let Some(handle) = entry.preferred_order(None).first()
             && let Some(tx) = &handle.relay_in_tx
@@ -214,7 +215,7 @@ impl SessionManager {
         }
     }
 
-    pub async fn forward_via_relay(&self, target: NodeId, payload: Vec<u8>) {
+    pub async fn forward_via_relay(&self, target: NodeId, payload: Bytes) {
         // Forwarding to the target node using any other available connected node.
         for entry in self.sessions.iter() {
             let node_id = *entry.key();
@@ -340,7 +341,7 @@ mod tests {
         manager.insert(node_id1, handle1);
         manager.insert(node_id2, handle2);
 
-        let msg = WireMessage::Data(vec![1, 2, 3]);
+        let msg = WireMessage::Data(Bytes::from(vec![1, 2, 3]));
         let results = manager.broadcast(&msg).await;
 
         assert_eq!(results.len(), 2);
@@ -354,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn broadcast_returns_empty_when_no_sessions() {
         let manager = SessionManager::new(NodeId([0u8; 32]));
-        let msg = WireMessage::Data(vec![1, 2, 3]);
+        let msg = WireMessage::Data(Bytes::from(vec![1, 2, 3]));
         let results = manager.broadcast(&msg).await;
         assert!(results.is_empty());
     }
@@ -467,7 +468,7 @@ mod tests {
             manager
                 .send_to(
                     &node_id,
-                    &WireMessage::Data(vec![9, 9, 9]),
+                    &WireMessage::Data(Bytes::from(vec![9, 9, 9])),
                     Some(LinkPath::TcpRelay),
                 )
                 .await

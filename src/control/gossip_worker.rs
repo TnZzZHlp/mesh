@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::RwLock;
 
+use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use tokio::sync::mpsc;
 use tracing::trace;
@@ -159,7 +160,7 @@ impl GossipWorker {
         &self,
         push: GossipPush,
         now_ms: u64,
-        transport_tx: mpsc::Sender<Vec<u8>>,
+        transport_tx: mpsc::Sender<Bytes>,
     ) -> GossipApplyStats {
         let local_node_id = self.local_record.read().unwrap().node_id;
         let mut stats = GossipApplyStats::default();
@@ -207,7 +208,7 @@ impl GossipWorker {
         stats
     }
 
-    pub fn maybe_connect_new_peer(&self, record: NodeRecord, transport_tx: mpsc::Sender<Vec<u8>>) {
+    pub fn maybe_connect_new_peer(&self, record: NodeRecord, transport_tx: mpsc::Sender<Bytes>) {
         let node_id = record.node_id;
         let hostname = record.hostname.clone().unwrap_or_else(|| "-".to_string());
         let virtual_ip = record.virtual_ip;
@@ -296,7 +297,7 @@ impl GossipWorker {
         &self,
         msg: &WireMessage,
         now_ms: u64,
-        transport_tx: mpsc::Sender<Vec<u8>>,
+        transport_tx: mpsc::Sender<Bytes>,
     ) -> Vec<WireMessage> {
         match msg {
             WireMessage::GossipSync(wire_sync) => {
@@ -345,7 +346,7 @@ pub fn spawn_session_loop(
     session_kind: SessionKind,
     session_id: u64,
     worker: GossipWorker,
-    transport_tx: mpsc::Sender<Vec<u8>>,
+    transport_tx: mpsc::Sender<Bytes>,
 ) {
     let node_id = *session.node_id();
     let hostname = worker
@@ -587,7 +588,7 @@ fn now_ms() -> u64 {
 async fn attempt_session_rebind(
     node_id: NodeId,
     worker: GossipWorker,
-    transport_tx: mpsc::Sender<Vec<u8>>,
+    transport_tx: mpsc::Sender<Bytes>,
 ) -> bool {
     if worker.sessions.contains_kind(&node_id, SessionKind::Quic) {
         return true;
@@ -652,7 +653,7 @@ pub async fn establish_tcp_fallback(
     node_id: NodeId,
     peer_addr: std::net::SocketAddr,
     worker: GossipWorker,
-    transport_tx: mpsc::Sender<Vec<u8>>,
+    transport_tx: mpsc::Sender<Bytes>,
 ) -> bool {
     if worker.sessions.contains_kind(&node_id, SessionKind::Tcp) {
         debug!(%node_id, "TCP 会话已存在，跳过 fallback");
