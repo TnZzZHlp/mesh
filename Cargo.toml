@@ -42,3 +42,6 @@ tracing-subscriber = { version = "0.3.22", features = [
 tun = { version = "0.8.5", features = ["async"] }
 rand = { version = "0.10.0", features = ["std"] }
 if-addrs = "0.15.0"
+
+[profile.release]
+incremental = true

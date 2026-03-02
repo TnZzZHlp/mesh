@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use quinn::{Connection, Endpoint, SendStream};
+use quinn::{Connection, Endpoint, RecvStream, SendStream, StreamId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
@@ -126,43 +126,136 @@ pub struct QuicLink {
 }
 
 struct StreamEntry {
+    id: StreamId,
     send: SendStream,
 }
 
 struct StreamPool {
-    conn: Connection,
     pool: Vec<StreamEntry>,
-    semaphore: Arc<Semaphore>,
+    max_size: usize,
 }
 
 impl StreamPool {
-    fn new(conn: Connection, pool_size: usize, max_size: usize) -> Self {
+    fn new(pool_size: usize, max_size: usize) -> Self {
         let pool_size = pool_size.clamp(1, MAX_POOL_SIZE);
         let max_size = max_size.clamp(pool_size, MAX_POOL_SIZE);
         Self {
-            conn,
             pool: Vec::with_capacity(pool_size),
-            semaphore: Arc::new(Semaphore::new(max_size)),
+            max_size,
         }
     }
 
-    async fn acquire(&mut self) -> std::io::Result<StreamEntry> {
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string()))?;
-
-        if let Some(stream) = self.pool.pop() {
-            return Ok(stream);
-        }
-
-        let (send, _recv) = self.conn.open_bi().await.map_err(map_connection_error)?;
-        Ok(StreamEntry { send })
+    fn acquire(&mut self) -> Option<StreamEntry> {
+        self.pool.pop()
     }
 
     fn release(&mut self, stream: StreamEntry) {
-        self.pool.push(stream);
+        if self.pool.len() < self.max_size {
+            self.pool.push(stream);
+        }
+    }
+}
+
+impl StreamEntry {
+    fn new(send: SendStream) -> Self {
+        let id = send.id();
+        Self { id, send }
+    }
+}
+
+fn spawn_recv_loop(mut recv: RecvStream, inbound_tx: mpsc::Sender<Bytes>) {
+    tokio::spawn(async move {
+        loop {
+            let frame_len = match recv.read_u32().await {
+                Ok(len) => len as usize,
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                        debug!(error = %e, "QUIC 流读取长度失败");
+                    }
+                    break;
+                }
+            };
+
+            let mut payload = vec![0u8; frame_len];
+            match recv.read_exact(&mut payload).await {
+                Ok(()) => {}
+                Err(quinn::ReadExactError::FinishedEarly(_)) => break,
+                Err(quinn::ReadExactError::ReadError(e)) => {
+                    debug!(error = %e, "QUIC 流读取载荷失败");
+                    break;
+                }
+            }
+
+            if inbound_tx.send(Bytes::from(payload)).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+async fn return_send_stream(pool: &Arc<Mutex<StreamPool>>, stream: StreamEntry) {
+    let mut guard = pool.lock().await;
+    guard.release(stream);
+}
+
+async fn acquire_send_stream(
+    conn: &Connection,
+    pool: &Arc<Mutex<StreamPool>>,
+    inbound_tx: &mpsc::Sender<Bytes>,
+    force_new: bool,
+) -> std::io::Result<StreamEntry> {
+    if !force_new {
+        let mut guard = pool.lock().await;
+        if let Some(stream) = guard.acquire() {
+            return Ok(stream);
+        }
+    }
+
+    let (send, recv) = conn.open_bi().await.map_err(map_connection_error)?;
+    spawn_recv_loop(recv, inbound_tx.clone());
+    Ok(StreamEntry::new(send))
+}
+
+async fn write_packet_on_stream(stream: &mut SendStream, payload: &Bytes) -> std::io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "payload too large"))?;
+    stream.write_u32(len).await?;
+    stream.write_all(payload).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn send_with_retry(
+    conn: &Connection,
+    pool: &Arc<Mutex<StreamPool>>,
+    inbound_tx: &mpsc::Sender<Bytes>,
+    payload: &Bytes,
+) -> std::io::Result<()> {
+    let mut stream = acquire_send_stream(conn, pool, inbound_tx, false).await?;
+    match write_packet_on_stream(&mut stream.send, payload).await {
+        Ok(()) => {
+            return_send_stream(pool, stream).await;
+            Ok(())
+        }
+        Err(first_err) => {
+            debug!(stream_id = ?stream.id, error = %first_err, "QUIC 流写入失败，丢弃流并重试");
+            drop(stream);
+            let mut retry_stream = acquire_send_stream(conn, pool, inbound_tx, true).await?;
+            match write_packet_on_stream(&mut retry_stream.send, payload).await {
+                Ok(()) => {
+                    return_send_stream(pool, retry_stream).await;
+                    Ok(())
+                }
+                Err(retry_err) => {
+                    debug!(
+                        stream_id = ?retry_stream.id,
+                        error = %retry_err,
+                        "QUIC 流重试写入失败，丢弃流"
+                    );
+                    Err(retry_err)
+                }
+            }
+        }
     }
 }
 
@@ -195,47 +288,31 @@ impl QuicLink {
         max_pool_size: usize,
     ) -> (JoinHandle<()>, JoinHandle<()>) {
         let send_conn = self.conn.clone();
+        let stream_pool = Arc::new(Mutex::new(StreamPool::new(pool_size, max_pool_size)));
+        let send_pool = stream_pool.clone();
+        let send_inbound_tx = inbound_tx.clone();
         let send_task = tokio::spawn(async move {
-            let mut pool = StreamPool::new(send_conn.clone(), pool_size, max_pool_size);
             while let Some(packet) = outbound_rx.recv().await {
-                let mut stream = match pool.acquire().await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = packet.ack.send(Err(e));
-                        break;
-                    }
-                };
-
-                let result = async {
-                    let len = u32::try_from(packet.payload.len()).map_err(|_| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, "payload too large")
-                    })?;
-                    stream.send.write_u32(len).await?;
-                    stream.send.write_all(&packet.payload).await?;
-                    stream.send.flush().await?;
-                    Ok::<_, std::io::Error>(())
-                }
-                .await;
-
-                match result {
+                match send_with_retry(&send_conn, &send_pool, &send_inbound_tx, &packet.payload)
+                    .await
+                {
                     Ok(()) => {
-                        pool.release(stream);
                         let _ = packet.ack.send(Ok(()));
                     }
                     Err(e) => {
                         let _ = packet.ack.send(Err(e));
-                        break;
                     }
                 }
             }
         });
 
         let recv_conn = self.conn;
+        let recv_pool = stream_pool;
         let inbound_tx_clone = inbound_tx.clone();
         let recv_task = tokio::spawn(async move {
             loop {
                 let accept_result = recv_conn.accept_bi().await;
-                let (send, mut recv) = match accept_result {
+                let (send, recv) = match accept_result {
                     Ok(pair) => pair,
                     Err(quinn::ConnectionError::LocallyClosed) => break,
                     Err(err) => {
@@ -244,35 +321,8 @@ impl QuicLink {
                     }
                 };
 
-                let inbound_tx = inbound_tx_clone.clone();
-                tokio::spawn(async move {
-                    let _send = send;
-                    loop {
-                        let frame_len = match recv.read_u32().await {
-                            Ok(len) => len as usize,
-                            Err(e) => {
-                                if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                                    debug!(error = %e, "QUIC 流读取长度失败");
-                                }
-                                break;
-                            }
-                        };
-
-                        let mut payload = vec![0u8; frame_len];
-                        match recv.read_exact(&mut payload).await {
-                            Ok(()) => {}
-                            Err(quinn::ReadExactError::FinishedEarly(_)) => break,
-                            Err(quinn::ReadExactError::ReadError(e)) => {
-                                debug!(error = %e, "QUIC 流读取载荷失败");
-                                break;
-                            }
-                        }
-
-                        if inbound_tx.send(Bytes::from(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                });
+                return_send_stream(&recv_pool, StreamEntry::new(send)).await;
+                spawn_recv_loop(recv, inbound_tx_clone.clone());
             }
             drop(inbound_tx);
         });
@@ -577,5 +627,225 @@ mod tests {
             }
         }
         assert_eq!(received_count, 5);
+    }
+
+    async fn localhost_pair_or_skip() -> Option<(QuicLink, QuicLink)> {
+        match QuicLink::localhost_pair().await {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                if should_skip_quic_test(&e) {
+                    eprintln!("跳过测试：UDP 绑定权限被拒绝");
+                    None
+                } else {
+                    panic!("failed to create localhost quic pair: {}", e);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_opened_stream_is_reusable_for_reverse_send() {
+        let Some((client_link, server_link)) = localhost_pair_or_skip().await else {
+            return;
+        };
+
+        let (client_send_tx, client_send_rx) = mpsc::channel(8);
+        let (client_recv_tx, mut client_recv_rx) = mpsc::channel(8);
+        let (server_send_tx, server_send_rx) = mpsc::channel(8);
+        let (server_recv_tx, mut server_recv_rx) = mpsc::channel(8);
+
+        let _ = client_link.spawn_with_pool_size(client_send_rx, client_recv_tx, 1, 1);
+        let _ = server_link.spawn_with_pool_size(server_send_rx, server_recv_tx, 1, 1);
+
+        let (ack_tx_a, ack_rx_a) = oneshot::channel();
+        client_send_tx
+            .send(OutboundPacket {
+                payload: Bytes::from_static(b"a-to-b"),
+                ack: ack_tx_a,
+            })
+            .await
+            .expect("send failed");
+        ack_rx_a
+            .await
+            .expect("ack failed")
+            .expect("send stream failed");
+
+        let received_a = tokio::time::timeout(Duration::from_secs(2), server_recv_rx.recv())
+            .await
+            .expect("server recv timeout")
+            .expect("server recv closed");
+        assert_eq!(received_a, Bytes::from_static(b"a-to-b"));
+
+        let (ack_tx_b, ack_rx_b) = oneshot::channel();
+        server_send_tx
+            .send(OutboundPacket {
+                payload: Bytes::from_static(b"b-to-a"),
+                ack: ack_tx_b,
+            })
+            .await
+            .expect("send failed");
+        ack_rx_b
+            .await
+            .expect("ack failed")
+            .expect("reverse send failed");
+
+        let received_b = tokio::time::timeout(Duration::from_secs(2), client_recv_rx.recv())
+            .await
+            .expect("client recv timeout")
+            .expect("client recv closed");
+        assert_eq!(received_b, Bytes::from_static(b"b-to-a"));
+    }
+
+    #[tokio::test]
+    async fn locally_opened_stream_can_receive_reverse_data() {
+        let Some((client_link, server_link)) = localhost_pair_or_skip().await else {
+            return;
+        };
+
+        let (client_send_tx, client_send_rx) = mpsc::channel(8);
+        let (client_recv_tx, mut client_recv_rx) = mpsc::channel(8);
+        let (server_send_tx, server_send_rx) = mpsc::channel(8);
+        let (server_recv_tx, mut server_recv_rx) = mpsc::channel(8);
+
+        let _ = client_link.spawn_with_pool_size(client_send_rx, client_recv_tx, 1, 1);
+        let _ = server_link.spawn_with_pool_size(server_send_rx, server_recv_tx, 1, 1);
+
+        let (ack_tx_a, ack_rx_a) = oneshot::channel();
+        client_send_tx
+            .send(OutboundPacket {
+                payload: Bytes::from_static(b"hello"),
+                ack: ack_tx_a,
+            })
+            .await
+            .expect("send failed");
+        ack_rx_a
+            .await
+            .expect("ack failed")
+            .expect("send stream failed");
+
+        let received_a = tokio::time::timeout(Duration::from_secs(2), server_recv_rx.recv())
+            .await
+            .expect("server recv timeout")
+            .expect("server recv closed");
+        assert_eq!(received_a, Bytes::from_static(b"hello"));
+
+        let (ack_tx_b, ack_rx_b) = oneshot::channel();
+        server_send_tx
+            .send(OutboundPacket {
+                payload: Bytes::from_static(b"world"),
+                ack: ack_tx_b,
+            })
+            .await
+            .expect("send failed");
+        ack_rx_b
+            .await
+            .expect("ack failed")
+            .expect("reverse send failed");
+
+        let received_b = tokio::time::timeout(Duration::from_secs(2), client_recv_rx.recv())
+            .await
+            .expect("client recv timeout")
+            .expect("client recv closed");
+        assert_eq!(received_b, Bytes::from_static(b"world"));
+    }
+
+    #[tokio::test]
+    async fn accepted_stream_send_half_enters_pool() {
+        let Some((client_link, server_link)) = localhost_pair_or_skip().await else {
+            return;
+        };
+
+        let (client_send_tx, client_send_rx) = mpsc::channel(8);
+        let (client_recv_tx, mut client_recv_rx) = mpsc::channel(8);
+        let (server_send_tx, server_send_rx) = mpsc::channel(8);
+        let (server_recv_tx, mut server_recv_rx) = mpsc::channel(8);
+
+        let _ = client_link.spawn_with_pool_size(client_send_rx, client_recv_tx, 1, 1);
+        let _ = server_link.spawn_with_pool_size(server_send_rx, server_recv_tx, 1, 1);
+
+        let (ack_tx_a, ack_rx_a) = oneshot::channel();
+        client_send_tx
+            .send(OutboundPacket {
+                payload: Bytes::from_static(b"seed-stream"),
+                ack: ack_tx_a,
+            })
+            .await
+            .expect("send failed");
+        ack_rx_a
+            .await
+            .expect("ack failed")
+            .expect("send stream failed");
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_recv_rx.recv())
+            .await
+            .expect("server recv timeout")
+            .expect("server recv closed");
+
+        let (ack_tx_b, ack_rx_b) = oneshot::channel();
+        server_send_tx
+            .send(OutboundPacket {
+                payload: Bytes::from_static(b"reuse-accepted-send"),
+                ack: ack_tx_b,
+            })
+            .await
+            .expect("send failed");
+        ack_rx_b
+            .await
+            .expect("ack failed")
+            .expect("reverse send failed");
+
+        let received = tokio::time::timeout(Duration::from_secs(2), client_recv_rx.recv())
+            .await
+            .expect("client recv timeout")
+            .expect("client recv closed");
+        assert_eq!(received, Bytes::from_static(b"reuse-accepted-send"));
+    }
+
+    #[tokio::test]
+    async fn write_failure_drops_stream_and_retries_once() {
+        let Some((client_link, server_link)) = localhost_pair_or_skip().await else {
+            return;
+        };
+
+        let client_conn = client_link.conn.clone();
+        let server_conn = server_link.conn.clone();
+        let pool = Arc::new(Mutex::new(StreamPool::new(1, 1)));
+        let (inbound_tx, mut inbound_rx) = mpsc::channel(8);
+
+        let (bad_send, _bad_recv) = client_conn.open_bi().await.expect("open bad stream failed");
+        let mut bad_entry = StreamEntry::new(bad_send);
+        let _ = bad_entry.send.reset(quinn::VarInt::from_u32(1));
+        return_send_stream(&pool, bad_entry).await;
+
+        let payload = Bytes::from_static(b"retry-payload");
+        send_with_retry(&client_conn, &pool, &inbound_tx, &payload)
+            .await
+            .expect("retry send should succeed");
+
+        let mut received = None;
+        for _ in 0..4 {
+            let accept = tokio::time::timeout(Duration::from_secs(2), server_conn.accept_bi())
+                .await
+                .expect("accept timeout")
+                .expect("accept failed");
+            let (_send, mut recv) = accept;
+
+            let Ok(len) = recv.read_u32().await else {
+                continue;
+            };
+            let mut buf = vec![0u8; len as usize];
+            if recv.read_exact(&mut buf).await.is_ok() {
+                received = Some(buf);
+                break;
+            }
+        }
+
+        assert_eq!(received, Some(payload.to_vec()));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), inbound_rx.recv())
+                .await
+                .is_err()
+        );
     }
 }
