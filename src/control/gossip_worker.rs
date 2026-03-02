@@ -200,6 +200,7 @@ impl GossipWorker {
                 }
                 UpdateResult::IgnoredStale => stats.ignored += 1,
                 UpdateResult::RejectedInvalidSignature => stats.rejected += 1,
+                UpdateResult::RejectedDuplicateVirtualIp => stats.duplicate += 1,
             }
         }
         stats
@@ -407,7 +408,24 @@ pub fn spawn_session_loop(
                                 ts_ms = record.ts_ms,
                                 "收到节点记录消息"
                             );
-                            worker.peers.upsert_record(record, now_ms);
+                            match worker.peers.upsert_record(record.clone(), now_ms) {
+                                UpdateResult::RejectedInvalidSignature => {
+                                    warn!(
+                                        node_id = %record.node_id,
+                                        %record_hostname,
+                                        "收到无效签名 NodeRecord，已拒绝"
+                                    );
+                                }
+                                UpdateResult::RejectedDuplicateVirtualIp => {
+                                    warn!(
+                                        node_id = %record.node_id,
+                                        %record_hostname,
+                                        virtual_ip = %record.virtual_ip,
+                                        "收到 virtual_ip 冲突 NodeRecord，已拒绝"
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
                         WireMessage::EndpointReport {
                             node_id: report_node_id,
@@ -683,7 +701,20 @@ pub async fn establish_tcp_fallback(
             }
 
             let now_ms_val = now_ms();
-            worker.peers.upsert_record(record, now_ms_val);
+            let upsert = worker.peers.upsert_record(record.clone(), now_ms_val);
+            if matches!(upsert, UpdateResult::RejectedInvalidSignature) {
+                warn!(%node_id, %peer_addr, "TCP fallback NodeRecord 验签失败");
+                return false;
+            }
+            if matches!(upsert, UpdateResult::RejectedDuplicateVirtualIp) {
+                warn!(
+                    %node_id,
+                    %peer_addr,
+                    virtual_ip = %record.virtual_ip,
+                    "TCP fallback NodeRecord virtual_ip 冲突，拒绝会话"
+                );
+                return false;
+            }
 
             let (data_tx, _data_rx) = mpsc::channel(1024);
             let session_id = worker.sessions.insert(
@@ -832,6 +863,35 @@ mod tests {
                 .resolve_dst(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 3)))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn gossip_push_counts_duplicate_virtual_ip() {
+        let peers = Arc::new(PeerManager::new());
+        let sessions = Arc::new(SessionManager::new(NodeId([0; 32])));
+        let local = local_record(0, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)));
+        let existing = record(5, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 6)), 1, 1);
+        let existing_node_id = existing.node_id;
+        let _ = peers.upsert_record(existing, 1);
+
+        let worker = GossipWorker::new(
+            peers.clone(),
+            sessions,
+            local,
+            local_signing_key(0),
+            GossipConfig::default(),
+        );
+        let push = GossipPush {
+            records: vec![record(6, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 6)), 1, 1)],
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let stats = worker.apply_push(push, 2, tx);
+        assert_eq!(stats.duplicate, 1);
+
+        let route = peers
+            .resolve_dst(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 6)))
+            .unwrap();
+        assert_eq!(route.node_id, existing_node_id);
     }
 
     #[test]

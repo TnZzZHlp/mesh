@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
 use dashmap::DashMap;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::proto::gossip::{GossipDigest, GossipPush, records_to_digests};
 use crate::proto::node_record::{Endpoint, NodeId, NodeRecord};
@@ -45,6 +45,7 @@ pub enum UpdateResult {
     Updated,
     IgnoredStale,
     RejectedInvalidSignature,
+    RejectedDuplicateVirtualIp,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +67,7 @@ pub struct GossipApplyStats {
     pub updated: usize,
     pub ignored: usize,
     pub rejected: usize,
+    pub duplicate: usize,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -123,6 +125,20 @@ impl PeerManager {
                     return UpdateResult::IgnoredStale;
                 }
 
+                let old_ip = existing.node_record.virtual_ip;
+                if old_ip != record.virtual_ip
+                    && let Some(owner) =
+                        self.duplicate_virtual_ip_owner(record.virtual_ip, record.node_id)
+                {
+                    warn!(
+                        virtual_ip = %record.virtual_ip,
+                        existing_node_id = %owner,
+                        incoming_node_id = %record.node_id,
+                        "虚拟 IP 冲突，拒绝更新节点记录"
+                    );
+                    return UpdateResult::RejectedDuplicateVirtualIp;
+                }
+
                 let hostname = record.hostname.as_deref().unwrap_or("-");
                 let endpoints: Vec<_> = record
                     .endpoints
@@ -131,7 +147,6 @@ impl PeerManager {
                     .collect();
                 info!(node_id = %record.node_id, hostname, endpoints = ?endpoints, "节点记录已更新");
 
-                let old_ip = existing.node_record.virtual_ip;
                 existing.node_record = record.clone();
                 existing.last_seen_ms = now_ms;
                 existing.health = PeerHealth::Alive;
@@ -144,6 +159,18 @@ impl PeerManager {
                 UpdateResult::Updated
             }
             None => {
+                if let Some(owner) =
+                    self.duplicate_virtual_ip_owner(record.virtual_ip, record.node_id)
+                {
+                    warn!(
+                        virtual_ip = %record.virtual_ip,
+                        existing_node_id = %owner,
+                        incoming_node_id = %record.node_id,
+                        "虚拟 IP 冲突，拒绝插入节点记录"
+                    );
+                    return UpdateResult::RejectedDuplicateVirtualIp;
+                }
+
                 let hostname = record.hostname.as_deref().unwrap_or("-");
                 let endpoints: Vec<_> = record
                     .endpoints
@@ -169,6 +196,21 @@ impl PeerManager {
         }
     }
 
+    fn duplicate_virtual_ip_owner(
+        &self,
+        virtual_ip: IpAddr,
+        incoming_node_id: NodeId,
+    ) -> Option<NodeId> {
+        self.by_virtual_ip.get(&virtual_ip).and_then(|owner| {
+            let owner = *owner;
+            if owner != incoming_node_id {
+                Some(owner)
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn apply_gossip_push(&self, push: GossipPush, now_ms: u64) -> GossipApplyStats {
         let mut stats = GossipApplyStats::default();
         for record in push.records {
@@ -177,6 +219,7 @@ impl PeerManager {
                 UpdateResult::Updated => stats.updated += 1,
                 UpdateResult::IgnoredStale => stats.ignored += 1,
                 UpdateResult::RejectedInvalidSignature => stats.rejected += 1,
+                UpdateResult::RejectedDuplicateVirtualIp => stats.duplicate += 1,
             }
         }
         stats
@@ -586,6 +629,64 @@ mod tests {
         let stale = record(2, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 3)), 2, 19);
         assert_eq!(manager.upsert_record(old, 10), UpdateResult::Inserted);
         assert_eq!(manager.upsert_record(stale, 11), UpdateResult::IgnoredStale);
+    }
+
+    #[test]
+    fn reject_duplicate_virtual_ip_on_insert() {
+        let manager = PeerManager::new();
+        let first = record(13, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 20)), 1, 1);
+        let second = record(14, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 20)), 1, 1);
+        assert_eq!(
+            manager.upsert_record(first.clone(), 10),
+            UpdateResult::Inserted
+        );
+        assert_eq!(
+            manager.upsert_record(second, 11),
+            UpdateResult::RejectedDuplicateVirtualIp
+        );
+
+        let route = manager
+            .resolve_dst(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 20)))
+            .unwrap();
+        assert_eq!(route.node_id, first.node_id);
+    }
+
+    #[test]
+    fn reject_change_ip_to_existing_owner() {
+        let manager = PeerManager::new();
+        let node_a_ip = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 21));
+        let node_b_ip = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 22));
+        let node_a = record(15, node_a_ip, 1, 1);
+        let node_b = record(16, node_b_ip, 1, 1);
+        assert_eq!(
+            manager.upsert_record(node_a.clone(), 10),
+            UpdateResult::Inserted
+        );
+        assert_eq!(
+            manager.upsert_record(node_b.clone(), 11),
+            UpdateResult::Inserted
+        );
+
+        let node_a_conflict = record(15, node_b_ip, 2, 2);
+        assert_eq!(
+            manager.upsert_record(node_a_conflict, 12),
+            UpdateResult::RejectedDuplicateVirtualIp
+        );
+
+        let route_a = manager.resolve_dst(node_a_ip).unwrap();
+        let route_b = manager.resolve_dst(node_b_ip).unwrap();
+        assert_eq!(route_a.node_id, node_a.node_id);
+        assert_eq!(route_b.node_id, node_b.node_id);
+    }
+
+    #[test]
+    fn allow_same_node_update_same_ip() {
+        let manager = PeerManager::new();
+        let vip = IpAddr::V4(Ipv4Addr::new(10, 10, 0, 23));
+        let old = record(17, vip, 1, 1);
+        let newer = record(17, vip, 1, 2);
+        assert_eq!(manager.upsert_record(old, 10), UpdateResult::Inserted);
+        assert_eq!(manager.upsert_record(newer, 11), UpdateResult::Updated);
     }
 
     #[test]

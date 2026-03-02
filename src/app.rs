@@ -589,6 +589,16 @@ async fn handle_incoming_link(
                 warn!(%node_id, %hostname, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
                 return;
             }
+            if matches!(result, UpdateResult::RejectedDuplicateVirtualIp) {
+                warn!(
+                    %node_id,
+                    %hostname,
+                    virtual_ip = %record.virtual_ip,
+                    %remote_addr,
+                    "远端 NodeRecord virtual_ip 冲突，拒绝注册会话"
+                );
+                return;
+            }
 
             if matches!(result, UpdateResult::Inserted) {
                 info!(%node_id, %hostname, "发现新节点，广播到网络");
@@ -676,6 +686,16 @@ async fn handle_incoming_tcp_stream(
 
             if matches!(result, UpdateResult::RejectedInvalidSignature) {
                 warn!(%node_id, %hostname, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册 TCP 会话");
+                return;
+            }
+            if matches!(result, UpdateResult::RejectedDuplicateVirtualIp) {
+                warn!(
+                    %node_id,
+                    %hostname,
+                    virtual_ip = %record.virtual_ip,
+                    %remote_addr,
+                    "远端 NodeRecord virtual_ip 冲突，拒绝注册 TCP 会话"
+                );
                 return;
             }
 
@@ -782,6 +802,16 @@ async fn connect_to_peer(
                 warn!(%node_id, %hostname, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册会话");
                 return Ok(());
             }
+            if matches!(result, UpdateResult::RejectedDuplicateVirtualIp) {
+                warn!(
+                    %node_id,
+                    %hostname,
+                    virtual_ip = %record.virtual_ip,
+                    %remote_addr,
+                    "远端 NodeRecord virtual_ip 冲突，拒绝注册会话"
+                );
+                return Ok(());
+            }
 
             worker
                 .peers
@@ -877,6 +907,16 @@ async fn connect_to_peer_tcp(
 
             if matches!(result, UpdateResult::RejectedInvalidSignature) {
                 warn!(%node_id, %hostname, %peer_addr, "远端 NodeRecord 验签失败，拒绝注册 TCP 会话");
+                return Ok(());
+            }
+            if matches!(result, UpdateResult::RejectedDuplicateVirtualIp) {
+                warn!(
+                    %node_id,
+                    %hostname,
+                    virtual_ip = %record.virtual_ip,
+                    %peer_addr,
+                    "远端 NodeRecord virtual_ip 冲突，拒绝注册 TCP 会话"
+                );
                 return Ok(());
             }
 
