@@ -799,6 +799,7 @@ mod tests {
                 addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 1000)),
                 transport: TransportKind::Quic,
             }],
+            vec![],
             epoch,
             ts_ms,
             0,
@@ -809,7 +810,7 @@ mod tests {
     }
 
     fn local_record(seed: u8, vip: IpAddr) -> NodeRecord {
-        let mut r = NodeRecord::new(vip, vec![], 1, 1, 0, None);
+        let mut r = NodeRecord::new(vip, vec![], vec![], 1, 1, 0, None);
         r.sign(&SigningKey::from_bytes(&[seed; 32])).unwrap();
         r
     }

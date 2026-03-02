@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::proto::gossip::{GossipDigest, GossipPull, GossipPush, GossipSync};
-use crate::proto::node_record::{NodeId, NodeRecord};
+use crate::proto::node_record::{AdvertisedRoute, NodeId, NodeRecord};
 use crate::relay::RelayMessage;
 
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -11,6 +11,7 @@ pub struct NodeRecordWire {
     pub pubkey: [u8; 32],
     pub virtual_ip: WireIpAddr,
     pub endpoints: Vec<WireEndpoint>,
+    pub advertise_routes: Vec<WireRoutePrefix>,
     pub epoch: u64,
     pub ts_ms: u64,
     pub features: u32,
@@ -23,6 +24,12 @@ pub struct WireEndpoint {
     pub ip: WireIpAddr,
     pub port: u16,
     pub transport: u8,
+}
+
+#[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct WireRoutePrefix {
+    pub ip: WireIpAddr,
+    pub prefix_len: u8,
 }
 
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -165,6 +172,11 @@ impl From<&NodeRecord> for NodeRecordWire {
             pubkey: value.pubkey,
             virtual_ip: WireIpAddr::from(value.virtual_ip),
             endpoints: value.endpoints.iter().map(WireEndpoint::from).collect(),
+            advertise_routes: value
+                .advertise_routes
+                .iter()
+                .map(WireRoutePrefix::from)
+                .collect(),
             epoch: value.epoch,
             ts_ms: value.ts_ms,
             features: value.features,
@@ -185,12 +197,34 @@ impl From<NodeRecordWire> for NodeRecord {
                 .into_iter()
                 .map(crate::proto::node_record::Endpoint::from)
                 .collect(),
+            advertise_routes: value
+                .advertise_routes
+                .into_iter()
+                .filter_map(|prefix| AdvertisedRoute::try_from(prefix).ok())
+                .collect(),
             epoch: value.epoch,
             ts_ms: value.ts_ms,
             features: value.features,
             hostname: value.hostname,
             sig: value.sig,
         }
+    }
+}
+
+impl From<&AdvertisedRoute> for WireRoutePrefix {
+    fn from(value: &AdvertisedRoute) -> Self {
+        Self {
+            ip: WireIpAddr::from(value.network),
+            prefix_len: value.prefix_len,
+        }
+    }
+}
+
+impl TryFrom<WireRoutePrefix> for AdvertisedRoute {
+    type Error = anyhow::Error;
+
+    fn try_from(value: WireRoutePrefix) -> Result<Self, Self::Error> {
+        AdvertisedRoute::new(value.ip.into(), value.prefix_len)
     }
 }
 
@@ -327,6 +361,11 @@ mod tests {
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 4444),
                 transport: TransportKind::Quic,
             }],
+            advertise_routes: vec![
+                AdvertisedRoute::new(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 0)), 24).unwrap(),
+                AdvertisedRoute::new(IpAddr::V6(Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 0)), 64)
+                    .unwrap(),
+            ],
             epoch: 1,
             ts_ms: 1000,
             features: 0,
@@ -403,6 +442,7 @@ mod tests {
             assert_eq!(recovered.pubkey, record.pubkey);
             assert_eq!(recovered.virtual_ip, record.virtual_ip);
             assert_eq!(recovered.endpoints.len(), record.endpoints.len());
+            assert_eq!(recovered.advertise_routes, record.advertise_routes);
             assert_eq!(recovered.epoch, record.epoch);
             assert_eq!(recovered.ts_ms, record.ts_ms);
             assert_eq!(recovered.features, record.features);

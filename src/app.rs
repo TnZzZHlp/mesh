@@ -27,7 +27,7 @@ use crate::control::socket::{self, print_endpoint_report_table, print_peers_tabl
 use crate::core::router::Router;
 use crate::nat::collect_private_addrs;
 use crate::proto::gossip::GossipPush;
-use crate::proto::node_record::{Endpoint, NodeId, NodeRecord, TransportKind};
+use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord, TransportKind};
 use crate::proto::wire::{GossipPushWire, NodeRecordWire, WireEndpoint, WireMessage};
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::{QuicAcceptError, QuicEndpoint};
@@ -84,6 +84,9 @@ pub struct DaemonArgs {
 
     #[arg(long)]
     pub advertise_addr: Option<SocketAddr>,
+
+    #[arg(long)]
+    pub advertise_routes: Option<String>,
 
     #[arg(long)]
     pub hostname: Option<String>,
@@ -192,9 +195,18 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         .as_millis() as u64;
 
     let hostname = args.hostname.clone().or_else(get_hostname);
+    let advertise_routes =
+        parse_advertise_routes(args.advertise_routes.as_deref(), IpAddr::V4(args.ipv4))?;
 
-    let mut local_record =
-        NodeRecord::new(IpAddr::V4(args.ipv4), endpoints, 0, now_ms, 0, hostname);
+    let mut local_record = NodeRecord::new(
+        IpAddr::V4(args.ipv4),
+        endpoints,
+        advertise_routes,
+        0,
+        now_ms,
+        0,
+        hostname,
+    );
     local_record.sign(&signing_key)?;
 
     let peer_manager = Arc::new(PeerManager::new());
@@ -402,6 +414,46 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_advertise_routes(
+    raw: Option<&str>,
+    local_virtual_ip: IpAddr,
+) -> Result<Vec<AdvertisedRoute>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+
+    let mut routes = Vec::new();
+    for fragment in raw.split(',') {
+        let fragment = fragment.trim();
+        if fragment.is_empty() {
+            continue;
+        }
+
+        let (ip, prefix_len) = fragment
+            .split_once('/')
+            .with_context(|| format!("invalid CIDR '{fragment}': expected <ip>/<prefix>"))?;
+        let ip: IpAddr = ip
+            .parse()
+            .with_context(|| format!("invalid CIDR '{fragment}': invalid IP"))?;
+        let prefix_len: u8 = prefix_len
+            .parse()
+            .with_context(|| format!("invalid CIDR '{fragment}': invalid prefix length"))?;
+        let route = AdvertisedRoute::new(ip, prefix_len)
+            .with_context(|| format!("invalid CIDR '{fragment}'"))?;
+        if route.is_host_route_for(local_virtual_ip) {
+            anyhow::bail!(
+                "advertise-routes cannot include local virtual ip host route: {}",
+                route
+            );
+        }
+        routes.push(route);
+    }
+
+    routes.sort_by(AdvertisedRoute::stable_cmp);
+    routes.dedup();
+    Ok(routes)
 }
 
 #[cfg(target_os = "freebsd")]
@@ -1081,7 +1133,7 @@ async fn send_endpoint_report(
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
 
@@ -1121,5 +1173,42 @@ mod tests {
         assert!(!is_recoverable_tcp_accept_error(
             std::io::ErrorKind::PermissionDenied
         ));
+    }
+
+    #[test]
+    fn parse_advertise_routes_parses_and_dedups() {
+        let routes = parse_advertise_routes(
+            Some("192.168.2.1/24,192.168.2.0/24,fd00::/64"),
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+        )
+        .unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            routes[0],
+            AdvertisedRoute::new(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 0)), 24).unwrap()
+        );
+        assert_eq!(
+            routes[1],
+            AdvertisedRoute::new(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0)), 64)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn parse_advertise_routes_rejects_local_host_route() {
+        let err = parse_advertise_routes(
+            Some("10.10.0.1/32"),
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("local virtual ip host route"));
+    }
+
+    #[test]
+    fn parse_advertise_routes_rejects_invalid_cidr() {
+        let err =
+            parse_advertise_routes(Some("192.168.2.0"), IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)))
+                .unwrap_err();
+        assert!(err.to_string().contains("invalid CIDR"));
     }
 }

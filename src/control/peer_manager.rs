@@ -1,13 +1,14 @@
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 use dashmap::DashMap;
 use tracing::{info, warn};
 
 use crate::proto::gossip::{GossipDigest, GossipPush, records_to_digests};
-use crate::proto::node_record::{Endpoint, NodeId, NodeRecord};
+use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord};
 use crate::transport::link_state::{LinkEvent, LinkPath, LinkState, Transition};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +26,7 @@ pub struct PeerState {
     pub path_state: LinkState,
     pub last_seen_ms: u64,
     pub health: PeerHealth,
+    pub join_order: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,7 +104,15 @@ pub struct EndpointReportSnapshot {
 pub struct PeerManager {
     by_node: DashMap<NodeId, PeerState>,
     by_virtual_ip: DashMap<IpAddr, NodeId>,
+    advertised_routes: RwLock<Vec<AdvertisedRouteOwner>>,
+    next_join_order: AtomicU64,
     local_node_id: OnceLock<NodeId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AdvertisedRouteOwner {
+    route: AdvertisedRoute,
+    node_id: NodeId,
 }
 
 impl PeerManager {
@@ -156,6 +166,7 @@ impl PeerManager {
                     self.by_virtual_ip.remove(&old_ip);
                 }
                 self.by_virtual_ip.insert(record.virtual_ip, record.node_id);
+                self.rebuild_advertised_route_table();
                 UpdateResult::Updated
             }
             None => {
@@ -180,6 +191,7 @@ impl PeerManager {
                 info!(node_id = %record.node_id, hostname, endpoints = ?endpoints, "发现新节点");
 
                 let node_id = record.node_id;
+                let join_order = self.next_join_order.fetch_add(1, Ordering::Relaxed);
                 self.by_virtual_ip.insert(record.virtual_ip, node_id);
                 self.by_node.insert(node_id, {
                     PeerState {
@@ -189,8 +201,10 @@ impl PeerManager {
                         path_state: LinkState::new(),
                         last_seen_ms: now_ms,
                         health: PeerHealth::Alive,
+                        join_order,
                     }
                 });
+                self.rebuild_advertised_route_table();
                 UpdateResult::Inserted
             }
         }
@@ -211,6 +225,47 @@ impl PeerManager {
         })
     }
 
+    fn rebuild_advertised_route_table(&self) {
+        let mut nodes: Vec<(u64, NodeId, Vec<AdvertisedRoute>)> = self
+            .by_node
+            .iter()
+            .map(|entry| {
+                let node_id = *entry.key();
+                let state = entry.value();
+                (
+                    state.join_order,
+                    node_id,
+                    state.node_record.advertise_routes.clone(),
+                )
+            })
+            .collect();
+        nodes.sort_by_key(|entry| entry.0);
+
+        let mut accepted = Vec::new();
+        for (_join_order, node_id, routes) in nodes {
+            for route in routes {
+                if let Some(existing) = accepted
+                    .iter()
+                    .find(|existing: &&AdvertisedRouteOwner| existing.route.overlaps(&route))
+                {
+                    warn!(
+                        owner_node_id = %existing.node_id,
+                        rejected_node_id = %node_id,
+                        owner_route = %existing.route,
+                        rejected_route = %route,
+                        "广播路由冲突，按先到先得跳过后到路由"
+                    );
+                    continue;
+                }
+                accepted.push(AdvertisedRouteOwner { route, node_id });
+            }
+        }
+
+        if let Ok(mut table) = self.advertised_routes.write() {
+            *table = accepted;
+        }
+    }
+
     pub fn apply_gossip_push(&self, push: GossipPush, now_ms: u64) -> GossipApplyStats {
         let mut stats = GossipApplyStats::default();
         for record in push.records {
@@ -225,32 +280,27 @@ impl PeerManager {
         stats
     }
 
-    pub fn resolve_dst(&self, virtual_ip: IpAddr) -> Option<RouteDecision> {
-        let node_id = *self.by_virtual_ip.get(&virtual_ip)?;
-        let state = self.by_node.get(&node_id)?;
-        let mut rendered = Vec::new();
-        for addr in Self::merge_endpoint_candidates(&state, u64::MAX, u64::MAX) {
-            rendered.push(Endpoint::new_quic(addr));
-        }
-
-        if rendered.is_empty() {
-            rendered = state.node_record.endpoints.clone();
-        }
-
-        Some(RouteDecision {
-            node_id,
-            path: state.path_state.active_path(),
-            endpoints: rendered,
-        })
+    pub fn resolve_dst(&self, dst_ip: IpAddr) -> Option<RouteDecision> {
+        let node_id = self.resolve_node_for_destination(dst_ip)?;
+        self.route_for_node(node_id, u64::MAX, u64::MAX)
     }
 
     pub fn resolve_dst_with_endpoint_ttl(
         &self,
-        virtual_ip: IpAddr,
+        dst_ip: IpAddr,
         now_ms: u64,
         max_age_ms: u64,
     ) -> Option<RouteDecision> {
-        let node_id = *self.by_virtual_ip.get(&virtual_ip)?;
+        let node_id = self.resolve_node_for_destination(dst_ip)?;
+        self.route_for_node(node_id, now_ms, max_age_ms)
+    }
+
+    fn route_for_node(
+        &self,
+        node_id: NodeId,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Option<RouteDecision> {
         let state = self.by_node.get(&node_id)?;
         let mut rendered: Vec<Endpoint> =
             Self::merge_endpoint_candidates(&state, now_ms, max_age_ms)
@@ -267,6 +317,21 @@ impl PeerManager {
             path: state.path_state.active_path(),
             endpoints: rendered,
         })
+    }
+
+    fn resolve_node_for_destination(&self, dst_ip: IpAddr) -> Option<NodeId> {
+        if let Some(node_id) = self.by_virtual_ip.get(&dst_ip) {
+            return Some(*node_id);
+        }
+        self.resolve_advertised_route_owner(dst_ip)
+    }
+
+    fn resolve_advertised_route_owner(&self, dst_ip: IpAddr) -> Option<NodeId> {
+        let table = self.advertised_routes.read().ok()?;
+        table
+            .iter()
+            .find(|entry| entry.route.contains(dst_ip))
+            .map(|entry| entry.node_id)
     }
 
     pub fn report_link_event(
@@ -586,7 +651,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
-    use crate::proto::node_record::TransportKind;
+    use crate::proto::node_record::{AdvertisedRoute, TransportKind};
 
     fn signing_key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
@@ -600,8 +665,27 @@ mod tests {
                 addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 3000)),
                 transport: TransportKind::Quic,
             }],
+            vec![],
             epoch,
             ts_ms,
+            0,
+            None,
+        );
+        record.sign(&key).unwrap();
+        record
+    }
+
+    fn record_with_routes(seed: u8, vip: IpAddr, routes: Vec<AdvertisedRoute>) -> NodeRecord {
+        let key = signing_key(seed);
+        let mut record = NodeRecord::new(
+            vip,
+            vec![Endpoint {
+                addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 3000)),
+                transport: TransportKind::Quic,
+            }],
+            routes,
+            1,
+            1,
             0,
             None,
         );
@@ -715,6 +799,7 @@ mod tests {
                 addr: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 3000, 0, 0)),
                 transport: TransportKind::Quic,
             }],
+            vec![],
             1,
             1,
             0,
@@ -728,6 +813,90 @@ mod tests {
             .resolve_dst(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)))
             .unwrap();
         assert_eq!(route.node_id, node_id);
+    }
+
+    #[test]
+    fn resolve_destination_from_advertised_route() {
+        let manager = PeerManager::new();
+        let record = record_with_routes(
+            30,
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 30)),
+            vec![AdvertisedRoute::new(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 0)), 24).unwrap()],
+        );
+        let node_id = record.node_id;
+        assert_eq!(manager.upsert_record(record, 1), UpdateResult::Inserted);
+
+        let decision = manager
+            .resolve_dst(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 9)))
+            .unwrap();
+        assert_eq!(decision.node_id, node_id);
+    }
+
+    #[test]
+    fn resolve_destination_prefers_virtual_ip_over_advertised_route() {
+        let manager = PeerManager::new();
+        let with_advertised = record_with_routes(
+            31,
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 31)),
+            vec![AdvertisedRoute::new(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 0)), 16).unwrap()],
+        );
+        let exact = record(32, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 32)), 1, 1);
+        let exact_node_id = exact.node_id;
+
+        assert_eq!(
+            manager.upsert_record(with_advertised, 1),
+            UpdateResult::Inserted
+        );
+        assert_eq!(manager.upsert_record(exact, 2), UpdateResult::Inserted);
+
+        let decision = manager
+            .resolve_dst(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 32)))
+            .unwrap();
+        assert_eq!(decision.node_id, exact_node_id);
+    }
+
+    #[test]
+    fn overlapping_advertised_routes_keep_first_inserted_owner() {
+        let manager = PeerManager::new();
+        let first = record_with_routes(
+            33,
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 33)),
+            vec![AdvertisedRoute::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 16).unwrap()],
+        );
+        let first_node_id = first.node_id;
+        let second = record_with_routes(
+            34,
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 34)),
+            vec![AdvertisedRoute::new(IpAddr::V4(Ipv4Addr::new(172, 16, 10, 0)), 24).unwrap()],
+        );
+
+        assert_eq!(manager.upsert_record(first, 1), UpdateResult::Inserted);
+        assert_eq!(manager.upsert_record(second, 2), UpdateResult::Inserted);
+
+        let decision = manager
+            .resolve_dst(IpAddr::V4(Ipv4Addr::new(172, 16, 10, 1)))
+            .unwrap();
+        assert_eq!(decision.node_id, first_node_id);
+    }
+
+    #[test]
+    fn resolve_ipv6_destination_from_advertised_route() {
+        let manager = PeerManager::new();
+        let record = record_with_routes(
+            35,
+            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 35)),
+            vec![
+                AdvertisedRoute::new(IpAddr::V6(Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 0)), 64)
+                    .unwrap(),
+            ],
+        );
+        let node_id = record.node_id;
+        assert_eq!(manager.upsert_record(record, 1), UpdateResult::Inserted);
+
+        let decision = manager
+            .resolve_dst(IpAddr::V6(Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 8)))
+            .unwrap();
+        assert_eq!(decision.node_id, node_id);
     }
 
     #[test]
@@ -751,6 +920,7 @@ mod tests {
         let key = signing_key(5);
         let mut r = NodeRecord::new(
             IpAddr::V4(Ipv4Addr::new(10, 10, 0, 9)),
+            vec![],
             vec![],
             1,
             1,
@@ -857,6 +1027,7 @@ mod tests {
                     transport: TransportKind::Quic,
                 },
             ],
+            vec![],
             1,
             1,
             0,
