@@ -64,7 +64,8 @@ async fn handle_client(mut stream: UnixStream, peer_manager: Arc<PeerManager>) -
     }
 
     let request: ControlRequest =
-        rkyv::from_bytes::<ControlRequest, rkyv::rancor::Error>(&buf[..n]).context("failed to deserialize control request")?;
+        rkyv::from_bytes::<ControlRequest, rkyv::rancor::Error>(&buf[..n])
+            .context("failed to deserialize control request")?;
 
     let response = match request {
         ControlRequest::ListPeers => {
@@ -77,8 +78,8 @@ async fn handle_client(mut stream: UnixStream, peer_manager: Arc<PeerManager>) -
         }
     };
 
-    let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&response)
-        .context("failed to serialize response")?;
+    let encoded =
+        rkyv::to_bytes::<rkyv::rancor::Error>(&response).context("failed to serialize response")?;
     stream
         .write_all(&encoded)
         .await
@@ -111,7 +112,8 @@ pub async fn list_peers_client(socket_path: &Path) -> Result<Vec<PeerInfo>> {
     }
 
     let response: ControlResponse =
-        rkyv::from_bytes::<ControlResponse, rkyv::rancor::Error>(&buf[..n]).context("failed to deserialize response")?;
+        rkyv::from_bytes::<ControlResponse, rkyv::rancor::Error>(&buf[..n])
+            .context("failed to deserialize response")?;
 
     match response {
         ControlResponse::PeersList(peers) => Ok(peers),
@@ -146,7 +148,8 @@ pub async fn report_endpoint_client(socket_path: &Path) -> Result<EndpointReport
     }
 
     let response: ControlResponse =
-        rkyv::from_bytes::<ControlResponse, rkyv::rancor::Error>(&buf[..n]).context("failed to deserialize response")?;
+        rkyv::from_bytes::<ControlResponse, rkyv::rancor::Error>(&buf[..n])
+            .context("failed to deserialize response")?;
 
     match response {
         ControlResponse::EndpointReport(report) => Ok(report),

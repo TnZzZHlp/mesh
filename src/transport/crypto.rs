@@ -4,10 +4,10 @@ use std::sync::Once;
 
 use anyhow::{Context, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const ALPN_MESH: &[u8] = b"mesh/1";
@@ -26,9 +26,10 @@ fn ensure_crypto_provider() {
 
 fn load_embedded_identity() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let mut cert_reader = BufReader::new(EMBEDDED_CERT_PEM);
-    let cert_chain: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut cert_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .context("failed to parse embedded certificate chain")?;
+    let cert_chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_reader_iter(&mut cert_reader)
+            .collect::<Result<Vec<_>, _>>()
+            .context("failed to parse embedded certificate chain")?;
 
     if cert_chain.is_empty() {
         anyhow::bail!("embedded certificate chain is empty");

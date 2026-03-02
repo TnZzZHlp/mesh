@@ -1,8 +1,10 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::process::Command;
 
 use anyhow::{Context, Result};
+#[cfg(target_os = "freebsd")]
+use tun::AbstractDevice;
 
 pub struct TunQueue {
     inner: tun::AsyncDevice,
@@ -15,6 +17,7 @@ pub struct Ipv6Config {
 }
 
 impl TunQueue {
+    #[cfg(target_os = "linux")]
     pub fn open(
         name: &str,
         ipv4: Ipv4Addr,
@@ -32,21 +35,86 @@ impl TunQueue {
             .mtu(mtu)
             .up();
 
-        #[cfg(target_os = "linux")]
         config.platform_config(|platform| {
             platform.ensure_root_privileges(true);
         });
 
         let device = tun::create_as_async(&config).context("tun::create_as_async failed")?;
 
-        #[cfg(target_os = "linux")]
         if let Some(ipv6_cfg) = ipv6 {
-            add_ipv6_address(name, ipv6_cfg)?;
+            add_ipv6_address_linux(name, ipv6_cfg)?;
         }
 
-        #[cfg(not(target_os = "linux"))]
+        Ok(Self { inner: device })
+    }
+
+    #[cfg(target_os = "freebsd")]
+    pub fn open(
+        desired_name: &str,
+        ipv4: Ipv4Addr,
+        netmask: Ipv4Addr,
+        ipv6: Option<Ipv6Config>,
+        mtu: i32,
+    ) -> Result<Self> {
+        let mtu = validate_mtu(mtu)?;
+
+        let destination = compute_destination(ipv4, netmask)?;
+
+        let mut config = tun::Configuration::default();
+        config
+            .address(ipv4)
+            .destination(destination)
+            .netmask(netmask)
+            .mtu(mtu)
+            .up();
+
+        let mut device = tun::create_as_async(&config).context("tun::create_as_async failed")?;
+
+        let original_name = device
+            .get_ref()
+            .tun_name()
+            .context("failed to get tun name")?;
+
+        if original_name != desired_name {
+            device
+                .get_mut()
+                .set_tun_name(desired_name)
+                .with_context(|| {
+                    format!("failed to rename {} to {}", original_name, desired_name)
+                })?;
+        }
+
+        if let Some(ipv6_cfg) = ipv6 {
+            add_ipv6_address_freebsd(desired_name, ipv6_cfg)?;
+        }
+
+        Ok(Self { inner: device })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    pub fn open(
+        name: &str,
+        ipv4: Ipv4Addr,
+        netmask: Ipv4Addr,
+        ipv6: Option<Ipv6Config>,
+        mtu: i32,
+    ) -> Result<Self> {
+        let mtu = validate_mtu(mtu)?;
+
+        let mut config = tun::Configuration::default();
+        config
+            .tun_name(name)
+            .address(ipv4)
+            .netmask(netmask)
+            .mtu(mtu)
+            .up();
+
+        let device = tun::create_as_async(&config).context("tun::create_as_async failed")?;
+
         if ipv6.is_some() {
-            anyhow::bail!("ipv6 address assignment is currently supported on linux only");
+            anyhow::bail!(
+                "ipv6 address assignment is currently supported on linux and freebsd only"
+            );
         }
 
         Ok(Self { inner: device })
@@ -76,7 +144,7 @@ fn validate_ipv6_prefix_len(prefix_len: u8) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn add_ipv6_address(ifname: &str, ipv6: Ipv6Config) -> Result<()> {
+fn add_ipv6_address_linux(ifname: &str, ipv6: Ipv6Config) -> Result<()> {
     validate_ipv6_prefix_len(ipv6.prefix_len)?;
     let cidr = format!("{}/{}", ipv6.addr, ipv6.prefix_len);
     let output = Command::new("ip")
@@ -88,6 +156,31 @@ fn add_ipv6_address(ifname: &str, ipv6: Ipv6Config) -> Result<()> {
         anyhow::bail!("`ip -6 addr replace` failed for {ifname}: {stderr}");
     }
     Ok(())
+}
+
+#[cfg(target_os = "freebsd")]
+fn add_ipv6_address_freebsd(ifname: &str, ipv6: Ipv6Config) -> Result<()> {
+    validate_ipv6_prefix_len(ipv6.prefix_len)?;
+    let cidr = format!("{}/{}", ipv6.addr, ipv6.prefix_len);
+    let output = Command::new("ifconfig")
+        .args([ifname, "inet6", &cidr, "alias"])
+        .output()
+        .with_context(|| format!("failed to execute `ifconfig` for interface {ifname}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        anyhow::bail!("`ifconfig inet6 alias` failed for {ifname}: {stderr}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "freebsd")]
+fn compute_destination(addr: Ipv4Addr, netmask: Ipv4Addr) -> Result<Ipv4Addr> {
+    let addr_u32: u32 = addr.into();
+    let mask_u32: u32 = netmask.into();
+    let network = addr_u32 & mask_u32;
+    let broadcast = network | (!mask_u32);
+    let dest = Ipv4Addr::from(broadcast);
+    Ok(dest)
 }
 
 pub fn summarize_packet(packet: &[u8]) -> String {
@@ -183,6 +276,24 @@ mod tests {
         assert!(summary.contains("src=::1"));
         assert!(summary.contains("dst=fd00::2"));
         assert!(summary.contains("next_header=58"));
+    }
+
+    #[test]
+    #[cfg(target_os = "freebsd")]
+    fn compute_destination_calculates_broadcast() {
+        let addr = Ipv4Addr::new(10, 0, 0, 1);
+        let netmask = Ipv4Addr::new(255, 255, 255, 0);
+        let dest = compute_destination(addr, netmask).unwrap();
+        assert_eq!(dest, Ipv4Addr::new(10, 0, 0, 255));
+    }
+
+    #[test]
+    #[cfg(target_os = "freebsd")]
+    fn compute_destination_handles_class_c() {
+        let addr = Ipv4Addr::new(192, 168, 1, 100);
+        let netmask = Ipv4Addr::new(255, 255, 255, 0);
+        let dest = compute_destination(addr, netmask).unwrap();
+        assert_eq!(dest, Ipv4Addr::new(192, 168, 1, 255));
     }
 
     #[test]
