@@ -340,8 +340,8 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         let tx = transport_tx.clone();
         let g_tx = gossip_tx.clone();
         let private = private_addrs.clone();
-        set.spawn(async move {
-            match connect_to_peer(
+        tokio::spawn(async move {
+            if let Err(e) = connect_to_peer(
                 ep.clone(),
                 peer_addr,
                 worker.clone(),
@@ -351,11 +351,8 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
             )
             .await
             {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    warn!(error = %e, "QUIC 连接失败，尝试 TCP fallback");
-                    connect_to_peer_tcp(peer_addr, worker, tx, g_tx, private).await
-                }
+                warn!(error = %e, "QUIC 连接失败，尝试 TCP fallback");
+                let _ = connect_to_peer_tcp(peer_addr, worker, tx, g_tx, private).await;
             }
         });
     }
@@ -389,7 +386,9 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     {
         for name in &tun_names {
             info!(name = %name, "destroying tun interface on shutdown");
-            let _ = ProcessCommand::new("ifconfig").args([name, "destroy"]).output();
+            let _ = ProcessCommand::new("ifconfig")
+                .args([name, "destroy"])
+                .output();
         }
     }
 
