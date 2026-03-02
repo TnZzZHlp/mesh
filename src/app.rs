@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "freebsd")]
-use std::process::Command;
+use std::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -389,7 +389,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     {
         for name in &tun_names {
             info!(name = %name, "destroying tun interface on shutdown");
-            let _ = Command::new("ifconfig").args([name, "destroy"]).output();
+            let _ = ProcessCommand::new("ifconfig").args([name, "destroy"]).output();
         }
     }
 
