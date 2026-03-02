@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "freebsd")]
+use std::process::Command;
+
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
@@ -238,6 +241,8 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     });
 
     let opened = open_tun_queues(&args)?;
+    #[cfg(target_os = "freebsd")]
+    let tun_names: Vec<String> = opened.iter().filter_map(|q| q.interface_name()).collect();
     let opened_arc: Vec<_> = opened.into_iter().map(Arc::new).collect();
 
     let (transport_tx, transport_rx) = mpsc::channel::<Vec<u8>>(1024);
@@ -355,11 +360,36 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         });
     }
 
-    while let Some(result) = set.join_next().await {
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => error!(error = ?err, "任务异常退出"),
-            Err(err) => error!(error = ?err, "任务崩溃"),
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    let shutdown_reason = tokio::select! {
+        _ = sigint.recv() => "SIGINT",
+        _ = sigterm.recv() => "SIGTERM",
+        Some(result) = set.join_next() => {
+            match result {
+                Ok(Ok(())) => "task exited",
+                Ok(Err(err)) => {
+                    error!(error = ?err, "任务异常退出");
+                    "task error"
+                }
+                Err(err) => {
+                    error!(error = ?err, "任务崩溃");
+                    "task panic"
+                }
+            }
+        }
+    };
+
+    info!(reason = shutdown_reason, "shutting down");
+
+    set.shutdown().await;
+
+    #[cfg(target_os = "freebsd")]
+    {
+        for name in &tun_names {
+            info!(name = %name, "destroying tun interface on shutdown");
+            let _ = Command::new("ifconfig").args([name, "destroy"]).output();
         }
     }
 

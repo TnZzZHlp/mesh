@@ -4,6 +4,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 #[cfg(target_os = "freebsd")]
+use std::ops::Deref;
+#[cfg(target_os = "freebsd")]
 use tun::AbstractDevice;
 
 pub struct TunQueue {
@@ -60,6 +62,11 @@ impl TunQueue {
 
         let mtu = validate_mtu(mtu)?;
 
+        if interface_exists(desired_name) {
+            tracing::info!(name = desired_name, "interface already exists, destroying");
+            destroy_interface(desired_name)?;
+        }
+
         let destination = compute_destination(ipv4, netmask)?;
 
         let mut config = tun::Configuration::default();
@@ -78,9 +85,9 @@ impl TunQueue {
             .context("failed to get tun name")?;
 
         if original_name != desired_name {
-            device
-                .set_tun_name(desired_name)
-                .with_context(|| format!("failed to rename {} to {}", original_name, desired_name))?;
+            device.set_tun_name(desired_name).with_context(|| {
+                format!("failed to rename {} to {}", original_name, desired_name)
+            })?;
         }
 
         if let Some(ipv6_cfg) = ipv6 {
@@ -126,6 +133,21 @@ impl TunQueue {
     pub async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
         self.inner.send(buf).await
     }
+
+    #[cfg(target_os = "freebsd")]
+    pub fn interface_name(&self) -> Option<String> {
+        self.inner.deref().tun_name().ok()
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+impl Drop for TunQueue {
+    fn drop(&mut self) {
+        if let Some(name) = self.interface_name() {
+            tracing::info!(name = %name, "destroying tun interface on drop");
+            let _ = destroy_interface(&name);
+        }
+    }
 }
 
 fn validate_mtu(mtu: i32) -> Result<u16> {
@@ -168,6 +190,28 @@ fn add_ipv6_address_freebsd(ifname: &str, ipv6: Ipv6Config) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         anyhow::bail!("`ifconfig inet6 alias` failed for {ifname}: {stderr}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "freebsd")]
+fn interface_exists(ifname: &str) -> bool {
+    Command::new("ifconfig")
+        .arg(ifname)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "freebsd")]
+fn destroy_interface(ifname: &str) -> Result<()> {
+    let output = Command::new("ifconfig")
+        .args([ifname, "destroy"])
+        .output()
+        .with_context(|| format!("failed to destroy interface {ifname}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(%ifname, %stderr, "failed to destroy interface");
     }
     Ok(())
 }
