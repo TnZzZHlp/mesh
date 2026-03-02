@@ -183,9 +183,14 @@ impl SessionManager {
             return None;
         }
 
+        let payload = match msg.encode() {
+            Ok(encoded) => Bytes::from(encoded),
+            Err(err) => return Some(Err(err.context("failed to encode WireMessage"))),
+        };
+
         let mut last_error = None;
         for handle in candidates {
-            match handle.session.send(msg).await {
+            match handle.session.send_payload(payload.clone()).await {
                 Ok(path) => return Some(Ok(path)),
                 Err(err) => last_error = Some(err),
             }
@@ -242,6 +247,17 @@ impl SessionManager {
         msg: &WireMessage,
     ) -> Vec<(NodeId, Result<LinkPath, anyhow::Error>)> {
         let mut results = Vec::new();
+        let payload = match msg.encode() {
+            Ok(encoded) => Bytes::from(encoded),
+            Err(err) => {
+                let message = format!("failed to encode WireMessage: {err:#}");
+                for entry in self.sessions.iter() {
+                    results.push((*entry.key(), Err(anyhow::anyhow!(message.clone()))));
+                }
+                return results;
+            }
+        };
+
         for entry in self.sessions.iter() {
             let node_id = *entry.key();
             let candidates = entry.preferred_order(None);
@@ -252,7 +268,7 @@ impl SessionManager {
             let mut last_error = None;
             let mut sent = false;
             for handle in candidates {
-                match handle.session.send(msg).await {
+                match handle.session.send_payload(payload.clone()).await {
                     Ok(path) => {
                         results.push((node_id, Ok(path)));
                         sent = true;

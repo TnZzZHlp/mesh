@@ -332,10 +332,61 @@ impl From<RelayMessageWire> for RelayMessage {
 }
 
 impl WireMessage {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(self)
-            .context("failed to encode WireMessage with rkyv")?;
+    pub fn encoded_len_hint(&self) -> usize {
+        const BASE_OVERHEAD: usize = 64;
+        match self {
+            Self::Data(data) => BASE_OVERHEAD + data.len(),
+            Self::HeartbeatPing { .. } | Self::HeartbeatPong { .. } => 32,
+            Self::NodeRecord(record) => {
+                let endpoints_bytes = record.endpoints.len() * 32;
+                let routes_bytes = record.advertise_routes.len() * 24;
+                let hostname_bytes = record.hostname.as_ref().map_or(0, String::len);
+                BASE_OVERHEAD
+                    + 128
+                    + endpoints_bytes
+                    + routes_bytes
+                    + hostname_bytes
+                    + record.sig.len()
+            }
+            Self::EndpointReport { addrs, .. } | Self::EndpointInfo { addrs, .. } => {
+                BASE_OVERHEAD + 48 + (addrs.len() * 32)
+            }
+            Self::EndpointQuery { .. } => 48,
+            Self::GossipSync(sync) => BASE_OVERHEAD + 16 + (sync.digests.len() * 56),
+            Self::GossipPull(pull) => BASE_OVERHEAD + 8 + (pull.want.len() * 32),
+            Self::GossipPush(push) => {
+                let records_bytes: usize = push
+                    .records
+                    .iter()
+                    .map(|record| {
+                        let endpoints_bytes = record.endpoints.len() * 32;
+                        let routes_bytes = record.advertise_routes.len() * 24;
+                        let hostname_bytes = record.hostname.as_ref().map_or(0, String::len);
+                        160 + endpoints_bytes + routes_bytes + hostname_bytes + record.sig.len()
+                    })
+                    .sum();
+                BASE_OVERHEAD + records_bytes
+            }
+            Self::Relay(relay) => match relay {
+                RelayMessageWire::Register { .. } => 48,
+                RelayMessageWire::Forward { data, .. } | RelayMessageWire::Data { data, .. } => {
+                    BASE_OVERHEAD + 64 + data.len()
+                }
+            },
+        }
+    }
+
+    pub fn encode_with_capacity(&self, capacity: usize) -> Result<Vec<u8>> {
+        let bytes = rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(
+            self,
+            rkyv::util::AlignedVec::<16>::with_capacity(capacity),
+        )
+        .context("failed to encode WireMessage with rkyv")?;
         Ok(bytes.into_vec())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_capacity(self.encoded_len_hint())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {

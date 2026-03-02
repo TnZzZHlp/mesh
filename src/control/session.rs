@@ -86,8 +86,12 @@ impl Session {
 
     pub async fn send(&self, msg: &WireMessage) -> Result<LinkPath> {
         let payload = msg.encode().context("failed to encode WireMessage")?;
+        self.send_payload(Bytes::from(payload)).await
+    }
+
+    pub async fn send_payload(&self, payload: Bytes) -> Result<LinkPath> {
         self.transport
-            .send(Bytes::from(payload))
+            .send(payload)
             .await
             .map_err(|e| anyhow::anyhow!("transport send error: {:?}", e))
     }
@@ -214,6 +218,23 @@ mod tests {
 
         let decoded = WireMessage::decode(&packet.payload).unwrap();
         assert!(matches!(decoded, WireMessage::Data(ref d) if d.as_ref() == [1_u8, 2, 3]));
+    }
+
+    #[tokio::test]
+    async fn session_send_payload_sends_preencoded_message() {
+        let (session, mut quic_send_rx, _tcp_send_rx, _, _) = build_mock_session();
+
+        let msg = WireMessage::Data(Bytes::from(vec![10, 11, 12]));
+        let payload = Bytes::from(msg.encode().unwrap());
+        let send_task = tokio::spawn(async move { session.send_payload(payload).await.unwrap() });
+
+        let packet = quic_send_rx.recv().await.unwrap();
+        let _ = packet.ack.send(Ok(()));
+        let path = send_task.await.unwrap();
+        assert_eq!(path, LinkPath::QuicDirect);
+
+        let decoded = WireMessage::decode(&packet.payload).unwrap();
+        assert!(matches!(decoded, WireMessage::Data(ref d) if d.as_ref() == [10_u8, 11, 12]));
     }
 
     #[tokio::test]

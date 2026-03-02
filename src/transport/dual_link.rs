@@ -445,19 +445,18 @@ impl DualLinkTransport {
     }
 
     async fn send_prefer_quic(&self, payload: Bytes) -> Result<LinkPath, SendError> {
-        let quic_payload = payload.clone();
+        let relay_payload = self.relay_tx.as_ref().map(|_| payload.clone());
+        let tcp_payload = payload.clone();
         let quic_tx = self.quic_tx.clone();
         let tcp_tx = self.tcp_tx.clone();
         let quic_timeout = self.send_timeouts.quic;
         let tcp_timeout = self.send_timeouts.tcp;
         let tcp_enabled = self.tcp_enabled;
 
-        let quic_fut = async move {
-            timed_send(quic_tx, quic_payload, LinkPath::QuicDirect, quic_timeout).await
-        };
+        let quic_fut =
+            async move { timed_send(quic_tx, payload, LinkPath::QuicDirect, quic_timeout).await };
 
         let result = if tcp_enabled {
-            let tcp_payload = payload.clone();
             let tcp_fut = async move {
                 timed_send(tcp_tx, tcp_payload, LinkPath::TcpRelay, tcp_timeout).await
             };
@@ -483,15 +482,21 @@ impl DualLinkTransport {
             return result;
         }
 
-        if let Some(relay_tx) = &self.relay_tx {
-            return timed_send(relay_tx.clone(), payload, LinkPath::QuicRelay, tcp_timeout).await;
+        if let (Some(relay_tx), Some(relay_payload)) = (&self.relay_tx, relay_payload) {
+            return timed_send(
+                relay_tx.clone(),
+                relay_payload,
+                LinkPath::QuicRelay,
+                tcp_timeout,
+            )
+            .await;
         }
 
         result
     }
 
     async fn send_prefer_tcp(&self, payload: Bytes) -> Result<LinkPath, SendError> {
-        let tcp_payload = payload.clone();
+        let relay_payload = self.relay_tx.as_ref().map(|_| payload.clone());
         let quic_payload = payload.clone();
         let quic_tx = self.quic_tx.clone();
         let tcp_tx = self.tcp_tx.clone();
@@ -499,7 +504,7 @@ impl DualLinkTransport {
         let tcp_timeout = self.send_timeouts.tcp;
 
         let tcp_fut =
-            async move { timed_send(tcp_tx, tcp_payload, LinkPath::TcpRelay, tcp_timeout).await };
+            async move { timed_send(tcp_tx, payload, LinkPath::TcpRelay, tcp_timeout).await };
 
         let quic_fut = async move {
             timed_send(quic_tx, quic_payload, LinkPath::QuicDirect, quic_timeout).await
@@ -523,8 +528,14 @@ impl DualLinkTransport {
             return result;
         }
 
-        if let Some(relay_tx) = &self.relay_tx {
-            return timed_send(relay_tx.clone(), payload, LinkPath::QuicRelay, tcp_timeout).await;
+        if let (Some(relay_tx), Some(relay_payload)) = (&self.relay_tx, relay_payload) {
+            return timed_send(
+                relay_tx.clone(),
+                relay_payload,
+                LinkPath::QuicRelay,
+                tcp_timeout,
+            )
+            .await;
         }
 
         result
