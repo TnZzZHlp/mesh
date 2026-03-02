@@ -34,14 +34,12 @@ impl fmt::Display for NodeId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TransportKind {
     Quic,
-    TcpRelayCapable,
 }
 
 impl TransportKind {
     fn canonical_tag(self) -> u8 {
         match self {
             Self::Quic => 0,
-            Self::TcpRelayCapable => 1,
         }
     }
 }

@@ -29,11 +29,10 @@ src/
     session_manager.rs      # Session registry and routing
   transport/
     channel.rs              # Outbound packet + ack channel envelope
-    link_state.rs           # QUIC/Relay/TCP path state machine
+    link_state.rs           # QUIC/Relay path state machine
     quic.rs                 # QUIC direct datagram link (quinn-based)
-    tcp.rs                  # TCP length-prefixed framed fallback
-    dual_link.rs            # QUIC/TCP concurrent select policy
-    crypto.rs               # TLS configuration for TCP
+    dual_link.rs            # QUIC direct / relay concurrent select policy
+    crypto.rs               # TLS configuration for QUIC
   core/
     router.rs               # IPv4/IPv6 dst extraction + route lookup
 ```
@@ -156,7 +155,7 @@ Define helpers at module level within tests module. Use factory functions for te
 4. `PeerManager` is the only source of route/peer truth.
 5. Link switching must go through `transport::link_state::LinkState`.
 6. Every `NodeRecord` must be signed and verified before acceptance.
-7. QUIC/TCP concurrent send/recv arbitration must be centralized in `transport::dual_link`.
+7. QUIC direct/relay concurrent send/recv arbitration must be centralized in `transport::dual_link`.
 
 ## 7. Protocol Invariants
 
@@ -172,8 +171,7 @@ Define helpers at module level within tests module. Use factory functions for te
 
 ### Link State
 - Default active path: `QuicDirect`
-- 3 consecutive `QuicTimeout` -> `QuicRelay`
-- 3 consecutive timeouts on relay -> `TcpRelay`
+- 2 consecutive `QuicTimeout` -> `QuicRelay`
 - Recovery requires cooldown + consecutive `QuicOk`
 
 ## 8. Definition of Done

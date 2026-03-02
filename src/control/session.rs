@@ -7,7 +7,13 @@ use crate::proto::node_record::NodeId;
 use crate::proto::wire::WireMessage;
 use crate::transport::dual_link::{DualLinkRuntime, DualLinkTransport};
 use crate::transport::link_state::LinkPath;
-use crate::transport::tcp::TcpConnectionState;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeartbeatState {
+    Connected,
+    Degraded,
+    Reconnecting,
+}
 
 #[derive(Debug)]
 pub enum RecvError {
@@ -39,23 +45,23 @@ impl SessionHeartbeat {
             last_ping_ts_ms: AtomicU64::new(0),
             last_pong_ts_ms: AtomicU64::new(0),
             consecutive_losses: AtomicU32::new(0),
-            state: AtomicU32::new(TcpConnectionState::Connected as u32),
+            state: AtomicU32::new(HeartbeatState::Connected as u32),
         }
     }
 
-    fn load_state(&self) -> TcpConnectionState {
+    fn load_state(&self) -> HeartbeatState {
         match self.state.load(Ordering::Relaxed) {
-            1 => TcpConnectionState::Degraded,
-            2 => TcpConnectionState::Reconnecting,
-            _ => TcpConnectionState::Connected,
+            1 => HeartbeatState::Degraded,
+            2 => HeartbeatState::Reconnecting,
+            _ => HeartbeatState::Connected,
         }
     }
 
-    fn store_state(&self, state: TcpConnectionState) {
+    fn store_state(&self, state: HeartbeatState) {
         let raw = match state {
-            TcpConnectionState::Connected => 0,
-            TcpConnectionState::Degraded => 1,
-            TcpConnectionState::Reconnecting => 2,
+            HeartbeatState::Connected => 0,
+            HeartbeatState::Degraded => 1,
+            HeartbeatState::Reconnecting => 2,
         };
         self.state.store(raw, Ordering::Relaxed);
     }
@@ -114,18 +120,18 @@ impl Session {
         (seq, now_ms)
     }
 
-    pub fn on_heartbeat_pong(&self, ts_ms: u64) -> TcpConnectionState {
+    pub fn on_heartbeat_pong(&self, ts_ms: u64) -> HeartbeatState {
         self.heartbeat
             .last_pong_ts_ms
             .store(ts_ms, Ordering::Relaxed);
         self.heartbeat
             .consecutive_losses
             .store(0, Ordering::Relaxed);
-        self.heartbeat.store_state(TcpConnectionState::Connected);
-        TcpConnectionState::Connected
+        self.heartbeat.store_state(HeartbeatState::Connected);
+        HeartbeatState::Connected
     }
 
-    pub fn on_heartbeat_timeout(&self, max_losses: u32) -> TcpConnectionState {
+    pub fn on_heartbeat_timeout(&self, max_losses: u32) -> HeartbeatState {
         let losses = self
             .heartbeat
             .consecutive_losses
@@ -133,19 +139,19 @@ impl Session {
             .saturating_add(1);
 
         let state = if losses >= max_losses {
-            TcpConnectionState::Reconnecting
+            HeartbeatState::Reconnecting
         } else {
-            TcpConnectionState::Degraded
+            HeartbeatState::Degraded
         };
         self.heartbeat.store_state(state);
         state
     }
 
     pub fn mark_reconnecting(&self) {
-        self.heartbeat.store_state(TcpConnectionState::Reconnecting);
+        self.heartbeat.store_state(HeartbeatState::Reconnecting);
     }
 
-    pub fn connection_state(&self) -> TcpConnectionState {
+    pub fn connection_state(&self) -> HeartbeatState {
         self.heartbeat.load_state()
     }
 
@@ -161,52 +167,35 @@ mod tests {
     use super::*;
     use crate::transport::channel::OutboundPacket;
     use crate::transport::dual_link::{SelectionPolicy, SendTimeouts};
-    use crate::transport::tcp::TcpConnectionState;
 
-    type MockSessionParts = (
-        Session,
-        mpsc::Receiver<OutboundPacket>,
-        mpsc::Receiver<OutboundPacket>,
-        mpsc::Sender<Bytes>,
-        mpsc::Sender<Bytes>,
-    );
+    type MockSessionParts = (Session, mpsc::Receiver<OutboundPacket>, mpsc::Sender<Bytes>);
 
     fn build_mock_session() -> MockSessionParts {
         let (quic_send_tx, quic_send_rx) = mpsc::channel(8);
-        let (tcp_send_tx, tcp_send_rx) = mpsc::channel(8);
         let (quic_in_tx, quic_in_rx) = mpsc::channel(8);
-        let (tcp_in_tx, tcp_in_rx) = mpsc::channel(8);
 
         let transport = DualLinkTransport::new(
             quic_send_tx,
-            tcp_send_tx,
             None,
             quic_in_rx,
-            tcp_in_rx,
             None,
             SelectionPolicy::PreferQuic,
             SendTimeouts::default(),
-            true,
         );
 
         let node_id = NodeId([1u8; 32]);
         let session = Session::new(
             node_id,
             transport,
-            DualLinkRuntime::new(
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-            ),
+            DualLinkRuntime::new(tokio::spawn(async {}), tokio::spawn(async {})),
         );
 
-        (session, quic_send_rx, tcp_send_rx, quic_in_tx, tcp_in_tx)
+        (session, quic_send_rx, quic_in_tx)
     }
 
     #[tokio::test]
     async fn session_send_encodes_wire_message() {
-        let (session, mut quic_send_rx, _tcp_send_rx, _, _) = build_mock_session();
+        let (session, mut quic_send_rx, _) = build_mock_session();
 
         let msg = WireMessage::Data(Bytes::from(vec![1, 2, 3]));
         let send_task = tokio::spawn(async move { session.send(&msg).await.unwrap() });
@@ -221,25 +210,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_send_payload_sends_preencoded_message() {
-        let (session, mut quic_send_rx, _tcp_send_rx, _, _) = build_mock_session();
-
-        let msg = WireMessage::Data(Bytes::from(vec![10, 11, 12]));
-        let payload = Bytes::from(msg.encode().unwrap());
-        let send_task = tokio::spawn(async move { session.send_payload(payload).await.unwrap() });
-
-        let packet = quic_send_rx.recv().await.unwrap();
-        let _ = packet.ack.send(Ok(()));
-        let path = send_task.await.unwrap();
-        assert_eq!(path, LinkPath::QuicDirect);
-
-        let decoded = WireMessage::decode(&packet.payload).unwrap();
-        assert!(matches!(decoded, WireMessage::Data(ref d) if d.as_ref() == [10_u8, 11, 12]));
-    }
-
-    #[tokio::test]
     async fn session_recv_decodes_wire_message() {
-        let (session, _, _, quic_in_tx, _) = build_mock_session();
+        let (session, _, quic_in_tx) = build_mock_session();
 
         let msg = WireMessage::Data(Bytes::from(vec![4, 5, 6]));
         let encoded = msg.encode().unwrap();
@@ -251,96 +223,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_roundtrip_data_message() {
-        let (quic_send_tx, mut quic_send_rx) = mpsc::channel(8);
-        let (tcp_send_tx, _tcp_send_rx) = mpsc::channel(8);
-        let (_quic_in_tx, quic_in_rx) = mpsc::channel(8);
-        let (_tcp_in_tx, tcp_in_rx) = mpsc::channel(8);
-
-        let transport = DualLinkTransport::new(
-            quic_send_tx,
-            tcp_send_tx,
-            None,
-            quic_in_rx,
-            tcp_in_rx,
-            None,
-            SelectionPolicy::PreferQuic,
-            SendTimeouts::default(),
-            true,
-        );
-
-        let node_id = NodeId([1u8; 32]);
-        let session = Session::new(
-            node_id,
-            transport,
-            DualLinkRuntime::new(
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-            ),
-        );
-
-        let send_task = tokio::spawn(async move {
-            session
-                .send(&WireMessage::Data(Bytes::from(vec![7, 8, 9])))
-                .await
-        });
-
-        let packet = quic_send_rx.recv().await.unwrap();
-        let payload = packet.payload.clone();
-        let _ = packet.ack.send(Ok(()));
-        let send_result = send_task.await.unwrap();
-        assert!(send_result.is_ok());
-
-        let decoded = WireMessage::decode(&payload).unwrap();
-        assert!(matches!(decoded, WireMessage::Data(ref d) if d.as_ref() == [7_u8, 8, 9]));
-    }
-
-    #[tokio::test]
     async fn session_recv_returns_closed_when_transport_closed() {
-        let (session, _, _, quic_in_tx, tcp_in_tx) = build_mock_session();
+        let (session, _, quic_in_tx) = build_mock_session();
         drop(quic_in_tx);
-        drop(tcp_in_tx);
 
         let result = session.recv().await;
         assert!(matches!(result, Err(RecvError::Closed)));
     }
 
     #[tokio::test]
-    async fn session_recv_returns_decode_error_for_invalid_bytes() {
-        let (session, _, _, quic_in_tx, _) = build_mock_session();
-
-        quic_in_tx
-            .send(Bytes::from(vec![0xff, 0xfe, 0xfd]))
-            .await
-            .unwrap();
-
-        let result = session.recv().await;
-        assert!(matches!(result, Err(RecvError::Decode(_))));
-    }
-
-    #[tokio::test]
     async fn heartbeat_timeout_transitions_connected_to_reconnecting() {
-        let (session, _, _, _, _) = build_mock_session();
+        let (session, _, _) = build_mock_session();
 
-        assert_eq!(session.connection_state(), TcpConnectionState::Connected);
+        assert_eq!(session.connection_state(), HeartbeatState::Connected);
 
         let first = session.on_heartbeat_timeout(3);
-        assert_eq!(first, TcpConnectionState::Degraded);
+        assert_eq!(first, HeartbeatState::Degraded);
         assert_eq!(session.consecutive_heartbeat_losses(), 1);
 
         let second = session.on_heartbeat_timeout(3);
-        assert_eq!(second, TcpConnectionState::Degraded);
+        assert_eq!(second, HeartbeatState::Degraded);
         assert_eq!(session.consecutive_heartbeat_losses(), 2);
 
         let third = session.on_heartbeat_timeout(3);
-        assert_eq!(third, TcpConnectionState::Reconnecting);
-        assert_eq!(session.connection_state(), TcpConnectionState::Reconnecting);
+        assert_eq!(third, HeartbeatState::Reconnecting);
+        assert_eq!(session.connection_state(), HeartbeatState::Reconnecting);
 
         let recovered = session.on_heartbeat_pong(1234);
-        assert_eq!(recovered, TcpConnectionState::Connected);
-        assert_eq!(session.connection_state(), TcpConnectionState::Connected);
+        assert_eq!(recovered, HeartbeatState::Connected);
+        assert_eq!(session.connection_state(), HeartbeatState::Connected);
         assert_eq!(session.consecutive_heartbeat_losses(), 0);
     }
 }

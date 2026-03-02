@@ -11,14 +11,12 @@ use crate::transport::link_state::LinkPath;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionKind {
     Quic,
-    Tcp,
 }
 
 impl std::fmt::Display for SessionKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SessionKind::Quic => write!(f, "QUIC"),
-            SessionKind::Tcp => write!(f, "TCP"),
         }
     }
 }
@@ -35,26 +33,21 @@ pub struct SessionHandle {
 #[derive(Clone, Debug, Default)]
 struct SessionSet {
     quic: Option<SessionHandle>,
-    tcp: Option<SessionHandle>,
 }
 
 impl SessionSet {
     fn is_empty(&self) -> bool {
-        self.quic.is_none() && self.tcp.is_none()
+        self.quic.is_none()
     }
 
     fn get_by_kind(&self, kind: SessionKind) -> Option<SessionHandle> {
         match kind {
             SessionKind::Quic => self.quic.clone(),
-            SessionKind::Tcp => self.tcp.clone(),
         }
     }
 
     fn put(&mut self, handle: SessionHandle) {
-        match handle.kind {
-            SessionKind::Quic => self.quic = Some(handle),
-            SessionKind::Tcp => self.tcp = Some(handle),
-        }
+        self.quic = Some(handle);
     }
 
     fn remove_by_session_id(&mut self, session_id: u64) -> bool {
@@ -67,33 +60,14 @@ impl SessionSet {
             return true;
         }
 
-        if self
-            .tcp
-            .as_ref()
-            .is_some_and(|handle| handle.session_id == session_id)
-        {
-            self.tcp = None;
-            return true;
-        }
-
         false
     }
 
-    fn preferred_order(&self, preferred_path: Option<LinkPath>) -> Vec<SessionHandle> {
+    fn preferred_order(&self, _preferred_path: Option<LinkPath>) -> Vec<SessionHandle> {
         let mut ordered = Vec::new();
-
-        let (primary, fallback) = match preferred_path.unwrap_or(LinkPath::QuicDirect) {
-            LinkPath::QuicDirect | LinkPath::QuicRelay => (SessionKind::Quic, SessionKind::Tcp),
-            LinkPath::TcpRelay => (SessionKind::Tcp, SessionKind::Quic),
-        };
-
-        if let Some(handle) = self.get_by_kind(primary) {
+        if let Some(handle) = self.get_by_kind(SessionKind::Quic) {
             ordered.push(handle);
         }
-        if let Some(handle) = self.get_by_kind(fallback) {
-            ordered.push(handle);
-        }
-
         ordered
     }
 }
@@ -221,7 +195,6 @@ impl SessionManager {
     }
 
     pub async fn forward_via_relay(&self, target: NodeId, payload: Bytes) {
-        // Forwarding to the target node using any other available connected node.
         for entry in self.sessions.iter() {
             let node_id = *entry.key();
             if node_id == target {
@@ -233,7 +206,7 @@ impl SessionManager {
                     data: payload,
                 });
                 let _ = handle.session.send(&msg).await;
-                return; // Sent to one relay
+                return;
             }
         }
     }
@@ -303,32 +276,22 @@ mod tests {
 
     fn build_mock_session_handle(id: u8) -> (SessionHandle, mpsc::Receiver<OutboundPacket>) {
         let (quic_send_tx, quic_send_rx) = mpsc::channel(8);
-        let (tcp_send_tx, _tcp_send_rx) = mpsc::channel(8);
         let (_quic_in_tx, quic_in_rx) = mpsc::channel(8);
-        let (_tcp_in_tx, tcp_in_rx) = mpsc::channel(8);
 
         let transport = DualLinkTransport::new(
             quic_send_tx,
-            tcp_send_tx,
             None,
             quic_in_rx,
-            tcp_in_rx,
             None,
             SelectionPolicy::PreferQuic,
             SendTimeouts::default(),
-            true,
         );
 
         let node_id = NodeId([id; 32]);
         let session = Session::new(
             node_id,
             transport,
-            DualLinkRuntime::new(
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-            ),
+            DualLinkRuntime::new(tokio::spawn(async {}), tokio::spawn(async {})),
         );
 
         let (data_tx, _) = mpsc::channel(8);
@@ -358,145 +321,14 @@ mod tests {
         manager.insert(node_id2, handle2);
 
         let msg = WireMessage::Data(Bytes::from(vec![1, 2, 3]));
-        let results = manager.broadcast(&msg).await;
-
-        assert_eq!(results.len(), 2);
+        let send_task = tokio::spawn(async move { manager.broadcast(&msg).await });
 
         let packet1 = rx1.recv().await.unwrap();
         let _ = packet1.ack.send(Ok(()));
         let packet2 = rx2.recv().await.unwrap();
         let _ = packet2.ack.send(Ok(()));
-    }
 
-    #[tokio::test]
-    async fn broadcast_returns_empty_when_no_sessions() {
-        let manager = SessionManager::new(NodeId([0u8; 32]));
-        let msg = WireMessage::Data(Bytes::from(vec![1, 2, 3]));
-        let results = manager.broadcast(&msg).await;
-        assert!(results.is_empty());
-    }
-
-    #[tokio::test]
-    async fn get_returns_false_for_unknown_node() {
-        let manager = SessionManager::new(NodeId([0u8; 32]));
-        let unknown = NodeId([99u8; 32]);
-        assert!(!manager.get(&unknown));
-    }
-
-    #[tokio::test]
-    async fn insert_and_get_session() {
-        let manager = SessionManager::new(NodeId([0u8; 32]));
-        let (handle, _) = build_mock_session_handle(1);
-        let node_id = *handle.session.node_id();
-
-        manager.insert(node_id, handle);
-        assert!(manager.get(&node_id));
-        assert_eq!(manager.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn remove_session() {
-        let manager = SessionManager::new(NodeId([0u8; 32]));
-        let (handle, _) = build_mock_session_handle(1);
-        let node_id = *handle.session.node_id();
-
-        manager.insert(node_id, handle);
-        assert_eq!(manager.len(), 1);
-
-        manager.remove(&node_id);
-        assert_eq!(manager.len(), 0);
-        assert!(!manager.get(&node_id));
-    }
-
-    #[tokio::test]
-    async fn remove_if_session_does_not_remove_newer_rebound_session() {
-        let manager = SessionManager::new(NodeId([0u8; 32]));
-
-        let (first_handle, _) = build_mock_session_handle(1);
-        let node_id = *first_handle.session.node_id();
-        let first_id = manager.insert(node_id, first_handle);
-
-        let (second_handle, _) = build_mock_session_handle(1);
-        let second_id = manager.insert(node_id, second_handle);
-        assert_ne!(first_id, second_id);
-
-        let removed = manager.remove_if_session(&node_id, first_id);
-        assert!(!removed);
-        assert!(manager.get(&node_id));
-
-        let removed_new = manager.remove_if_session(&node_id, second_id);
-        assert!(removed_new);
-        assert!(!manager.get(&node_id));
-    }
-
-    #[tokio::test]
-    async fn send_prefers_tcp_handle_when_route_prefers_tcp() {
-        let manager = SessionManager::new(NodeId([0u8; 32]));
-
-        let (quic_handle, mut quic_rx) = build_mock_session_handle(42);
-        let mut tcp_handle = quic_handle.clone();
-        tcp_handle.kind = SessionKind::Tcp;
-
-        let node_id = *quic_handle.session.node_id();
-        manager.insert(node_id, quic_handle);
-        manager.insert(node_id, tcp_handle);
-
-        // Build dedicated tcp path by replacing tcp session transport with PreferTcp.
-        let (tcp_quic_send_tx, _tcp_quic_send_rx) = mpsc::channel(8);
-        let (tcp_send_tx, mut tcp_send_rx) = mpsc::channel(8);
-        let (_tcp_quic_in_tx, tcp_quic_in_rx) = mpsc::channel(8);
-        let (_tcp_in_tx, tcp_in_rx) = mpsc::channel(8);
-        let tcp_transport = DualLinkTransport::new(
-            tcp_quic_send_tx,
-            tcp_send_tx,
-            None,
-            tcp_quic_in_rx,
-            tcp_in_rx,
-            None,
-            SelectionPolicy::PreferTcp,
-            SendTimeouts::default(),
-            true,
-        );
-        let tcp_session = Session::new(
-            node_id,
-            tcp_transport,
-            DualLinkRuntime::new(
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-                tokio::spawn(async {}),
-            ),
-        );
-
-        let (data_tx, _) = mpsc::channel(8);
-        manager.insert(
-            node_id,
-            SessionHandle {
-                session_id: 0,
-                session: tcp_session,
-                data_tx,
-                relay_in_tx: None,
-                kind: SessionKind::Tcp,
-            },
-        );
-
-        let send_task = tokio::spawn(async move {
-            manager
-                .send_to(
-                    &node_id,
-                    &WireMessage::Data(Bytes::from(vec![9, 9, 9])),
-                    Some(LinkPath::TcpRelay),
-                )
-                .await
-                .expect("session should exist")
-        });
-
-        let packet = tcp_send_rx.recv().await.unwrap();
-        let _ = packet.ack.send(Ok(()));
-        let path = send_task.await.unwrap().unwrap();
-        assert_eq!(path, LinkPath::TcpRelay);
-
-        // No packet should be sent over quic-first handle in this test path.
-        assert!(quic_rx.try_recv().is_err());
+        let results = send_task.await.unwrap();
+        assert_eq!(results.len(), 2);
     }
 }

@@ -534,7 +534,6 @@ impl PeerManager {
                     active_path: match state.path_state.active_path() {
                         LinkPath::QuicDirect => "quic-direct".to_string(),
                         LinkPath::QuicRelay => "quic-relay".to_string(),
-                        LinkPath::TcpRelay => "tcp-relay".to_string(),
                     },
                     primary_endpoint: primary_endpoint.map(|a| a.to_string()),
                     last_seen_ms: state.last_seen_ms,
@@ -1156,6 +1155,6 @@ mod tests {
 
         let peers = manager.list_peers();
         assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].active_path, "tcp-relay");
+        assert_eq!(peers[0].active_path, "quic-relay");
     }
 }

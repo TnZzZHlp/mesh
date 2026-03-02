@@ -132,7 +132,6 @@ impl From<&crate::proto::node_record::Endpoint> for WireEndpoint {
             port: value.addr.port(),
             transport: match value.transport {
                 TransportKind::Quic => 0,
-                TransportKind::TcpRelayCapable => 1,
             },
         }
     }
@@ -145,7 +144,7 @@ impl From<WireEndpoint> for crate::proto::node_record::Endpoint {
             addr: std::net::SocketAddr::new(value.ip.into(), value.port),
             transport: match value.transport {
                 0 => TransportKind::Quic,
-                _ => TransportKind::TcpRelayCapable,
+                _ => TransportKind::Quic,
             },
         }
     }

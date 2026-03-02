@@ -22,15 +22,11 @@ use crate::proto::wire::{
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::link_state::LinkEvent;
 use crate::transport::quic::QuicEndpoint;
-use crate::transport::tcp::{
-    HEARTBEAT_INTERVAL, HEARTBEAT_MAX_CONSECUTIVE_LOSSES, HEARTBEAT_TIMEOUT, ReconnectBackoff,
-    TcpConnectionState,
-};
 
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
-const TCP_STABLE_HEARTBEAT_THRESHOLD: u32 = 2;
-const QUIC_PROBE_INITIAL_INTERVAL_MS: u64 = 2_000;
-const QUIC_PROBE_MAX_INTERVAL_MS: u64 = 30_000;
+const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const HEARTBEAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const HEARTBEAT_MAX_CONSECUTIVE_LOSSES: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
@@ -358,9 +354,6 @@ pub fn spawn_session_loop(
     tokio::spawn(async move {
         let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
         let mut awaiting_pong_deadline_ms: Option<u64> = None;
-        let mut stable_heartbeat_successes: u32 = 0;
-        let mut quic_probe_interval_ms: u64 = QUIC_PROBE_INITIAL_INTERVAL_MS;
-        let mut next_quic_probe_at_ms: u64 = now_ms().saturating_add(quic_probe_interval_ms);
 
         loop {
             tokio::select! {
@@ -388,9 +381,7 @@ pub fn spawn_session_loop(
                         WireMessage::HeartbeatPong { ts_ms, seq } => {
                             awaiting_pong_deadline_ms = None;
                             let _ = session.on_heartbeat_pong(now_ms);
-                            stable_heartbeat_successes = stable_heartbeat_successes.saturating_add(1);
                             let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatOk, now_ms);
-                            let _ = worker.peers.report_link_event(node_id, LinkEvent::TcpOk, now_ms);
                             trace!(ts_ms, seq, from = %node_id, %hostname, "收到 HeartbeatPong");
                         }
                         WireMessage::NodeRecord(wire) => {
@@ -499,11 +490,10 @@ pub fn spawn_session_loop(
                     {
                         let state = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
                         let losses = session.consecutive_heartbeat_losses();
-                        stable_heartbeat_successes = 0;
                         let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatTimeout, now_ms);
                         warn!(%node_id, %hostname, losses, ?state, "心跳超时");
 
-                        if state == TcpConnectionState::Reconnecting {
+                        if state == crate::control::session::HeartbeatState::Reconnecting {
                             session.mark_reconnecting();
                             let rebind_ok = attempt_session_rebind(node_id, worker.clone(), transport_tx.clone()).await;
                             if rebind_ok {
@@ -519,7 +509,6 @@ pub fn spawn_session_loop(
                     if let Err(e) = session.send(&ping).await {
                         warn!(%node_id, %hostname, error = %e, "发送 HeartbeatPing 失败");
                         let _ = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
-                        stable_heartbeat_successes = 0;
                         let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatTimeout, now_ms);
                         let err_str = e.to_string();
                         if err_str.contains("Closed") || err_str.contains("channel closed") {
@@ -529,27 +518,6 @@ pub fn spawn_session_loop(
                     } else {
                         awaiting_pong_deadline_ms = Some(now_ms.saturating_add(HEARTBEAT_TIMEOUT.as_millis() as u64));
                     }
-
-                    if session_kind == SessionKind::Tcp
-                        && stable_heartbeat_successes >= TCP_STABLE_HEARTBEAT_THRESHOLD
-                        && now_ms >= next_quic_probe_at_ms
-                        && !worker.sessions.contains_kind(&node_id, SessionKind::Quic)
-                    {
-                        let rebind_ok = attempt_session_rebind(node_id, worker.clone(), transport_tx.clone()).await;
-                        if rebind_ok {
-                            let _ = worker.peers.report_link_event(node_id, LinkEvent::QuicOk, now_ms);
-                            quic_probe_interval_ms = QUIC_PROBE_INITIAL_INTERVAL_MS;
-                            next_quic_probe_at_ms = now_ms.saturating_add(quic_probe_interval_ms);
-                        } else {
-                            let _ = worker.peers.report_link_event(node_id, LinkEvent::QuicTimeout, now_ms);
-                            quic_probe_interval_ms = (quic_probe_interval_ms.saturating_mul(2))
-                                .min(QUIC_PROBE_MAX_INTERVAL_MS);
-                            let jitter = ((quic_probe_interval_ms as f64) * 0.2 * rand::random::<f64>()) as u64;
-                            next_quic_probe_at_ms = now_ms
-                                .saturating_add(quic_probe_interval_ms)
-                                .saturating_add(jitter);
-                        }
-                    }
                 }
             }
         }
@@ -558,20 +526,10 @@ pub fn spawn_session_loop(
         info!(%node_id, %hostname, %session_kind, "会话已关闭，尝试重连");
 
         // 尝试 QUIC 重连
-        if session_kind == SessionKind::Quic {
-            if attempt_session_rebind(node_id, worker.clone(), transport_tx.clone()).await {
-                return;
-            }
-
-            // QUIC 重连失败，尝试 TCP fallback
-            if let Some(peer_addr) = worker.peers.get_primary_endpoint(node_id) {
-                debug!(%node_id, %peer_addr, "QUIC 重连失败，尝试 TCP fallback");
-                if establish_tcp_fallback(node_id, peer_addr, worker.clone(), transport_tx.clone())
-                    .await
-                {
-                    return;
-                }
-            }
+        if session_kind == SessionKind::Quic
+            && attempt_session_rebind(node_id, worker.clone(), transport_tx.clone()).await
+        {
+            return;
         }
 
         info!(%node_id, %hostname, "所有重连尝试失败");
@@ -598,7 +556,7 @@ async fn attempt_session_rebind(
         return false;
     };
 
-    let mut backoff = ReconnectBackoff::phase_4_2_defaults();
+    let mut backoff_ms = 500_u64;
     let local_record = worker.get_local_record();
 
     for _ in 0..8 {
@@ -642,102 +600,11 @@ async fn attempt_session_rebind(
             return true;
         }
 
-        let delay = backoff.next_delay_with_jitter();
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+        backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
     }
 
     false
-}
-
-pub async fn establish_tcp_fallback(
-    node_id: NodeId,
-    peer_addr: std::net::SocketAddr,
-    worker: GossipWorker,
-    transport_tx: mpsc::Sender<Bytes>,
-) -> bool {
-    if worker.sessions.contains_kind(&node_id, SessionKind::Tcp) {
-        debug!(%node_id, "TCP 会话已存在，跳过 fallback");
-        return true;
-    }
-
-    let tcp = match crate::transport::tcp::TcpLink::connect(peer_addr).await {
-        Ok(t) => t,
-        Err(e) => {
-            warn!(%node_id, %peer_addr, error = %e, "TCP fallback 连接失败");
-            return false;
-        }
-    };
-
-    let (transport, runtime) = DualLinkTransport::with_tcp_only(
-        tcp,
-        SelectionPolicy::PreferTcp,
-        SendTimeouts::default(),
-        1024,
-    );
-
-    let session = Session::new(node_id, transport, runtime);
-    let local_record = worker.get_local_record();
-
-    if let Err(e) = session
-        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
-            &local_record,
-        )))
-        .await
-    {
-        warn!(%node_id, %peer_addr, error = %e, "TCP fallback 发送 NodeRecord 失败");
-        return false;
-    }
-
-    match session.recv().await {
-        Ok((_path, WireMessage::NodeRecord(wire))) => {
-            let record = NodeRecord::from(wire);
-            let record_node_id = record.node_id;
-            if record_node_id != node_id {
-                warn!(expected = %node_id, got = %record_node_id, "TCP fallback NodeRecord 身份不匹配");
-                return false;
-            }
-
-            let now_ms_val = now_ms();
-            let upsert = worker.peers.upsert_record(record.clone(), now_ms_val);
-            if matches!(upsert, UpdateResult::RejectedInvalidSignature) {
-                warn!(%node_id, %peer_addr, "TCP fallback NodeRecord 验签失败");
-                return false;
-            }
-            if matches!(upsert, UpdateResult::RejectedDuplicateVirtualIp) {
-                warn!(
-                    %node_id,
-                    %peer_addr,
-                    virtual_ip = %record.virtual_ip,
-                    "TCP fallback NodeRecord virtual_ip 冲突，拒绝会话"
-                );
-                return false;
-            }
-
-            let (data_tx, _data_rx) = mpsc::channel(1024);
-            let session_id = worker.sessions.insert(
-                node_id,
-                SessionHandle {
-                    session_id: 0,
-                    session: session.clone(),
-                    data_tx,
-                    relay_in_tx: None,
-                    kind: SessionKind::Tcp,
-                },
-            );
-
-            spawn_session_loop(session, SessionKind::Tcp, session_id, worker, transport_tx);
-            info!(%node_id, %peer_addr, "TCP fallback 会话已建立");
-            true
-        }
-        Ok((_path, msg)) => {
-            warn!(%node_id, %peer_addr, ?msg, "TCP fallback 期望 NodeRecord，收到其他消息");
-            false
-        }
-        Err(e) => {
-            warn!(%node_id, %peer_addr, error = ?e, "TCP fallback 接收 NodeRecord 失败");
-            false
-        }
-    }
 }
 
 fn wire_endpoints_to_socket_addrs(endpoints: Vec<WireEndpoint>) -> Vec<std::net::SocketAddr> {

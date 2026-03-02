@@ -13,7 +13,6 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
-use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, trace, warn};
@@ -33,7 +32,6 @@ use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord, T
 use crate::proto::wire::{GossipPushWire, NodeRecordWire, WireEndpoint, WireMessage};
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::{QuicAcceptError, QuicEndpoint};
-use crate::transport::tcp::TcpLink;
 use crate::tun::device::{Ipv6Config, TunQueue};
 
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
@@ -263,7 +261,6 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let endpoint = Arc::new(QuicEndpoint::bind(args.bind)?);
     let local_addr = endpoint.local_addr()?;
     gossip_worker.set_endpoint(endpoint.clone());
-    let tcp_listener = Arc::new(TcpListener::bind(args.bind).await?);
 
     let mut configured_private_sources = Vec::new();
     if let Some(peer) = args.peer {
@@ -363,40 +360,6 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         Ok(())
     });
 
-    let listener = tcp_listener.clone();
-    let worker = gossip_worker.clone();
-    let tx = transport_tx.clone();
-    let g_tx = gossip_tx.clone();
-    let private = private_addrs.clone();
-    set.spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, remote_addr)) => {
-                    info!(%remote_addr, "接受传入 TCP 连接");
-                    tokio::spawn(handle_incoming_tcp_stream(
-                        stream,
-                        remote_addr,
-                        worker.clone(),
-                        tx.clone(),
-                        g_tx.clone(),
-                        private.clone(),
-                    ));
-                }
-                Err(e) => {
-                    let kind = e.kind();
-                    if is_recoverable_tcp_accept_error(kind) {
-                        warn!(error = %e, kind = ?kind, "TCP accept 失败，继续监听");
-                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
-                        continue;
-                    }
-                    warn!(error = %e, kind = ?kind, "TCP accept 不可恢复错误，退出循环");
-                    break;
-                }
-            }
-        }
-        Ok(())
-    });
-
     if let Some(peer_addr) = args.peer {
         let ep = endpoint.clone();
         let worker = gossip_worker.clone();
@@ -414,8 +377,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
             )
             .await
             {
-                warn!(error = %e, "QUIC 连接失败，尝试 TCP fallback");
-                let _ = connect_to_peer_tcp(peer_addr, worker, tx, g_tx, private).await;
+                warn!(error = %e, "QUIC 连接失败");
             }
         });
     }
@@ -605,18 +567,6 @@ async fn tun_to_transport(
                                         now_ms,
                                     );
                                 }
-                                crate::transport::link_state::LinkPath::TcpRelay => {
-                                    let _ = peer_manager.report_link_event(
-                                        decision.node_id,
-                                        crate::transport::link_state::LinkEvent::QuicTimeout,
-                                        now_ms,
-                                    );
-                                    let _ = peer_manager.report_link_event(
-                                        decision.node_id,
-                                        crate::transport::link_state::LinkEvent::TcpOk,
-                                        now_ms,
-                                    );
-                                }
                             }
                         }
                     }
@@ -737,105 +687,6 @@ async fn handle_incoming_link(
         }
         Err(e) => {
             error!(error = ?e, "从匿名会话接收身份识别失败");
-        }
-    }
-}
-
-async fn handle_incoming_tcp_stream(
-    stream: tokio::net::TcpStream,
-    remote_addr: SocketAddr,
-    worker: GossipWorker,
-    transport_tx: mpsc::Sender<Bytes>,
-    gossip_tx: broadcast::Sender<WireMessage>,
-    private_addrs: Arc<Vec<SocketAddr>>,
-) {
-    let tcp = match TcpLink::accept(stream).await {
-        Ok(link) => link,
-        Err(e) => {
-            warn!(%remote_addr, error = %e, "接受 TCP 连接失败");
-            return;
-        }
-    };
-
-    let (mut transport, runtime) = DualLinkTransport::with_tcp_only(
-        tcp,
-        SelectionPolicy::PreferTcp,
-        SendTimeouts::default(),
-        1024,
-    );
-
-    let (relay_out_tx, mut relay_out_rx) = mpsc::channel(1024);
-    let (relay_in_tx, relay_in_rx) = mpsc::channel(1024);
-    transport.attach_relay(relay_out_tx, relay_in_rx);
-
-    let session = Session::new(NodeId([0; 32]), transport, runtime);
-    let local_record = worker.get_local_record();
-    let _ = session
-        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
-            &local_record,
-        )))
-        .await;
-
-    match session.recv().await {
-        Ok((_path, WireMessage::NodeRecord(wire))) => {
-            let record = NodeRecord::from(wire);
-            let node_id = record.node_id;
-            let hostname = record.hostname.as_deref().unwrap_or("-");
-
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            let result = worker.peers.upsert_record(record.clone(), now_ms);
-
-            if matches!(result, UpdateResult::RejectedInvalidSignature) {
-                warn!(%node_id, %hostname, %remote_addr, "远端 NodeRecord 验签失败，拒绝注册 TCP 会话");
-                return;
-            }
-            if matches!(result, UpdateResult::RejectedDuplicateVirtualIp) {
-                warn!(
-                    %node_id,
-                    %hostname,
-                    virtual_ip = %record.virtual_ip,
-                    %remote_addr,
-                    "远端 NodeRecord virtual_ip 冲突，拒绝注册 TCP 会话"
-                );
-                return;
-            }
-
-            if matches!(result, UpdateResult::Inserted) {
-                info!(%node_id, %hostname, "发现新节点（TCP），广播到网络");
-                let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
-                    records: vec![record.clone()],
-                }));
-                let _ = gossip_tx.send(msg);
-            }
-
-            let sm = worker.sessions.clone();
-            tokio::spawn(async move {
-                while let Some(packet) = relay_out_rx.recv().await {
-                    sm.forward_via_relay(node_id, packet.payload).await;
-                    let _ = packet.ack.send(Ok(()));
-                }
-            });
-
-            register_and_spawn_session(
-                session,
-                node_id,
-                SessionKind::Tcp,
-                worker.clone(),
-                transport_tx,
-                remote_addr,
-                None,
-                Some(relay_in_tx),
-            );
-            send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
-        }
-        Ok(_) => {
-            warn!(%remote_addr, "匿名 TCP 会话首条消息不是 NodeRecord；正在关闭");
-        }
-        Err(e) => {
-            error!(%remote_addr, error = ?e, "TCP 会话身份识别失败");
         }
     }
 }
@@ -964,110 +815,6 @@ async fn connect_to_peer(
     Ok(())
 }
 
-async fn connect_to_peer_tcp(
-    peer_addr: SocketAddr,
-    worker: GossipWorker,
-    transport_tx: mpsc::Sender<Bytes>,
-    gossip_tx: broadcast::Sender<WireMessage>,
-    private_addrs: Arc<Vec<SocketAddr>>,
-) -> Result<()> {
-    let tcp = match TcpLink::connect(peer_addr).await {
-        Ok(t) => t,
-        Err(e) => {
-            warn!(%peer_addr, error = %e, "TCP 连接失败，跳过 TCP fallback");
-            return Ok(());
-        }
-    };
-    let (mut transport, runtime) = DualLinkTransport::with_tcp_only(
-        tcp,
-        SelectionPolicy::PreferTcp,
-        SendTimeouts::default(),
-        1024,
-    );
-
-    let (relay_out_tx, mut relay_out_rx) = mpsc::channel(1024);
-    let (relay_in_tx, relay_in_rx) = mpsc::channel(1024);
-    transport.attach_relay(relay_out_tx, relay_in_rx);
-
-    let session = Session::new(NodeId([0; 32]), transport, runtime);
-    let local_record = worker.get_local_record();
-    let _ = session
-        .send(&WireMessage::NodeRecord(NodeRecordWire::from(
-            &local_record,
-        )))
-        .await;
-
-    match session.recv().await {
-        Ok((_path, WireMessage::NodeRecord(wire))) => {
-            let record = NodeRecord::from(wire);
-            let node_id = record.node_id;
-            let hostname = record.hostname.as_deref().unwrap_or("-");
-
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            let result = worker.peers.upsert_record(record.clone(), now_ms);
-
-            if matches!(result, UpdateResult::RejectedInvalidSignature) {
-                warn!(%node_id, %hostname, %peer_addr, "远端 NodeRecord 验签失败，拒绝注册 TCP 会话");
-                return Ok(());
-            }
-            if matches!(result, UpdateResult::RejectedDuplicateVirtualIp) {
-                warn!(
-                    %node_id,
-                    %hostname,
-                    virtual_ip = %record.virtual_ip,
-                    %peer_addr,
-                    "远端 NodeRecord virtual_ip 冲突，拒绝注册 TCP 会话"
-                );
-                return Ok(());
-            }
-
-            worker
-                .peers
-                .add_configured_endpoint(node_id, peer_addr, now_ms);
-
-            if matches!(result, UpdateResult::Inserted) {
-                info!(%node_id, %hostname, "发现新节点（TCP），广播到网络");
-                let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
-                    records: vec![record.clone()],
-                }));
-                let _ = gossip_tx.send(msg);
-            }
-
-            let sm = worker.sessions.clone();
-            tokio::spawn(async move {
-                while let Some(packet) = relay_out_rx.recv().await {
-                    sm.forward_via_relay(node_id, packet.payload).await;
-                    let _ = packet.ack.send(Ok(()));
-                }
-            });
-
-            register_and_spawn_session(
-                session,
-                node_id,
-                SessionKind::Tcp,
-                worker.clone(),
-                transport_tx,
-                peer_addr,
-                Some(peer_addr),
-                Some(relay_in_tx),
-            );
-
-            send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
-        }
-        Ok(_) => {
-            warn!(%peer_addr, "匿名 TCP 会话首条消息不是 NodeRecord；正在关闭");
-        }
-        Err(e) => {
-            error!(%peer_addr, error = ?e, "TCP 会话身份识别失败");
-        }
-    }
-
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn register_and_spawn_session(
     session: Session,
@@ -1134,17 +881,6 @@ fn socket_addrs_to_wire(addrs: &[SocketAddr]) -> Vec<WireEndpoint> {
 fn is_propagatable_addr(addr: SocketAddr) -> bool {
     let ip = addr.ip();
     !ip.is_loopback() && !ip.is_unspecified()
-}
-
-fn is_recoverable_tcp_accept_error(kind: std::io::ErrorKind) -> bool {
-    !matches!(
-        kind,
-        std::io::ErrorKind::AddrInUse
-            | std::io::ErrorKind::AddrNotAvailable
-            | std::io::ErrorKind::InvalidInput
-            | std::io::ErrorKind::PermissionDenied
-            | std::io::ErrorKind::Unsupported
-    )
 }
 
 async fn send_endpoint_report(
@@ -1266,20 +1002,6 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             12001,
         ))));
-    }
-
-    #[test]
-    fn tcp_accept_error_connection_aborted_is_recoverable() {
-        assert!(is_recoverable_tcp_accept_error(
-            std::io::ErrorKind::ConnectionAborted
-        ));
-    }
-
-    #[test]
-    fn tcp_accept_error_permission_denied_is_not_recoverable() {
-        assert!(!is_recoverable_tcp_accept_error(
-            std::io::ErrorKind::PermissionDenied
-        ));
     }
 
     #[test]
