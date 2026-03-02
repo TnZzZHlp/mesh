@@ -56,6 +56,8 @@ impl TunQueue {
         ipv6: Option<Ipv6Config>,
         mtu: i32,
     ) -> Result<Self> {
+        use std::ops::Deref;
+
         let mtu = validate_mtu(mtu)?;
 
         let destination = compute_destination(ipv4, netmask)?;
@@ -71,17 +73,14 @@ impl TunQueue {
         let mut device = tun::create_as_async(&config).context("tun::create_as_async failed")?;
 
         let original_name = device
-            .get_ref()
+            .deref()
             .tun_name()
             .context("failed to get tun name")?;
 
         if original_name != desired_name {
             device
-                .get_mut()
                 .set_tun_name(desired_name)
-                .with_context(|| {
-                    format!("failed to rename {} to {}", original_name, desired_name)
-                })?;
+                .with_context(|| format!("failed to rename {} to {}", original_name, desired_name))?;
         }
 
         if let Some(ipv6_cfg) = ipv6 {
