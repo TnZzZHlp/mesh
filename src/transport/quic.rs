@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
-use quinn::{Connection, Endpoint, RecvStream, SendStream, StreamId};
+use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, StreamId};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -36,8 +37,28 @@ impl QuicAcceptError {
 impl QuicEndpoint {
     pub fn bind(addr: SocketAddr) -> Result<Self> {
         let server_config = crypto::shared_quic_server_config()?;
-        let mut endpoint =
-            Endpoint::server(server_config, addr).context("failed to bind quic endpoint")?;
+        let mut endpoint = if addr.is_ipv6() {
+            let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+                .context("failed to create ipv6 udp socket")?;
+            socket
+                .set_only_v6(false)
+                .context("failed to enable dual-stack ipv6 socket")?;
+            socket
+                .bind(&addr.into())
+                .context("failed to bind dual-stack ipv6 udp socket")?;
+            let runtime = quinn::default_runtime()
+                .ok_or_else(|| std::io::Error::other("no async runtime found"))
+                .context("failed to get quic runtime")?;
+            Endpoint::new(
+                EndpointConfig::default(),
+                Some(server_config),
+                socket.into(),
+                runtime,
+            )
+            .context("failed to bind quic endpoint")?
+        } else {
+            Endpoint::server(server_config, addr).context("failed to bind quic endpoint")?
+        };
         endpoint.set_default_client_config(crypto::shared_quic_client_config()?);
         Ok(Self { endpoint })
     }

@@ -874,4 +874,3 @@ pub fn dedup_socket_addrs_stable(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
         .filter(|addr| unique.insert(*addr))
         .collect()
 }
-

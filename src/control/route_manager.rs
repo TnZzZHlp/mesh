@@ -213,4 +213,3 @@ impl<R: RouteCommandRunner> RouteManager<R> {
 fn is_route_absent(stderr: &str) -> bool {
     stderr.contains("No such process")
 }
-

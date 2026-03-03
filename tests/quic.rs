@@ -14,6 +14,15 @@ fn should_skip_quic_test(err: &anyhow::Error) -> bool {
     })
 }
 
+fn should_skip_ipv6_test(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            io.kind() == std::io::ErrorKind::AddrNotAvailable
+                || io.kind() == std::io::ErrorKind::Unsupported
+        })
+    })
+}
+
 #[test]
 fn quic_accept_error_marks_handshake_as_recoverable() {
     let err = QuicAcceptError::HandshakeFailed(anyhow::anyhow!("handshake failed"));
@@ -63,6 +72,52 @@ async fn test_quic_endpoint_accept_and_connect() {
 
     let accept_task = tokio::spawn(async move { server.accept().await });
     let connect_task = tokio::spawn(async move { client.connect(server_addr).await });
+
+    let server_link = accept_task
+        .await
+        .expect("accept task panicked")
+        .expect("accept failed");
+    let client_link = connect_task
+        .await
+        .expect("connect task panicked")
+        .expect("connect failed");
+
+    assert!(server_link.local_addr().is_ok());
+    assert!(client_link.local_addr().is_ok());
+}
+
+#[tokio::test]
+async fn test_quic_endpoint_ipv6_dual_stack_accepts_ipv4_client() {
+    let server = match QuicEndpoint::bind("[::]:0".parse().expect("parse ipv6 bind addr")) {
+        Ok(e) => e,
+        Err(e) => {
+            if should_skip_quic_test(&e) || should_skip_ipv6_test(&e) {
+                eprintln!("跳过测试：本机不支持 IPv6 双栈监听或权限不足");
+                return;
+            }
+            panic!("failed to bind dual-stack quic endpoint: {}", e);
+        }
+    };
+
+    let server_port = server
+        .local_addr()
+        .expect("failed to get local addr")
+        .port();
+    let server_v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server_port);
+
+    let client = match QuicEndpoint::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)) {
+        Ok(e) => e,
+        Err(e) => {
+            if should_skip_quic_test(&e) {
+                eprintln!("跳过测试：UDP 绑定权限被拒绝");
+                return;
+            }
+            panic!("failed to bind client endpoint: {}", e);
+        }
+    };
+
+    let accept_task = tokio::spawn(async move { server.accept().await });
+    let connect_task = tokio::spawn(async move { client.connect(server_v4_addr).await });
 
     let server_link = accept_task
         .await
