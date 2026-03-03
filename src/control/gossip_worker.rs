@@ -625,35 +625,3 @@ pub async fn gossip_sync_loop(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-
-    use super::*;
-
-    #[test]
-    fn socket_addrs_to_wire_endpoints_filters_non_public_addresses() {
-        let addrs = vec![
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42001)),
-            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 42002, 0, 0)),
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 42003)),
-            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 42004, 0, 0)),
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 10, 10, 7), 42005)),
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 42006)),
-        ];
-
-        let wire = socket_addrs_to_wire_endpoints(addrs);
-        let propagated: Vec<SocketAddr> = wire
-            .into_iter()
-            .map(crate::proto::node_record::Endpoint::from)
-            .map(|e| e.addr)
-            .collect();
-
-        assert_eq!(propagated.len(), 1);
-        assert_eq!(
-            propagated[0],
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 42006))
-        );
-    }
-}

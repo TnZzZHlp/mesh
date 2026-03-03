@@ -22,8 +22,8 @@ pub struct Transition {
 #[derive(Clone, Debug)]
 pub struct LinkState {
     active: LinkPath,
-    quic_timeout_count: u8,
-    heartbeat_timeout_count: u8,
+    pub(crate) quic_timeout_count: u8,
+    pub(crate) heartbeat_timeout_count: u8,
 }
 
 impl Default for LinkState {

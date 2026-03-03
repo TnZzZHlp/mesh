@@ -50,32 +50,3 @@ fn parse_ipv6_dst(packet: &[u8]) -> Result<Ipv6Addr> {
     dst.copy_from_slice(&packet[24..40]);
     Ok(Ipv6Addr::from(dst))
 }
-
-#[cfg(test)]
-mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    use super::*;
-
-    #[test]
-    fn parse_ipv4_destination() {
-        let mut packet = [0_u8; 20];
-        packet[0] = 0x45;
-        packet[16..20].copy_from_slice(&[10, 10, 0, 9]);
-        let dst = parse_ipv4_dst(&packet).unwrap();
-        assert_eq!(dst, Ipv4Addr::new(10, 10, 0, 9));
-    }
-
-    #[test]
-    fn parse_ipv6_destination() {
-        let mut packet = [0_u8; 40];
-        packet[0] = 0x60;
-        let dst = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 9).octets();
-        packet[24..40].copy_from_slice(&dst);
-        let parsed = parse_ip_dst(&packet).unwrap();
-        assert_eq!(
-            parsed,
-            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 9))
-        );
-    }
-}

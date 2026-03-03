@@ -331,7 +331,7 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
     Ok(())
 }
 
-fn parse_advertise_routes(
+pub fn parse_advertise_routes(
     raw: Option<&str>,
     local_virtual_ip: IpAddr,
 ) -> Result<Vec<AdvertisedRoute>> {
@@ -559,7 +559,7 @@ async fn transport_to_tun(
     Ok(())
 }
 
-fn drain_transport_batch(
+pub fn drain_transport_batch(
     batch: &mut Vec<Bytes>,
     first: Bytes,
     transport_rx: &mut mpsc::Receiver<Bytes>,
@@ -809,7 +809,7 @@ fn register_and_spawn_session(
     );
 }
 
-fn socket_addrs_to_wire(addrs: &[SocketAddr]) -> Vec<WireEndpoint> {
+pub fn socket_addrs_to_wire(addrs: &[SocketAddr]) -> Vec<WireEndpoint> {
     addrs
         .iter()
         .copied()
@@ -845,7 +845,7 @@ async fn send_endpoint_report(
     let _ = worker.sessions.send_to(&remote_node_id, &msg, None).await;
 }
 
-fn build_endpoint_report_addrs(
+pub fn build_endpoint_report_addrs(
     local_record: &NodeRecord,
     local_addrs: &[SocketAddr],
 ) -> Vec<SocketAddr> {
@@ -866,7 +866,7 @@ fn build_endpoint_report_addrs(
     addrs
 }
 
-fn dedup_socket_addrs_stable(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+pub fn dedup_socket_addrs_stable(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut unique = HashSet::new();
     addrs
         .iter()
@@ -875,161 +875,3 @@ fn dedup_socket_addrs_stable(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-
-    use super::*;
-
-    #[test]
-    fn dedup_socket_addrs_stable_keeps_first_seen_order() {
-        let a: SocketAddr = "159.75.182.249:30003".parse().unwrap();
-        let b: SocketAddr = "[2402:4e00:1013:e500::1]:30003".parse().unwrap();
-        let c: SocketAddr = "198.51.100.9:40000".parse().unwrap();
-
-        let deduped = dedup_socket_addrs_stable(&[a, b, a, c, b, c]);
-        assert_eq!(deduped, vec![a, b, c]);
-    }
-
-    #[test]
-    fn socket_addrs_to_wire_filters_loopback_and_unspecified() {
-        let addrs = vec![
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1001)),
-            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 1002, 0, 0)),
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1003)),
-            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 1004, 0, 0)),
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 1005)),
-        ];
-
-        let wire = socket_addrs_to_wire(&addrs);
-        let propagated: Vec<SocketAddr> = wire
-            .into_iter()
-            .map(crate::proto::node_record::Endpoint::from)
-            .map(|e| e.addr)
-            .collect();
-
-        assert_eq!(propagated.len(), 1);
-        assert_eq!(
-            propagated[0],
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 1005))
-        );
-    }
-
-    #[test]
-    fn build_endpoint_report_addrs_keeps_manual_private_and_filters_auto_private() {
-        let mut local_record = NodeRecord::new(
-            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-            vec![
-                Endpoint::new_quic(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::new(192, 168, 1, 20),
-                    12000,
-                ))),
-                Endpoint::new_quic(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::LOCALHOST,
-                    12001,
-                ))),
-            ],
-            vec![],
-            1,
-            1,
-            0,
-            None,
-        );
-        local_record
-            .sign(&SigningKey::from_bytes(&[9; 32]))
-            .unwrap();
-
-        let local_addrs = vec![
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 13000)),
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 1, 2, 3), 13001)),
-        ];
-
-        let addrs = build_endpoint_report_addrs(&local_record, &local_addrs);
-        assert_eq!(addrs.len(), 2);
-        assert!(addrs.contains(&SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(192, 168, 1, 20),
-            12000,
-        ))));
-        assert!(addrs.contains(&SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(8, 8, 8, 8),
-            13000,
-        ))));
-        assert!(!addrs.contains(&SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(10, 1, 2, 3),
-            13001,
-        ))));
-        assert!(!addrs.contains(&SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::LOCALHOST,
-            12001,
-        ))));
-    }
-
-    #[test]
-    fn parse_advertise_routes_parses_and_dedups() {
-        let routes = parse_advertise_routes(
-            Some("192.168.2.1/24,192.168.2.0/24,fd00::/64"),
-            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-        )
-        .unwrap();
-        assert_eq!(routes.len(), 2);
-        assert_eq!(
-            routes[0],
-            AdvertisedRoute::new(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 0)), 24).unwrap()
-        );
-        assert_eq!(
-            routes[1],
-            AdvertisedRoute::new(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0)), 64)
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn parse_advertise_routes_rejects_local_host_route() {
-        let err = parse_advertise_routes(
-            Some("10.10.0.1/32"),
-            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("local virtual ip host route"));
-    }
-
-    #[test]
-    fn parse_advertise_routes_rejects_invalid_cidr() {
-        let err =
-            parse_advertise_routes(Some("192.168.2.0"), IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)))
-                .unwrap_err();
-        assert!(err.to_string().contains("invalid CIDR"));
-    }
-
-    #[tokio::test]
-    async fn drain_transport_batch_limits_size_and_preserves_order() {
-        let (tx, mut rx) = mpsc::channel(8);
-        tx.send(Bytes::from_static(b"a")).await.unwrap();
-        tx.send(Bytes::from_static(b"b")).await.unwrap();
-        tx.send(Bytes::from_static(b"c")).await.unwrap();
-
-        let first = rx.recv().await.unwrap();
-        let mut batch = Vec::new();
-        drain_transport_batch(&mut batch, first, &mut rx, 2);
-
-        assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0], Bytes::from_static(b"a"));
-        assert_eq!(batch[1], Bytes::from_static(b"b"));
-
-        let remaining = rx.recv().await.unwrap();
-        assert_eq!(remaining, Bytes::from_static(b"c"));
-    }
-
-    #[tokio::test]
-    async fn drain_transport_batch_handles_disconnected_channel() {
-        let (tx, mut rx) = mpsc::channel(2);
-        tx.send(Bytes::from_static(b"one")).await.unwrap();
-        drop(tx);
-
-        let first = rx.recv().await.unwrap();
-        let mut batch = Vec::new();
-        drain_transport_batch(&mut batch, first, &mut rx, 8);
-
-        assert_eq!(batch, vec![Bytes::from_static(b"one")]);
-    }
-}
