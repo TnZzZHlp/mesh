@@ -18,14 +18,12 @@ pub enum SelectionPolicy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SendTimeouts {
     pub quic: Duration,
-    pub relay: Duration,
 }
 
 impl Default for SendTimeouts {
     fn default() -> Self {
         Self {
             quic: Duration::from_millis(100),
-            relay: Duration::from_millis(150),
         }
     }
 }
@@ -35,7 +33,6 @@ pub enum SendErrorKind {
     Timeout,
     Closed,
     Io,
-    FallbackUnavailable,
 }
 
 #[derive(Debug)]
@@ -80,9 +77,7 @@ impl Drop for DualLinkRuntime {
 #[derive(Debug)]
 pub struct DualLinkTransport {
     quic_tx: mpsc::Sender<OutboundPacket>,
-    relay_tx: Option<mpsc::Sender<OutboundPacket>>,
     quic_rx: Mutex<mpsc::Receiver<Bytes>>,
-    relay_rx: Mutex<Option<mpsc::Receiver<Bytes>>>,
     policy: SelectionPolicy,
     send_timeouts: SendTimeouts,
 }
@@ -90,29 +85,16 @@ pub struct DualLinkTransport {
 impl DualLinkTransport {
     pub fn new(
         quic_tx: mpsc::Sender<OutboundPacket>,
-        relay_tx: Option<mpsc::Sender<OutboundPacket>>,
         quic_rx: mpsc::Receiver<Bytes>,
-        relay_rx: Option<mpsc::Receiver<Bytes>>,
         policy: SelectionPolicy,
         send_timeouts: SendTimeouts,
     ) -> Self {
         Self {
             quic_tx,
-            relay_tx,
             quic_rx: Mutex::new(quic_rx),
-            relay_rx: Mutex::new(relay_rx),
             policy,
             send_timeouts,
         }
-    }
-
-    pub fn attach_relay(
-        &mut self,
-        relay_tx: mpsc::Sender<OutboundPacket>,
-        relay_rx: mpsc::Receiver<Bytes>,
-    ) {
-        self.relay_tx = Some(relay_tx);
-        *self.relay_rx.get_mut() = Some(relay_rx);
     }
 
     pub fn with_quic_only(
@@ -129,7 +111,7 @@ impl DualLinkTransport {
         let (quic_send_task, quic_recv_task) = quic.spawn(quic_send_rx, quic_in_tx);
 
         (
-            Self::new(quic_send_tx, None, quic_in_rx, None, policy, send_timeouts),
+            Self::new(quic_send_tx, quic_in_rx, policy, send_timeouts),
             DualLinkRuntime {
                 quic_send_task,
                 quic_recv_task,
@@ -139,62 +121,20 @@ impl DualLinkTransport {
 
     pub async fn send(&self, payload: Bytes) -> Result<LinkPath, SendError> {
         match self.policy {
-            SelectionPolicy::PreferQuic => self.send_prefer_quic(payload).await,
+            SelectionPolicy::PreferQuic => self.send_quic(payload).await,
         }
     }
 
     pub async fn recv(&self) -> Option<(LinkPath, Bytes)> {
         let mut quic_rx = self.quic_rx.lock().await;
-        let mut relay_rx_guard = self.relay_rx.lock().await;
-
-        let relay_fut = async {
-            if let Some(rx) = relay_rx_guard.as_mut() {
-                rx.recv().await
-            } else {
-                None
-            }
-        };
-        tokio::pin!(relay_fut);
-
-        tokio::select! {
-            biased;
-            quic = quic_rx.recv() => {
-                match quic {
-                    Some(p) => Some((LinkPath::QuicDirect, p)),
-                    None => relay_fut.await.map(|p| (LinkPath::QuicRelay, p)),
-                }
-            }
-            relay = &mut relay_fut => {
-                match relay {
-                    Some(p) => Some((LinkPath::QuicRelay, p)),
-                    None => quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p)),
-                }
-            }
-        }
+        quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p))
     }
 
-    async fn send_prefer_quic(&self, payload: Bytes) -> Result<LinkPath, SendError> {
-        let relay_payload = self.relay_tx.as_ref().map(|_| payload.clone());
+    async fn send_quic(&self, payload: Bytes) -> Result<LinkPath, SendError> {
         let quic_tx = self.quic_tx.clone();
         let quic_timeout = self.send_timeouts.quic;
-        let relay_timeout = self.send_timeouts.relay;
 
-        let result = timed_send(quic_tx, payload, LinkPath::QuicDirect, quic_timeout).await;
-        if result.is_ok() {
-            return result;
-        }
-
-        if let (Some(relay_tx), Some(relay_payload)) = (&self.relay_tx, relay_payload) {
-            return timed_send(
-                relay_tx.clone(),
-                relay_payload,
-                LinkPath::QuicRelay,
-                relay_timeout,
-            )
-            .await;
-        }
-
-        result
+        timed_send(quic_tx, payload, LinkPath::QuicDirect, quic_timeout).await
     }
 }
 
@@ -257,44 +197,20 @@ mod tests {
     type MockTransportParts = (
         DualLinkTransport,
         mpsc::Receiver<OutboundPacket>,
-        Option<mpsc::Receiver<OutboundPacket>>,
         mpsc::Sender<Bytes>,
-        Option<mpsc::Sender<Bytes>>,
     );
 
-    fn build_transport(with_relay: bool) -> MockTransportParts {
+    fn build_transport() -> MockTransportParts {
         let (quic_send_tx, quic_send_rx) = mpsc::channel(8);
         let (quic_in_tx, quic_in_rx) = mpsc::channel(8);
 
-        if with_relay {
-            let (relay_send_tx, relay_send_rx) = mpsc::channel(8);
-            let (relay_in_tx, relay_in_rx) = mpsc::channel(8);
-            let transport = DualLinkTransport::new(
-                quic_send_tx,
-                Some(relay_send_tx),
-                quic_in_rx,
-                Some(relay_in_rx),
-                SelectionPolicy::PreferQuic,
-                SendTimeouts::default(),
-            );
-            (
-                transport,
-                quic_send_rx,
-                Some(relay_send_rx),
-                quic_in_tx,
-                Some(relay_in_tx),
-            )
-        } else {
-            let transport = DualLinkTransport::new(
-                quic_send_tx,
-                None,
-                quic_in_rx,
-                None,
-                SelectionPolicy::PreferQuic,
-                SendTimeouts::default(),
-            );
-            (transport, quic_send_rx, None, quic_in_tx, None)
-        }
+        let transport = DualLinkTransport::new(
+            quic_send_tx,
+            quic_in_rx,
+            SelectionPolicy::PreferQuic,
+            SendTimeouts::default(),
+        );
+        (transport, quic_send_rx, quic_in_tx)
     }
 
     async fn quic_pair() -> Result<(QuicLink, QuicLink)> {
@@ -311,8 +227,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_uses_quic_when_available() {
-        let (transport, mut quic_send_rx, _relay_send_rx, _quic_in_tx, _relay_in_tx) =
-            build_transport(false);
+        let (transport, mut quic_send_rx, _quic_in_tx) = build_transport();
 
         let send_task =
             tokio::spawn(async move { transport.send(Bytes::from(vec![1, 2, 3])).await.unwrap() });
@@ -326,33 +241,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_falls_back_to_relay_when_quic_closed() {
-        let (transport, quic_send_rx, relay_send_rx, _quic_in_tx, _relay_in_tx) =
-            build_transport(true);
-        drop(quic_send_rx);
-
-        let mut relay_send_rx = relay_send_rx.unwrap();
-        let send_task =
-            tokio::spawn(async move { transport.send(Bytes::from(vec![9])).await.unwrap() });
-        let relay_packet = relay_send_rx.recv().await.unwrap();
-        let relay_payload = relay_packet.payload.clone();
-        let _ = relay_packet.ack.send(Ok(()));
-        let path = send_task.await.unwrap();
-
-        assert_eq!(path, LinkPath::QuicRelay);
-        assert_eq!(&relay_payload[..], &[9]);
-    }
-
-    #[tokio::test]
-    async fn recv_prefers_quic_when_both_have_packets() {
-        let (transport, _quic_send_rx, _relay_send_rx, quic_in_tx, relay_in_tx) =
-            build_transport(true);
+    async fn recv_returns_quic_packets() {
+        let (transport, _quic_send_rx, quic_in_tx) = build_transport();
         quic_in_tx.send(Bytes::from(vec![1])).await.unwrap();
-        relay_in_tx
-            .unwrap()
-            .send(Bytes::from(vec![2]))
-            .await
-            .unwrap();
 
         let received = transport.recv().await.unwrap();
         assert_eq!(received.0, LinkPath::QuicDirect);

@@ -4,7 +4,6 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::proto::gossip::{GossipDigest, GossipPull, GossipPush, GossipSync};
 use crate::proto::node_record::{AdvertisedRoute, NodeId, NodeRecord};
-use crate::relay::RelayMessage;
 
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct NodeRecordWire {
@@ -69,13 +68,6 @@ pub struct GossipPushWire {
 }
 
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-pub enum RelayMessageWire {
-    Register { node_id: [u8; 32] },
-    Forward { to: [u8; 32], data: Bytes },
-    Data { from: [u8; 32], data: Bytes },
-}
-
-#[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum WireMessage {
     Data(Bytes),
     HeartbeatPing {
@@ -103,7 +95,6 @@ pub enum WireMessage {
     GossipSync(GossipSyncWire),
     GossipPull(GossipPullWire),
     GossipPush(GossipPushWire),
-    Relay(RelayMessageWire),
 }
 
 impl From<std::net::IpAddr> for WireIpAddr {
@@ -302,34 +293,6 @@ impl From<GossipPushWire> for GossipPush {
     }
 }
 
-impl From<RelayMessage> for RelayMessageWire {
-    fn from(value: RelayMessage) -> Self {
-        match value {
-            RelayMessage::Register { node_id } => Self::Register { node_id: node_id.0 },
-            RelayMessage::Forward { to, data } => Self::Forward { to: to.0, data },
-            RelayMessage::Data { from, data } => Self::Data { from: from.0, data },
-        }
-    }
-}
-
-impl From<RelayMessageWire> for RelayMessage {
-    fn from(value: RelayMessageWire) -> Self {
-        match value {
-            RelayMessageWire::Register { node_id } => Self::Register {
-                node_id: NodeId(node_id),
-            },
-            RelayMessageWire::Forward { to, data } => Self::Forward {
-                to: NodeId(to),
-                data,
-            },
-            RelayMessageWire::Data { from, data } => Self::Data {
-                from: NodeId(from),
-                data,
-            },
-        }
-    }
-}
-
 impl WireMessage {
     pub fn encoded_len_hint(&self) -> usize {
         const BASE_OVERHEAD: usize = 64;
@@ -366,12 +329,6 @@ impl WireMessage {
                     .sum();
                 BASE_OVERHEAD + records_bytes
             }
-            Self::Relay(relay) => match relay {
-                RelayMessageWire::Register { .. } => 48,
-                RelayMessageWire::Forward { data, .. } | RelayMessageWire::Data { data, .. } => {
-                    BASE_OVERHEAD + 64 + data.len()
-                }
-            },
         }
     }
 
@@ -673,18 +630,5 @@ mod tests {
             )
         );
         assert_eq!(back.port, 45000);
-    }
-
-    #[test]
-    fn relay_message_roundtrip() {
-        let msg = WireMessage::Relay(RelayMessageWire::Register { node_id: [1u8; 32] });
-        let encoded = msg.encode().unwrap();
-        let decoded = WireMessage::decode(&encoded).unwrap();
-
-        if let WireMessage::Relay(RelayMessageWire::Register { node_id }) = decoded {
-            assert_eq!(node_id, [1u8; 32]);
-        } else {
-            panic!("expected Relay(Register) variant");
-        }
     }
 }

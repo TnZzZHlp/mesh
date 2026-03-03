@@ -26,7 +26,6 @@ pub struct SessionHandle {
     pub session_id: u64,
     pub session: Session,
     pub data_tx: mpsc::Sender<Bytes>,
-    pub relay_in_tx: Option<mpsc::Sender<Bytes>>,
     pub kind: SessionKind,
 }
 
@@ -185,32 +184,6 @@ impl SessionManager {
             .await
     }
 
-    pub async fn inject_relay_data(&self, node_id: &NodeId, data: Bytes) {
-        if let Some(entry) = self.sessions.get(node_id)
-            && let Some(handle) = entry.preferred_order(None).first()
-            && let Some(tx) = &handle.relay_in_tx
-        {
-            let _ = tx.send(data).await;
-        }
-    }
-
-    pub async fn forward_via_relay(&self, target: NodeId, payload: Bytes) {
-        for entry in self.sessions.iter() {
-            let node_id = *entry.key();
-            if node_id == target {
-                continue;
-            }
-            if let Some(handle) = entry.preferred_order(None).first() {
-                let msg = WireMessage::Relay(crate::proto::wire::RelayMessageWire::Forward {
-                    to: target.0,
-                    data: payload,
-                });
-                let _ = handle.session.send(&msg).await;
-                return;
-            }
-        }
-    }
-
     pub fn node_ids(&self) -> Vec<NodeId> {
         self.sessions.iter().map(|entry| *entry.key()).collect()
     }
@@ -280,9 +253,7 @@ mod tests {
 
         let transport = DualLinkTransport::new(
             quic_send_tx,
-            None,
             quic_in_rx,
-            None,
             SelectionPolicy::PreferQuic,
             SendTimeouts::default(),
         );
@@ -300,7 +271,6 @@ mod tests {
                 session_id: 0,
                 session,
                 data_tx,
-                relay_in_tx: None,
                 kind: SessionKind::Quic,
             },
             quic_send_rx,

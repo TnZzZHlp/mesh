@@ -176,9 +176,7 @@ mod tests {
 
         let transport = DualLinkTransport::new(
             quic_send_tx,
-            None,
             quic_in_rx,
-            None,
             SelectionPolicy::PreferQuic,
             SendTimeouts::default(),
         );
