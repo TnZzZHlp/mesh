@@ -541,7 +541,7 @@ async fn attempt_session_rebind(
     let mut backoff_ms = 500_u64;
     let local_record = worker.get_local_record();
 
-    for _ in 0..8 {
+    loop {
         let candidates =
             worker
                 .peers
@@ -584,8 +584,6 @@ async fn attempt_session_rebind(
         tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
     }
-
-    false
 }
 
 fn wire_endpoints_to_socket_addrs(endpoints: Vec<WireEndpoint>) -> Vec<std::net::SocketAddr> {
