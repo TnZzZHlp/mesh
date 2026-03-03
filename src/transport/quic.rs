@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, StreamId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -165,6 +165,7 @@ impl StreamEntry {
 
 fn spawn_recv_loop(mut recv: RecvStream, inbound_tx: mpsc::Sender<Bytes>) {
     tokio::spawn(async move {
+        let mut read_buf = BytesMut::with_capacity(2048);
         loop {
             let frame_len = match recv.read_u32().await {
                 Ok(len) => len as usize,
@@ -176,8 +177,22 @@ fn spawn_recv_loop(mut recv: RecvStream, inbound_tx: mpsc::Sender<Bytes>) {
                 }
             };
 
-            let mut payload = vec![0u8; frame_len];
-            match recv.read_exact(&mut payload).await {
+            read_buf.clear();
+            read_buf.reserve(frame_len);
+            let spare = read_buf.spare_capacity_mut();
+            if spare.len() < frame_len {
+                debug!(
+                    frame_len,
+                    spare_len = spare.len(),
+                    "QUIC 接收缓冲区容量不足"
+                );
+                break;
+            }
+            let recv_buf = unsafe {
+                std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), frame_len)
+            };
+
+            match recv.read_exact(recv_buf).await {
                 Ok(()) => {}
                 Err(quinn::ReadExactError::FinishedEarly(_)) => break,
                 Err(quinn::ReadExactError::ReadError(e)) => {
@@ -186,7 +201,11 @@ fn spawn_recv_loop(mut recv: RecvStream, inbound_tx: mpsc::Sender<Bytes>) {
                 }
             }
 
-            if inbound_tx.send(Bytes::from(payload)).await.is_err() {
+            unsafe {
+                read_buf.advance_mut(frame_len);
+            }
+
+            if inbound_tx.send(read_buf.clone().freeze()).await.is_err() {
                 break;
             }
         }

@@ -10,9 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, trace, warn};
@@ -37,6 +38,8 @@ use crate::tun::device::{Ipv6Config, TunQueue};
 const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
 const ROUTE_SYNC_INTERVAL: Duration = Duration::from_secs(5);
+const TUN_RECV_BUFFER_SIZE: usize = 65_535;
+const TUN_TX_BATCH_SIZE: usize = 8;
 #[cfg(target_os = "freebsd")]
 const FREEBSD_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -516,16 +519,11 @@ async fn tun_to_transport(
     peer_manager: Arc<PeerManager>,
     session_manager: Arc<SessionManager>,
 ) -> Result<()> {
-    let mut buf = BytesMut::with_capacity(65535);
-    buf.resize(65535, 0);
+    let mut buf = BytesMut::with_capacity(TUN_RECV_BUFFER_SIZE);
     loop {
-        let len = queue
-            .recv(&mut buf[..])
+        let payload = recv_tun_payload(&queue, &mut buf, TUN_RECV_BUFFER_SIZE)
             .await
             .with_context(|| format!("queue {queue_id}: read failed"))?;
-        buf.truncate(len);
-        let payload = buf.split().freeze();
-        buf.resize(65535, 0);
 
         match Router::route_outbound(&payload, &peer_manager) {
             Ok(decision) => {
@@ -581,6 +579,40 @@ async fn tun_to_transport(
     }
 }
 
+async fn recv_tun_payload(
+    queue: &TunQueue,
+    buf: &mut BytesMut,
+    recv_buf_size: usize,
+) -> std::io::Result<Bytes> {
+    buf.clear();
+    buf.reserve(recv_buf_size);
+
+    let spare = buf.spare_capacity_mut();
+    let max_len = recv_buf_size.min(spare.len());
+    if max_len == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "recv buffer has no writable capacity",
+        ));
+    }
+    let recv_buf =
+        unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), max_len) };
+    let len = queue.recv(recv_buf).await?;
+    if len > max_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "received packet exceeds buffer size",
+        ));
+    }
+    unsafe {
+        buf.advance_mut(len);
+    }
+
+    let payload = Bytes::copy_from_slice(&buf[..len]);
+    buf.clear();
+    Ok(payload)
+}
+
 fn trace_packet_error(payload: &[u8], e: anyhow::Error) {
     if payload.len() > 4 {
         trace!(error = %e, "路由出站数据包失败");
@@ -591,12 +623,62 @@ async fn transport_to_tun(
     queue: Arc<TunQueue>,
     mut transport_rx: mpsc::Receiver<Bytes>,
 ) -> Result<()> {
+    let mut batch = Vec::with_capacity(TUN_TX_BATCH_SIZE);
     while let Some(payload) = transport_rx.recv().await {
-        if let Err(e) = queue.send(&payload).await {
-            error!(error = %e, "写入 TUN 失败");
+        drain_transport_batch(&mut batch, payload, &mut transport_rx, TUN_TX_BATCH_SIZE);
+
+        if batch.len() == 1 {
+            if let Err(e) = queue.send(&batch[0]).await {
+                error!(error = %e, "写入 TUN 失败");
+            }
+            continue;
+        }
+
+        match queue.send_batch_bytes(&batch).await {
+            Ok(sent) if sent < batch.len() => {
+                warn!(
+                    sent,
+                    batch_size = batch.len(),
+                    "批量写入 TUN 未发送完整，回退剩余单包写入"
+                );
+                for payload in &batch[sent..] {
+                    if let Err(single_err) = queue.send(payload).await {
+                        error!(error = %single_err, "回退单包写入 TUN 失败");
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    batch_size = batch.len(),
+                    "批量写入 TUN 失败，回退单包写入"
+                );
+                for payload in &batch {
+                    if let Err(single_err) = queue.send(payload).await {
+                        error!(error = %single_err, "回退单包写入 TUN 失败");
+                    }
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn drain_transport_batch(
+    batch: &mut Vec<Bytes>,
+    first: Bytes,
+    transport_rx: &mut mpsc::Receiver<Bytes>,
+    max_batch: usize,
+) {
+    batch.clear();
+    batch.push(first);
+    while batch.len() < max_batch {
+        match transport_rx.try_recv() {
+            Ok(payload) => batch.push(payload),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
 }
 
 async fn handle_incoming_link(
@@ -1039,5 +1121,37 @@ mod tests {
             parse_advertise_routes(Some("192.168.2.0"), IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)))
                 .unwrap_err();
         assert!(err.to_string().contains("invalid CIDR"));
+    }
+
+    #[tokio::test]
+    async fn drain_transport_batch_limits_size_and_preserves_order() {
+        let (tx, mut rx) = mpsc::channel(8);
+        tx.send(Bytes::from_static(b"a")).await.unwrap();
+        tx.send(Bytes::from_static(b"b")).await.unwrap();
+        tx.send(Bytes::from_static(b"c")).await.unwrap();
+
+        let first = rx.recv().await.unwrap();
+        let mut batch = Vec::new();
+        drain_transport_batch(&mut batch, first, &mut rx, 2);
+
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0], Bytes::from_static(b"a"));
+        assert_eq!(batch[1], Bytes::from_static(b"b"));
+
+        let remaining = rx.recv().await.unwrap();
+        assert_eq!(remaining, Bytes::from_static(b"c"));
+    }
+
+    #[tokio::test]
+    async fn drain_transport_batch_handles_disconnected_channel() {
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.send(Bytes::from_static(b"one")).await.unwrap();
+        drop(tx);
+
+        let first = rx.recv().await.unwrap();
+        let mut batch = Vec::new();
+        drain_transport_batch(&mut batch, first, &mut rx, 8);
+
+        assert_eq!(batch, vec![Bytes::from_static(b"one")]);
     }
 }

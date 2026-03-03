@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use bytes::{Bytes, BytesMut};
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 pub struct TunQueue {
@@ -33,6 +34,8 @@ impl TunQueue {
             .name(name)
             .ipv4(ipv4, prefix_len, None)
             .mtu(mtu)
+            .offload(true)
+            .multi_queue(true)
             .build_async()
             .context("tun-rs build_async failed")?;
 
@@ -120,14 +123,81 @@ impl TunQueue {
         self.inner.recv(buf).await
     }
 
+    pub async fn recv_batch<B: AsRef<[u8]> + AsMut<[u8]>>(
+        &self,
+        original_buffer: &mut [u8],
+        bufs: &mut [B],
+        sizes: &mut [usize],
+        offset: usize,
+    ) -> std::io::Result<usize> {
+        validate_recv_batch_args(bufs, sizes, offset)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .recv_multiple(original_buffer, bufs, sizes, offset)
+                .await
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let len = self.inner.recv(&mut bufs[0].as_mut()[offset..]).await?;
+            sizes[0] = len;
+            let _ = original_buffer;
+            Ok(1)
+        }
+    }
+
     pub async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
         self.inner.send(buf).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn send_batch_bytes(&self, packets: &[Bytes]) -> std::io::Result<usize> {
+        if packets.is_empty() {
+            return Ok(0);
+        }
+
+        let mut bufs: Vec<BytesMut> = packets
+            .iter()
+            .map(|payload| BytesMut::from(payload.as_ref()))
+            .collect();
+        let mut gro_table = Default::default();
+        self.inner.send_multiple(&mut gro_table, &mut bufs, 0).await
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub async fn send_batch_bytes(&self, packets: &[Bytes]) -> std::io::Result<usize> {
+        let mut total = 0;
+        for payload in packets {
+            total += self.inner.send(payload).await?;
+        }
+        Ok(total)
     }
 
     #[cfg(target_os = "freebsd")]
     pub fn interface_name(&self) -> Option<String> {
         Some(self.interface_name.clone())
     }
+}
+
+fn validate_recv_batch_args<B: AsRef<[u8]>>(
+    bufs: &[B],
+    sizes: &[usize],
+    offset: usize,
+) -> std::io::Result<()> {
+    if bufs.is_empty() || bufs.len() != sizes.len() {
+        return Err(std::io::Error::other("bufs error"));
+    }
+
+    if bufs.iter().any(|buf| buf.as_ref().len() < offset) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "offset out of bounds",
+        ));
+    }
+
+    Ok(())
 }
 
 fn validate_mtu(mtu: i32) -> Result<u16> {
@@ -267,6 +337,14 @@ pub fn summarize_packet(packet: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn should_skip_tun_test(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+        })
+    }
+
     #[test]
     fn validate_mtu_accepts_valid_value() {
         let mtu = validate_mtu(1400).unwrap();
@@ -335,6 +413,37 @@ mod tests {
     }
 
     #[test]
+    fn recv_batch_args_reject_empty_buffers() {
+        let bufs: Vec<Vec<u8>> = Vec::new();
+        let sizes = vec![0usize; 1];
+        let err = validate_recv_batch_args(&bufs, &sizes, 0).unwrap_err();
+        assert!(err.to_string().contains("bufs error"));
+    }
+
+    #[test]
+    fn recv_batch_args_reject_mismatched_sizes() {
+        let bufs = vec![vec![0u8; 256], vec![0u8; 256]];
+        let sizes = vec![0usize; 1];
+        let err = validate_recv_batch_args(&bufs, &sizes, 0).unwrap_err();
+        assert!(err.to_string().contains("bufs error"));
+    }
+
+    #[test]
+    fn recv_batch_args_reject_offset_out_of_bounds() {
+        let bufs = vec![vec![0u8; 8]];
+        let sizes = vec![0usize; 1];
+        let err = validate_recv_batch_args(&bufs, &sizes, 16).unwrap_err();
+        assert!(err.to_string().contains("offset out of bounds"));
+    }
+
+    #[test]
+    fn recv_batch_args_accept_valid_inputs() {
+        let bufs = vec![vec![0u8; 32], vec![0u8; 32]];
+        let sizes = vec![0usize; 2];
+        validate_recv_batch_args(&bufs, &sizes, 8).unwrap();
+    }
+
+    #[test]
     #[cfg(target_os = "freebsd")]
     fn compute_destination_calculates_broadcast() {
         let addr = Ipv4Addr::new(10, 0, 0, 1);
@@ -363,8 +472,18 @@ mod tests {
             Ipv4Addr::new(255, 255, 255, 0),
             None,
             1400,
-        )
-        .expect("failed to open tun (need root)");
+        );
+
+        let tun = match tun {
+            Ok(tun) => tun,
+            Err(err) => {
+                if should_skip_tun_test(&err) {
+                    eprintln!("跳过测试：TUN 打开权限被拒绝");
+                    return;
+                }
+                panic!("failed to open tun: {err}");
+            }
+        };
 
         rt.block_on(async {
             let mut packet = [0u8; 64];
