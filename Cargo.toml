@@ -42,3 +42,5 @@ tracing-subscriber = { version = "0.3.22", features = [
 tun-rs = { version = "2", features = ["async"] }
 rand = { version = "0.10.0", features = ["std"] }
 if-addrs = "0.15.0"
+ipnet = "2.11"
+iptrie = "0.11"

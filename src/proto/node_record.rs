@@ -8,7 +8,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct NodeId(pub [u8; 32]);
 
 impl NodeId {
@@ -123,6 +123,19 @@ impl AdvertisedRoute {
 impl fmt::Display for AdvertisedRoute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.network, self.prefix_len)
+    }
+}
+
+impl From<&AdvertisedRoute> for ipnet::IpNet {
+    fn from(route: &AdvertisedRoute) -> Self {
+        match route.network {
+            IpAddr::V4(v4) => ipnet::IpNet::V4(
+                ipnet::Ipv4Net::new(v4, route.prefix_len).expect("valid ipv4 prefix"),
+            ),
+            IpAddr::V6(v6) => ipnet::IpNet::V6(
+                ipnet::Ipv6Net::new(v6, route.prefix_len).expect("valid ipv6 prefix"),
+            ),
+        }
     }
 }
 

@@ -1,10 +1,13 @@
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashSet;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use dashmap::DashMap;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use iptrie::{IpLCTrieMap, IpRTrieMap};
 use tracing::{info, warn};
 
 use crate::nat::is_public_routable_addr;
@@ -101,19 +104,25 @@ pub struct EndpointReportSnapshot {
     pub learned: Vec<EndpointReportRow>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PeerManager {
     by_node: DashMap<NodeId, PeerState>,
     by_virtual_ip: DashMap<IpAddr, NodeId>,
-    advertised_routes: RwLock<Vec<AdvertisedRouteOwner>>,
+    advertised_routes: RwLock<Option<IpLCTrieMap<NodeId>>>,
     next_join_order: AtomicU64,
     local_node_id: OnceLock<NodeId>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct AdvertisedRouteOwner {
-    route: AdvertisedRoute,
-    node_id: NodeId,
+impl fmt::Debug for PeerManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerManager")
+            .field("by_node", &self.by_node)
+            .field("by_virtual_ip", &self.by_virtual_ip)
+            .field("advertised_routes", &"<IpLCTrieMap>")
+            .field("next_join_order", &self.next_join_order)
+            .field("local_node_id", &self.local_node_id)
+            .finish()
+    }
 }
 
 impl PeerManager {
@@ -242,28 +251,17 @@ impl PeerManager {
             .collect();
         nodes.sort_by_key(|entry| entry.0);
 
-        let mut accepted = Vec::new();
+        let mut rtrie = IpRTrieMap::new();
         for (_join_order, node_id, routes) in nodes {
             for route in routes {
-                if let Some(existing) = accepted
-                    .iter()
-                    .find(|existing: &&AdvertisedRouteOwner| existing.route.overlaps(&route))
-                {
-                    warn!(
-                        owner_node_id = %existing.node_id,
-                        rejected_node_id = %node_id,
-                        owner_route = %existing.route,
-                        rejected_route = %route,
-                        "广播路由冲突，按先到先得跳过后到路由"
-                    );
-                    continue;
-                }
-                accepted.push(AdvertisedRouteOwner { route, node_id });
+                let prefix = IpNet::from(&route);
+                rtrie.insert(prefix, node_id);
             }
         }
 
+        let lctrie = rtrie.compress();
         if let Ok(mut table) = self.advertised_routes.write() {
-            *table = accepted;
+            *table = Some(lctrie);
         }
     }
 
@@ -328,20 +326,38 @@ impl PeerManager {
     }
 
     fn resolve_advertised_route_owner(&self, dst_ip: IpAddr) -> Option<NodeId> {
-        let table = self.advertised_routes.read().ok()?;
-        table
-            .iter()
-            .find(|entry| entry.route.contains(dst_ip))
-            .map(|entry| entry.node_id)
+        let guard = self.advertised_routes.read().ok()?;
+        let table = guard.as_ref()?;
+
+        let prefix = match dst_ip {
+            IpAddr::V4(v4) => IpNet::V4(Ipv4Net::new(v4, 32).expect("valid /32")),
+            IpAddr::V6(v6) => IpNet::V6(Ipv6Net::new(v6, 128).expect("valid /128")),
+        };
+
+        let (matched, &node_id) = table.lookup(&prefix);
+
+        if matched.prefix_len() == 0 {
+            return None;
+        }
+        Some(node_id)
     }
 
     pub fn effective_advertised_routes(&self) -> Vec<(AdvertisedRoute, NodeId)> {
-        let Ok(table) = self.advertised_routes.read() else {
+        let Ok(guard) = self.advertised_routes.read() else {
             return Vec::new();
         };
+        let Some(table) = guard.as_ref() else {
+            return Vec::new();
+        };
+
         table
             .iter()
-            .map(|entry| (entry.route, entry.node_id))
+            .filter(|(prefix, _)| prefix.prefix_len() > 0)
+            .filter_map(|(prefix, &node_id)| {
+                AdvertisedRoute::new(prefix.network(), prefix.prefix_len())
+                    .ok()
+                    .map(|route| (route, node_id))
+            })
             .collect()
     }
 
@@ -874,7 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_advertised_routes_keep_first_inserted_owner() {
+    fn overlapping_advertised_routes_longest_prefix_wins() {
         let manager = PeerManager::new();
         let first = record_with_routes(
             33,
@@ -887,6 +903,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(10, 10, 0, 34)),
             vec![AdvertisedRoute::new(IpAddr::V4(Ipv4Addr::new(172, 16, 10, 0)), 24).unwrap()],
         );
+        let second_node_id = second.node_id;
 
         assert_eq!(manager.upsert_record(first, 1), UpdateResult::Inserted);
         assert_eq!(manager.upsert_record(second, 2), UpdateResult::Inserted);
@@ -894,11 +911,15 @@ mod tests {
         let decision = manager
             .resolve_dst(IpAddr::V4(Ipv4Addr::new(172, 16, 10, 1)))
             .unwrap();
+        assert_eq!(decision.node_id, second_node_id);
+
+        let decision = manager
+            .resolve_dst(IpAddr::V4(Ipv4Addr::new(172, 16, 5, 1)))
+            .unwrap();
         assert_eq!(decision.node_id, first_node_id);
 
         let effective = manager.effective_advertised_routes();
-        assert_eq!(effective.len(), 1);
-        assert_eq!(effective[0].1, first_node_id);
+        assert_eq!(effective.len(), 2);
     }
 
     #[test]

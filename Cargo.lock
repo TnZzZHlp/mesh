@@ -714,6 +714,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "469fb0b9cefa57e3ef31275ee7cacb78f2fdca44e4765491884a2b119d4eb130"
 
 [[package]]
+name = "iptrie"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc71495f3de05745b79a8cfa1d629394878f8f76173bd4b52cff39fabda918da"
+dependencies = [
+ "ipnet",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -829,6 +838,8 @@ dependencies = [
  "ed25519-dalek",
  "hostname",
  "if-addrs",
+ "ipnet",
+ "iptrie",
  "quinn",
  "rand 0.10.0",
  "rkyv",
