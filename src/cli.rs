@@ -42,7 +42,7 @@ pub struct DaemonArgs {
     #[arg(long, default_value_t = 1280)]
     pub mtu: i32,
 
-    #[arg(long, default_value = "0.0.0.0:0")]
+    #[arg(long, default_value = "[::]:0")]
     pub bind: SocketAddr,
 
     #[arg(long, value_delimiter = ',')]
