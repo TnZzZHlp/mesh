@@ -35,7 +35,6 @@ use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeou
 use crate::transport::quic::{QuicAcceptError, QuicEndpoint};
 use crate::tun::device::{Ipv6Config, TunQueue};
 
-const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
 const ROUTE_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 const TUN_RECV_BUFFER_SIZE: usize = 65_535;
@@ -83,8 +82,8 @@ pub struct DaemonArgs {
     #[arg(long, default_value = "0.0.0.0:0")]
     pub bind: SocketAddr,
 
-    #[arg(long)]
-    pub peer: Option<SocketAddr>,
+    #[arg(long, value_delimiter = ',')]
+    pub peers: Vec<SocketAddr>,
 
     #[arg(long)]
     pub advertise_addr: Option<SocketAddr>,
@@ -265,10 +264,10 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let local_addr = endpoint.local_addr()?;
     gossip_worker.set_endpoint(endpoint.clone());
 
+    let bootstrap_candidates = dedup_socket_addrs_stable(&args.peers);
+
     let mut configured_private_sources = Vec::new();
-    if let Some(peer) = args.peer {
-        configured_private_sources.push(peer);
-    }
+    configured_private_sources.extend(bootstrap_candidates.iter().copied());
     if let Some(advertise) = args.advertise_addr {
         configured_private_sources.push(advertise);
     }
@@ -363,24 +362,36 @@ async fn run_daemon(args: DaemonArgs) -> Result<()> {
         Ok(())
     });
 
-    if let Some(peer_addr) = args.peer {
+    if !bootstrap_candidates.is_empty() {
         let ep = endpoint.clone();
         let worker = gossip_worker.clone();
         let tx = transport_tx.clone();
         let g_tx = gossip_tx.clone();
         let private = private_addrs.clone();
+        let candidates = bootstrap_candidates.clone();
         tokio::spawn(async move {
-            if let Err(e) = connect_to_peer(
-                ep.clone(),
-                peer_addr,
-                worker.clone(),
-                tx.clone(),
-                g_tx.clone(),
-                private.clone(),
-            )
-            .await
-            {
-                warn!(error = %e, "QUIC 连接失败");
+            let mut backoff = Duration::from_millis(500);
+            let max_backoff = Duration::from_secs(5);
+            loop {
+                match connect_to_peer(
+                    ep.clone(),
+                    &candidates,
+                    worker.clone(),
+                    tx.clone(),
+                    g_tx.clone(),
+                    private.clone(),
+                )
+                .await
+                {
+                    Ok(()) => {
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, backoff_ms = backoff.as_millis(), candidates = ?candidates, "候选组连接失败，准备重试");
+                        tokio::time::sleep(backoff).await;
+                        backoff = std::cmp::min(max_backoff, backoff.saturating_mul(2));
+                    }
+                }
             }
         });
     }
@@ -744,30 +755,18 @@ async fn handle_incoming_link(
 
 async fn connect_to_peer(
     endpoint: Arc<QuicEndpoint>,
-    peer_addr: SocketAddr,
+    peer_candidates: &[SocketAddr],
     worker: GossipWorker,
     transport_tx: mpsc::Sender<Bytes>,
     gossip_tx: broadcast::Sender<WireMessage>,
     private_addrs: Arc<Vec<SocketAddr>>,
 ) -> Result<()> {
-    let mut candidates = vec![peer_addr];
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    if let Some(node_id) = worker.peers.find_node_by_endpoint(peer_addr) {
-        candidates.extend(worker.peers.connection_candidates(
-            node_id,
-            now_ms,
-            LEARNED_ENDPOINT_MAX_AGE_MS,
-        ));
+    let candidates = dedup_socket_addrs_stable(peer_candidates);
+    if candidates.is_empty() {
+        anyhow::bail!("empty bootstrap candidates");
     }
 
-    let mut unique = HashSet::new();
-    candidates.retain(|addr| unique.insert(*addr));
-
-    info!(%peer_addr, candidates = ?candidates, "正在连接初始节点（全候选探测）");
+    info!(candidates = ?candidates, "正在连接初始节点（全候选探测）");
     let (link, selected_addr, selected_rtt) = endpoint.connect_best(&candidates).await?;
     info!(candidate = %selected_addr, rtt_ms = selected_rtt.as_millis(), "已连接初始节点（最小时延候选）");
 
@@ -817,7 +816,12 @@ async fn connect_to_peer(
 
             worker
                 .peers
-                .add_configured_endpoint(node_id, peer_addr, now_ms);
+                .add_configured_endpoint(node_id, selected_addr, now_ms);
+            for configured_addr in &candidates {
+                worker
+                    .peers
+                    .add_configured_endpoint(node_id, *configured_addr, now_ms);
+            }
             worker
                 .peers
                 .add_observed_endpoint_at(node_id, remote_addr, now_ms);
@@ -837,7 +841,7 @@ async fn connect_to_peer(
                 worker.clone(),
                 transport_tx,
                 remote_addr,
-                Some(peer_addr),
+                None,
             );
 
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
@@ -961,11 +965,59 @@ fn build_endpoint_report_addrs(
     addrs
 }
 
+fn dedup_socket_addrs_stable(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut unique = HashSet::new();
+    addrs
+        .iter()
+        .copied()
+        .filter(|addr| unique.insert(*addr))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+    use clap::Parser;
+
     use super::*;
+
+    #[test]
+    fn daemon_args_peers_parses_comma_separated_with_bracketed_ipv6() {
+        let cli = Cli::try_parse_from([
+            "mesh",
+            "daemon",
+            "--peers",
+            "159.75.182.249:30003,[2402:4e00:1013:e500::1]:30003",
+        ])
+        .unwrap();
+
+        let Some(Command::Daemon(args)) = cli.command else {
+            panic!("expected daemon command");
+        };
+
+        assert_eq!(args.peers.len(), 2);
+        assert_eq!(
+            args.peers[0],
+            "159.75.182.249:30003".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            args.peers[1],
+            "[2402:4e00:1013:e500::1]:30003"
+                .parse::<SocketAddr>()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn dedup_socket_addrs_stable_keeps_first_seen_order() {
+        let a: SocketAddr = "159.75.182.249:30003".parse().unwrap();
+        let b: SocketAddr = "[2402:4e00:1013:e500::1]:30003".parse().unwrap();
+        let c: SocketAddr = "198.51.100.9:40000".parse().unwrap();
+
+        let deduped = dedup_socket_addrs_stable(&[a, b, a, c, b, c]);
+        assert_eq!(deduped, vec![a, b, c]);
+    }
 
     #[test]
     fn socket_addrs_to_wire_filters_loopback_and_unspecified() {
