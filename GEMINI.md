@@ -29,7 +29,7 @@ The project uses standard Cargo commands:
 *   **Imports:** Grouped in order: `std::` imports, external crates, and internal modules (`crate::...`), separated by blank lines.
 *   **Error Handling:** Use `anyhow::Result` as the standard return type. Use `.context()` to attach context to errors, `anyhow::bail!` for early returns, and the `?` operator for propagation.
 *   **Logging:** Use `tracing` macros (`error!`, `warn!`, `info!`, `debug!`, `trace!`) with structured fields (e.g., `info!(node_id = %record.node_id, ...)`).
-*   **Testing:** Tests belong at the bottom of the file in a `#[cfg(test)] mod tests` block. Use `#[tokio::test]` for asynchronous tests.
+*   **Testing:** Unit tests for private internal logic stay at the bottom of the source file in a `#[cfg(test)] mod tests` block. Integration tests and tests using only public APIs should be placed in the `tests/` directory at the project root. Use `#[tokio::test]` for asynchronous tests.
 
 ## Architectural Rules & Invariants
 1.  **Separation of Concerns:** Strict separation between control plane and data plane. `TunDevice` performs no routing/peer logic, and `Router` does not store global mutable state.
