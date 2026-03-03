@@ -75,4 +75,3 @@ impl LinkState {
         None
     }
 }
-
