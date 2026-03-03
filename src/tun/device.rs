@@ -34,7 +34,7 @@ impl TunQueue {
             .name(name)
             .ipv4(ipv4, prefix_len, None)
             .mtu(mtu)
-            .offload(true)
+            .offload(false)
             .multi_queue(true)
             .build_async()
             .context("tun-rs build_async failed")?;
