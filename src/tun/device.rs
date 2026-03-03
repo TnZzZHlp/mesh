@@ -181,7 +181,7 @@ impl TunQueue {
     }
 }
 
-fn validate_recv_batch_args<B: AsRef<[u8]>>(
+pub fn validate_recv_batch_args<B: AsRef<[u8]>>(
     bufs: &[B],
     sizes: &[usize],
     offset: usize,
@@ -200,14 +200,14 @@ fn validate_recv_batch_args<B: AsRef<[u8]>>(
     Ok(())
 }
 
-fn validate_mtu(mtu: i32) -> Result<u16> {
+pub fn validate_mtu(mtu: i32) -> Result<u16> {
     if mtu <= 0 {
         anyhow::bail!("mtu must be > 0");
     }
     u16::try_from(mtu).context("mtu must be <= 65535")
 }
 
-fn validate_ipv6_prefix_len(prefix_len: u8) -> Result<()> {
+pub fn validate_ipv6_prefix_len(prefix_len: u8) -> Result<()> {
     if prefix_len > 128 {
         anyhow::bail!("ipv6 prefix length must be <= 128");
     }
@@ -222,7 +222,7 @@ fn add_ipv6_address(device: &AsyncDevice, ipv6: Ipv6Config) -> Result<()> {
     Ok(())
 }
 
-fn ipv4_netmask_to_prefix_len(netmask: Ipv4Addr) -> Result<u8> {
+pub fn ipv4_netmask_to_prefix_len(netmask: Ipv4Addr) -> Result<u8> {
     let bits = u32::from(netmask);
     let ones = bits.count_ones();
     let expected = if ones == 0 {
@@ -288,7 +288,7 @@ fn rename_interface(from: &str, to: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "freebsd")]
-fn compute_destination(addr: Ipv4Addr, netmask: Ipv4Addr) -> Result<Ipv4Addr> {
+pub fn compute_destination(addr: Ipv4Addr, netmask: Ipv4Addr) -> Result<Ipv4Addr> {
     let addr_u32: u32 = addr.into();
     let mask_u32: u32 = netmask.into();
     let network = addr_u32 & mask_u32;
