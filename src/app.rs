@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,13 +11,13 @@ use tokio::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
-use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, trace, warn};
 
+use crate::cli::{DaemonArgs, get_hostname};
 use crate::control::gossip_worker::{
     GossipConfig, GossipWorker, gossip_sync_loop, spawn_session_loop,
 };
@@ -25,7 +25,7 @@ use crate::control::peer_manager::{PeerManager, UpdateResult};
 use crate::control::route_manager::RouteManager;
 use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionKind, SessionManager};
-use crate::control::socket::{self, print_endpoint_report_table, print_peers_table};
+use crate::control::socket;
 use crate::core::router::Router;
 use crate::nat::{collect_private_addrs, is_public_routable_addr};
 use crate::proto::gossip::GossipPush;
@@ -41,84 +41,6 @@ const TUN_RECV_BUFFER_SIZE: usize = 65_535;
 const TUN_TX_BATCH_SIZE: usize = 8;
 #[cfg(target_os = "freebsd")]
 const FREEBSD_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Parser)]
-#[command(author, version, about = "Mesh P2P Network")]
-pub struct Cli {
-    #[arg(long, default_value = "/var/run/mesh.sock")]
-    pub socket: PathBuf,
-
-    #[command(subcommand)]
-    pub command: Option<Command>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum Command {
-    Daemon(DaemonArgs),
-    Peers(PeersArgs),
-    ReportEndpoint(ReportEndpointArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct DaemonArgs {
-    #[arg(long, default_value = "mesh0")]
-    pub name: String,
-
-    #[arg(long, default_value = "10.10.0.1")]
-    pub ipv4: Ipv4Addr,
-
-    #[arg(long, default_value = "255.255.255.0")]
-    pub netmask: Ipv4Addr,
-
-    #[arg(long)]
-    pub ipv6: Option<Ipv6Addr>,
-
-    #[arg(long, default_value_t = 64)]
-    pub ipv6_prefix_len: u8,
-
-    #[arg(long, default_value_t = 1280)]
-    pub mtu: i32,
-
-    #[arg(long, default_value = "0.0.0.0:0")]
-    pub bind: SocketAddr,
-
-    #[arg(long, value_delimiter = ',')]
-    pub peers: Vec<SocketAddr>,
-
-    #[arg(long)]
-    pub advertise_addr: Option<SocketAddr>,
-
-    #[arg(long)]
-    pub advertise_routes: Option<String>,
-
-    #[arg(long)]
-    pub hostname: Option<String>,
-
-    #[arg(short = 'v')]
-    pub verbose: bool,
-
-    #[arg(long, default_value = "/var/run/mesh.sock")]
-    pub socket_path: PathBuf,
-}
-
-#[derive(Debug, Args)]
-pub struct PeersArgs {
-    #[arg(long, default_value = "/var/run/mesh.sock")]
-    pub socket: PathBuf,
-
-    #[arg(short = 'v')]
-    pub verbose: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct ReportEndpointArgs {
-    #[arg(long, default_value = "/var/run/mesh.sock")]
-    pub socket: PathBuf,
-}
-
-fn get_hostname() -> Option<String> {
-    hostname::get().ok().and_then(|h| h.into_string().ok())
-}
 
 const KEY_DIR: &str = "/var/lib/mesh/keys";
 
@@ -160,28 +82,7 @@ fn load_or_generate_key(ipv4: Ipv4Addr) -> Result<SigningKey> {
     Ok(signing_key)
 }
 
-pub async fn run(cli: Cli) -> Result<()> {
-    match cli.command {
-        Some(Command::Daemon(args)) => run_daemon(args).await,
-        Some(Command::Peers(args)) => run_peers(args).await,
-        Some(Command::ReportEndpoint(args)) => run_report_endpoint(args).await,
-        None => anyhow::bail!("no command provided; try 'mesh daemon' or 'mesh peers'"),
-    }
-}
-
-async fn run_peers(args: PeersArgs) -> Result<()> {
-    let peers = socket::list_peers_client(&args.socket).await?;
-    print_peers_table(&peers, args.verbose);
-    Ok(())
-}
-
-async fn run_report_endpoint(args: ReportEndpointArgs) -> Result<()> {
-    let report = socket::report_endpoint_client(&args.socket).await?;
-    print_endpoint_report_table(&report);
-    Ok(())
-}
-
-async fn run_daemon(args: DaemonArgs) -> Result<()> {
+pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
     let signing_key = load_or_generate_key(args.ipv4)?;
 
     let mut endpoints = Vec::new();

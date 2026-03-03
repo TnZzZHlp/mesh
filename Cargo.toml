@@ -22,7 +22,7 @@ rustls-pki-types = { version = "1.14.0", features = ["alloc", "std"] }
 rkyv = { version = "0.8.15", features = ["bytes-1"] }
 sha2 = "0.10.9"
 serde = { version = "1.0.228", features = ["derive"] }
-tokio = { version = "1.49.0", features = [
+tokio = { version = "1.50.0", features = [
     "macros",
     "rt-multi-thread",
     "net",
@@ -34,13 +34,15 @@ tokio = { version = "1.49.0", features = [
 ] }
 tokio-rustls = "0.26.4"
 tracing = "0.1.44"
+tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3.22", features = [
     "env-filter",
     "fmt",
     "std",
 ] }
-tun-rs = { version = "2", features = ["async"] }
+tun-rs = { version = "2.8.2", features = ["async"] }
 rand = { version = "0.10.0", features = ["std"] }
 if-addrs = "0.15.0"
-ipnet = "2.11"
+ipnet = "2.12.0"
 iptrie = "0.11"
+file-rotate = "0.8"

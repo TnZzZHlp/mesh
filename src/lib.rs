@@ -1,6 +1,8 @@
 pub mod app;
+pub mod cli;
 pub mod control;
 pub mod core;
+pub mod logging;
 pub mod nat;
 pub mod proto;
 pub mod transport;

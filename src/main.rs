@@ -1,27 +1,30 @@
 use anyhow::Result;
 use clap::Parser;
-use tracing::Level;
 
-use mesh::app::{Cli, run};
+use mesh::cli::{Cli, Command, run};
+use mesh::logging::{self, LoggingConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let verbose = match &cli.command {
-        Some(mesh::app::Command::Daemon(args)) => args.verbose,
-        Some(mesh::app::Command::Peers(_)) => false,
-        Some(mesh::app::Command::ReportEndpoint(_)) => false,
-        None => false,
-    };
-    let level = if verbose { Level::DEBUG } else { Level::INFO };
-
-    let env_filter = tracing_subscriber::EnvFilter::new(format!("mesh={}", level));
-
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(false)
-        .compact()
-        .init();
-
+    let config = extract_logging_config(&cli);
+    logging::init(&config)?;
     run(cli).await
+}
+
+fn extract_logging_config(cli: &Cli) -> LoggingConfig {
+    let verbose = match &cli.command {
+        Some(Command::Daemon(args)) => args.verbose,
+        _ => false,
+    };
+
+    let file_log_path = match &cli.command {
+        Some(Command::Daemon(args)) if args.enable_file_log => args.log_file_path.clone(),
+        _ => None,
+    };
+
+    LoggingConfig {
+        verbose,
+        file_log_path,
+    }
 }
