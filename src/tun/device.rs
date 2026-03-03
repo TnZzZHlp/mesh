@@ -1,15 +1,12 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(target_os = "freebsd")]
 use std::process::Command;
 
 use anyhow::{Context, Result};
-#[cfg(target_os = "freebsd")]
-use std::ops::Deref;
-#[cfg(target_os = "freebsd")]
-use tun::AbstractDevice;
+use tun_rs::{AsyncDevice, DeviceBuilder};
 
 pub struct TunQueue {
-    inner: tun::AsyncDevice,
+    inner: AsyncDevice,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,23 +25,17 @@ impl TunQueue {
         mtu: i32,
     ) -> Result<Self> {
         let mtu = validate_mtu(mtu)?;
+        let prefix_len = ipv4_netmask_to_prefix_len(netmask)?;
 
-        let mut config = tun::Configuration::default();
-        config
-            .tun_name(name)
-            .address(ipv4)
-            .netmask(netmask)
+        let device = DeviceBuilder::new()
+            .name(name)
+            .ipv4(ipv4, prefix_len, None)
             .mtu(mtu)
-            .up();
-
-        config.platform_config(|platform| {
-            platform.ensure_root_privileges(true);
-        });
-
-        let device = tun::create_as_async(&config).context("tun::create_as_async failed")?;
+            .build_async()
+            .context("tun-rs build_async failed")?;
 
         if let Some(ipv6_cfg) = ipv6 {
-            add_ipv6_address_linux(name, ipv6_cfg)?;
+            add_ipv6_address(&device, ipv6_cfg)?;
         }
 
         Ok(Self { inner: device })
@@ -58,9 +49,8 @@ impl TunQueue {
         ipv6: Option<Ipv6Config>,
         mtu: i32,
     ) -> Result<Self> {
-        use std::ops::Deref;
-
         let mtu = validate_mtu(mtu)?;
+        let prefix_len = ipv4_netmask_to_prefix_len(netmask)?;
 
         if interface_exists(desired_name) {
             tracing::info!(name = desired_name, "interface already exists, destroying");
@@ -69,29 +59,15 @@ impl TunQueue {
 
         let destination = compute_destination(ipv4, netmask)?;
 
-        let mut config = tun::Configuration::default();
-        config
-            .address(ipv4)
-            .destination(destination)
-            .netmask(netmask)
+        let device = DeviceBuilder::new()
+            .name(desired_name)
+            .ipv4(ipv4, prefix_len, Some(destination))
             .mtu(mtu)
-            .up();
-
-        let mut device = tun::create_as_async(&config).context("tun::create_as_async failed")?;
-
-        let original_name = device
-            .deref()
-            .tun_name()
-            .context("failed to get tun name")?;
-
-        if original_name != desired_name {
-            device.set_tun_name(desired_name).with_context(|| {
-                format!("failed to rename {} to {}", original_name, desired_name)
-            })?;
-        }
+            .build_async()
+            .context("tun-rs build_async failed")?;
 
         if let Some(ipv6_cfg) = ipv6 {
-            add_ipv6_address_freebsd(desired_name, ipv6_cfg)?;
+            add_ipv6_address(&device, ipv6_cfg)?;
         }
 
         Ok(Self { inner: device })
@@ -106,16 +82,14 @@ impl TunQueue {
         mtu: i32,
     ) -> Result<Self> {
         let mtu = validate_mtu(mtu)?;
+        let prefix_len = ipv4_netmask_to_prefix_len(netmask)?;
 
-        let mut config = tun::Configuration::default();
-        config
-            .tun_name(name)
-            .address(ipv4)
-            .netmask(netmask)
+        let device = DeviceBuilder::new()
+            .name(name)
+            .ipv4(ipv4, prefix_len, None)
             .mtu(mtu)
-            .up();
-
-        let device = tun::create_as_async(&config).context("tun::create_as_async failed")?;
+            .build_async()
+            .context("tun-rs build_async failed")?;
 
         if ipv6.is_some() {
             anyhow::bail!(
@@ -136,7 +110,7 @@ impl TunQueue {
 
     #[cfg(target_os = "freebsd")]
     pub fn interface_name(&self) -> Option<String> {
-        self.inner.deref().tun_name().ok()
+        self.inner.name().ok()
     }
 }
 
@@ -154,34 +128,26 @@ fn validate_ipv6_prefix_len(prefix_len: u8) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn add_ipv6_address_linux(ifname: &str, ipv6: Ipv6Config) -> Result<()> {
+fn add_ipv6_address(device: &AsyncDevice, ipv6: Ipv6Config) -> Result<()> {
     validate_ipv6_prefix_len(ipv6.prefix_len)?;
-    let cidr = format!("{}/{}", ipv6.addr, ipv6.prefix_len);
-    let output = Command::new("ip")
-        .args(["-6", "addr", "replace", &cidr, "dev", ifname])
-        .output()
-        .with_context(|| format!("failed to execute `ip` for interface {ifname}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        anyhow::bail!("`ip -6 addr replace` failed for {ifname}: {stderr}");
-    }
+    device
+        .add_address_v6(ipv6.addr, ipv6.prefix_len)
+        .context("failed to assign ipv6 address via tun-rs")?;
     Ok(())
 }
 
-#[cfg(target_os = "freebsd")]
-fn add_ipv6_address_freebsd(ifname: &str, ipv6: Ipv6Config) -> Result<()> {
-    validate_ipv6_prefix_len(ipv6.prefix_len)?;
-    let cidr = format!("{}/{}", ipv6.addr, ipv6.prefix_len);
-    let output = Command::new("ifconfig")
-        .args([ifname, "inet6", &cidr, "alias"])
-        .output()
-        .with_context(|| format!("failed to execute `ifconfig` for interface {ifname}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        anyhow::bail!("`ifconfig inet6 alias` failed for {ifname}: {stderr}");
+fn ipv4_netmask_to_prefix_len(netmask: Ipv4Addr) -> Result<u8> {
+    let bits = u32::from(netmask);
+    let ones = bits.count_ones();
+    let expected = if ones == 0 {
+        0
+    } else {
+        u32::MAX << (32 - ones)
+    };
+    if bits != expected {
+        anyhow::bail!("invalid non-contiguous netmask: {netmask}");
     }
-    Ok(())
+    u8::try_from(ones).context("invalid netmask prefix length")
 }
 
 #[cfg(target_os = "freebsd")]
@@ -297,6 +263,18 @@ mod tests {
             err.to_string()
                 .contains("ipv6 prefix length must be <= 128")
         );
+    }
+
+    #[test]
+    fn ipv4_netmask_to_prefix_len_accepts_contiguous_mask() {
+        let prefix = ipv4_netmask_to_prefix_len(Ipv4Addr::new(255, 255, 255, 0)).unwrap();
+        assert_eq!(prefix, 24);
+    }
+
+    #[test]
+    fn ipv4_netmask_to_prefix_len_rejects_non_contiguous_mask() {
+        let err = ipv4_netmask_to_prefix_len(Ipv4Addr::new(255, 0, 255, 0)).unwrap_err();
+        assert!(err.to_string().contains("non-contiguous netmask"));
     }
 
     #[test]

@@ -39,6 +39,6 @@ tracing-subscriber = { version = "0.3.22", features = [
     "fmt",
     "std",
 ] }
-tun = { version = "0.8.5", features = ["async"] }
+tun-rs = { version = "2", features = ["async"] }
 rand = { version = "0.10.0", features = ["std"] }
 if-addrs = "0.15.0"
