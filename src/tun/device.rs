@@ -7,6 +7,8 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 
 pub struct TunQueue {
     inner: AsyncDevice,
+    #[cfg(target_os = "freebsd")]
+    interface_name: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,18 +61,32 @@ impl TunQueue {
 
         let destination = compute_destination(ipv4, netmask)?;
 
-        let device = DeviceBuilder::new()
-            .name(desired_name)
+        let mut builder = DeviceBuilder::new()
             .ipv4(ipv4, prefix_len, Some(destination))
-            .mtu(mtu)
-            .build_async()
-            .context("tun-rs build_async failed")?;
+            .mtu(mtu);
+
+        if desired_name.starts_with("tun") {
+            builder = builder.name(desired_name);
+        }
+
+        let device = builder.build_async().context("tun-rs build_async failed")?;
+
+        let created_name = device
+            .name()
+            .context("failed to query created tun interface name")?;
+
+        if created_name != desired_name {
+            rename_interface(&created_name, desired_name)?;
+        }
 
         if let Some(ipv6_cfg) = ipv6 {
             add_ipv6_address(&device, ipv6_cfg)?;
         }
 
-        Ok(Self { inner: device })
+        Ok(Self {
+            inner: device,
+            interface_name: desired_name.to_string(),
+        })
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -110,7 +126,7 @@ impl TunQueue {
 
     #[cfg(target_os = "freebsd")]
     pub fn interface_name(&self) -> Option<String> {
-        self.inner.name().ok()
+        Some(self.interface_name.clone())
     }
 }
 
@@ -184,6 +200,19 @@ fn destroy_interface(ifname: &str) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         tracing::warn!(%ifname, %stderr, "failed to destroy interface");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "freebsd")]
+fn rename_interface(from: &str, to: &str) -> Result<()> {
+    let output = Command::new("ifconfig")
+        .args([from, "name", to])
+        .output()
+        .with_context(|| format!("failed to rename interface {from} to {to}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        anyhow::bail!("`ifconfig {from} name {to}` failed: {stderr}");
     }
     Ok(())
 }
