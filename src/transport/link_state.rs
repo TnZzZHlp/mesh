@@ -26,6 +26,7 @@ pub struct LinkState {
     pub heartbeat_timeout_count: u8,
 }
 
+
 impl Default for LinkState {
     fn default() -> Self {
         Self::new()
