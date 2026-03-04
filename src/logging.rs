@@ -40,7 +40,7 @@ pub fn init(config: &LoggingConfig) -> Result<Option<tracing_appender::non_block
             .with(file_layer)
             .try_init()
             .context("failed to initialize tracing subscriber")?;
-            
+
         Ok(Some(file_guard))
     } else {
         tracing_subscriber::registry()
@@ -48,7 +48,7 @@ pub fn init(config: &LoggingConfig) -> Result<Option<tracing_appender::non_block
             .with(stdout_layer)
             .try_init()
             .context("failed to initialize tracing subscriber")?;
-            
+
         Ok(None)
     }
 }

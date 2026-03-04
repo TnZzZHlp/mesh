@@ -609,7 +609,7 @@ impl PeerManager {
 
         let mut configured = state.configured_endpoints.clone();
         configured.sort_by_key(|e| std::cmp::Reverse(e.ts_ms));
-        for entry in configured.into_iter().filter(is_fresh) {
+        for entry in configured {
             if is_connectable(entry.addr) && seen.insert(entry.addr) {
                 output.push(entry.addr);
             }
