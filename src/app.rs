@@ -39,6 +39,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
 const ROUTE_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 const TUN_RECV_BUFFER_SIZE: usize = 65_535;
 const TUN_TX_BATCH_SIZE: usize = 8;
+const TUN_RX_BATCH_SIZE: usize = 32;
 #[cfg(target_os = "freebsd")]
 const FREEBSD_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -431,78 +432,82 @@ async fn tun_to_transport(
     peer_manager: Arc<PeerManager>,
     session_manager: Arc<SessionManager>,
 ) -> Result<()> {
-    let mut buf = BytesMut::with_capacity(TUN_RECV_BUFFER_SIZE);
-    loop {
-        let payload = recv_tun_payload(&queue, &mut buf, TUN_RECV_BUFFER_SIZE)
-            .await
-            .with_context(|| format!("queue {queue_id}: read failed"))?;
+    let mtu = TUN_RECV_BUFFER_SIZE;
+    let batch_size = TUN_RX_BATCH_SIZE;
+    let mut original_buffer = vec![0u8; mtu * batch_size];
+    let mut bufs: Vec<BytesMut> = (0..batch_size)
+        .map(|_| BytesMut::with_capacity(mtu))
+        .collect();
+    let mut sizes = vec![0usize; batch_size];
 
-        match Router::route_outbound(&payload, &peer_manager) {
-            Ok(decision) => {
-                let hostname = peer_manager
-                    .get_hostname(decision.node_id)
-                    .unwrap_or_else(|| "-".to_string());
-                if let Some(res) = session_manager
-                    .send_data(&decision.node_id, payload, Some(decision.path))
-                    .await
-                {
-                    match res {
-                        Err(e) => {
-                            error!(%decision.node_id, %hostname, error = %e, "向节点发送数据失败");
+    loop {
+        let count = recv_tun_batch(&queue, &mut original_buffer, &mut bufs, &mut sizes, mtu)
+            .await
+            .with_context(|| format!("queue {queue_id}: batch read failed"))?;
+
+        for i in 0..count {
+            let payload = bufs[i].split_to(sizes[i]).freeze();
+
+            match Router::route_outbound(&payload, &peer_manager) {
+                Ok(decision) => {
+                    let hostname = peer_manager
+                        .get_hostname(decision.node_id)
+                        .unwrap_or_else(|| "-".to_string());
+                    if let Some(res) = session_manager
+                        .send_data(&decision.node_id, payload.clone(), Some(decision.path))
+                        .await
+                    {
+                        match res {
+                            Err(e) => {
+                                error!(%decision.node_id, %hostname, error = %e, "向节点发送数据失败");
+                            }
+                            Ok(_path) => {
+                                let now_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis()
+                                    as u64;
+                                let _ = peer_manager.report_link_event(
+                                    decision.node_id,
+                                    crate::transport::link_state::LinkEvent::QuicOk,
+                                    now_ms,
+                                );
+                            }
                         }
-                        Ok(_path) => {
-                            let now_ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
-                            let _ = peer_manager.report_link_event(
-                                decision.node_id,
-                                crate::transport::link_state::LinkEvent::QuicOk,
-                                now_ms,
-                            );
-                        }
+                    } else {
+                        debug!(%decision.node_id, %hostname, "路由目标没有活跃会话");
                     }
-                } else {
-                    debug!(%decision.node_id, %hostname, "路由目标没有活跃会话");
                 }
-            }
-            Err(e) => {
-                trace_packet_error(&payload, e);
+                Err(e) => {
+                    trace_packet_error(&payload, e);
+                }
             }
         }
     }
 }
 
-async fn recv_tun_payload(
+async fn recv_tun_batch(
     queue: &TunQueue,
-    buf: &mut BytesMut,
-    recv_buf_size: usize,
-) -> std::io::Result<Bytes> {
-    buf.clear();
-    buf.reserve(recv_buf_size);
+    original_buffer: &mut [u8],
+    bufs: &mut [BytesMut],
+    sizes: &mut [usize],
+    mtu: usize,
+) -> std::io::Result<usize> {
+    for buf in bufs.iter_mut() {
+        buf.clear();
+        buf.reserve(mtu);
+    }
+    sizes.fill(0);
 
-    let spare = buf.spare_capacity_mut();
-    let max_len = recv_buf_size.min(spare.len());
-    if max_len == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "recv buffer has no writable capacity",
-        ));
-    }
-    let recv_buf =
-        unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), max_len) };
-    let len = queue.recv(recv_buf).await?;
-    if len > max_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "received packet exceeds buffer size",
-        ));
-    }
-    unsafe {
-        buf.advance_mut(len);
+    let count = queue.recv_batch(original_buffer, bufs, sizes, 0).await?;
+
+    for i in 0..count {
+        unsafe {
+            bufs[i].advance_mut(sizes[i]);
+        }
     }
 
-    Ok(buf.split_to(len).freeze())
+    Ok(count)
 }
 
 fn trace_packet_error(payload: &[u8], e: anyhow::Error) {
