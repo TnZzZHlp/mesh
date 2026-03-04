@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use anyhow::{Context, Result};
 
 use crate::control::peer_manager::{PeerManager, RouteDecision};
+use crate::time::now_ms;
 
 pub struct Router;
 
@@ -11,12 +12,8 @@ const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 impl Router {
     pub fn route_outbound(packet: &[u8], peers: &PeerManager) -> Result<RouteDecision> {
         let dst_ip = parse_ip_dst(packet).context("failed to parse outbound packet destination")?;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
         peers
-            .resolve_dst_with_endpoint_ttl(dst_ip, now_ms, LEARNED_ENDPOINT_MAX_AGE_MS)
+            .resolve_dst_with_endpoint_ttl(dst_ip, now_ms(), LEARNED_ENDPOINT_MAX_AGE_MS)
             .with_context(|| format!("no route for virtual destination {dst_ip}"))
     }
 }

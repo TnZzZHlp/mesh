@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 #[cfg(target_os = "freebsd")]
 use tokio::process::Command as ProcessCommand;
@@ -31,6 +31,7 @@ use crate::nat::{collect_private_addrs, is_public_routable_addr};
 use crate::proto::gossip::GossipPush;
 use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord, TransportKind};
 use crate::proto::wire::{GossipPushWire, NodeRecordWire, WireEndpoint, WireMessage};
+use crate::time::now_ms;
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::{QuicAcceptError, QuicEndpoint};
 use crate::tun::device::{Ipv6Config, TunQueue};
@@ -94,10 +95,7 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
         });
     }
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
+    let now_ms = now_ms();
 
     let hostname = args.hostname.clone().or_else(get_hostname);
     let advertise_routes =
@@ -462,15 +460,10 @@ async fn tun_to_transport(
                                 error!(%decision.node_id, %hostname, error = %e, "向节点发送数据失败");
                             }
                             Ok(_path) => {
-                                let now_ms = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis()
-                                    as u64;
                                 let _ = peer_manager.report_link_event(
                                     decision.node_id,
                                     crate::transport::link_state::LinkEvent::QuicOk,
-                                    now_ms,
+                                    now_ms(),
                                 );
                             }
                         }
@@ -622,10 +615,7 @@ async fn handle_incoming_link(
             let node_id = record.node_id;
             let hostname = record.hostname.as_deref().unwrap_or("-");
 
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
+            let now_ms = now_ms();
             let result = worker.peers.upsert_record(record.clone(), now_ms);
 
             if matches!(result, UpdateResult::RejectedInvalidSignature) {
@@ -725,10 +715,7 @@ async fn connect_to_peer(
             let node_id = record.node_id;
             let hostname = record.hostname.as_deref().unwrap_or("-");
 
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
+            let now_ms = now_ms();
             let result = worker.peers.upsert_record(record.clone(), now_ms);
 
             if matches!(result, UpdateResult::RejectedInvalidSignature) {
@@ -812,10 +799,7 @@ fn register_and_spawn_session(
         },
     );
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let now_ms = now_ms();
     worker
         .peers
         .add_observed_endpoint_at(node_id, remote_addr, now_ms);
@@ -862,10 +846,7 @@ async fn send_endpoint_report(
     remote_node_id: NodeId,
 ) {
     let addrs = socket_addrs_to_wire(&build_endpoint_report_addrs(local_record, local_addrs));
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let ts_ms = now_ms();
 
     let node_id = local_record.node_id;
     let msg = WireMessage::EndpointReport {

@@ -13,6 +13,7 @@ use tracing::{info, warn};
 use crate::nat::is_public_routable_addr;
 use crate::proto::gossip::{GossipDigest, GossipPush, records_to_digests};
 use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord};
+use crate::time::now_ms;
 use crate::transport::link_state::{LinkEvent, LinkPath, LinkState, Transition};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -381,13 +382,11 @@ impl PeerManager {
                 let mut record = state.node_record.clone();
 
                 if record.endpoints.is_empty() {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-
-                    let candidates =
-                        Self::merge_endpoint_candidates(state, now_ms, LEARNED_ENDPOINT_MAX_AGE_MS);
+                    let candidates = Self::merge_endpoint_candidates(
+                        state,
+                        now_ms(),
+                        LEARNED_ENDPOINT_MAX_AGE_MS,
+                    );
 
                     record.endpoints = candidates.into_iter().map(Endpoint::new_quic).collect();
                 }
@@ -415,11 +414,7 @@ impl PeerManager {
     }
 
     pub fn add_observed_endpoint(&self, node_id: NodeId, addr: SocketAddr) {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        self.add_observed_endpoint_at(node_id, addr, now_ms);
+        self.add_observed_endpoint_at(node_id, addr, now_ms());
     }
 
     pub fn add_observed_endpoint_at(&self, node_id: NodeId, addr: SocketAddr, ts_ms: u64) {

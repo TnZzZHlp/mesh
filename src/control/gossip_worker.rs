@@ -19,6 +19,7 @@ use crate::proto::node_record::{NodeId, NodeRecord};
 use crate::proto::wire::{
     GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireEndpoint, WireMessage,
 };
+use crate::time::now_ms as time_now_ms;
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::link_state::LinkEvent;
 use crate::transport::quic::QuicEndpoint;
@@ -89,10 +90,7 @@ impl GossipWorker {
             let endpoint = crate::proto::node_record::Endpoint::new_quic(addr);
             record.add_endpoint(endpoint.clone());
 
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
+            let now_ms = time_now_ms();
             record.ts_ms = now_ms.max(record.ts_ms.saturating_add(1));
 
             if let Err(e) = record.sign(self.local_signing_key.as_ref()) {
@@ -228,10 +226,7 @@ impl GossipWorker {
             let hostname = hostname.as_str();
             info!(%node_id, %hostname, %virtual_ip, ?endpoints, "尝试连接新发现的节点");
 
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
+            let now_ms = time_now_ms();
             let quic_endpoints =
                 worker
                     .peers
@@ -519,10 +514,7 @@ pub fn spawn_session_loop(
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    time_now_ms()
 }
 
 async fn attempt_session_rebind(

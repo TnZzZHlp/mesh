@@ -5,5 +5,6 @@ pub mod core;
 pub mod logging;
 pub mod nat;
 pub mod proto;
+pub mod time;
 pub mod transport;
 pub mod tun;
