@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
+use crossbeam_queue::ArrayQueue;
 use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, StreamId};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -152,28 +153,23 @@ struct StreamEntry {
 }
 
 struct StreamPool {
-    pool: Vec<StreamEntry>,
-    max_size: usize,
+    pool: ArrayQueue<StreamEntry>,
 }
 
 impl StreamPool {
-    fn new(pool_size: usize, max_size: usize) -> Self {
-        let pool_size = pool_size.clamp(1, MAX_POOL_SIZE);
-        let max_size = max_size.clamp(pool_size, MAX_POOL_SIZE);
+    fn new(_pool_size: usize, max_size: usize) -> Self {
+        let max_size = max_size.clamp(1, MAX_POOL_SIZE);
         Self {
-            pool: Vec::with_capacity(pool_size),
-            max_size,
+            pool: ArrayQueue::new(max_size),
         }
     }
 
-    fn acquire(&mut self) -> Option<StreamEntry> {
+    fn pop(&self) -> Option<StreamEntry> {
         self.pool.pop()
     }
 
-    fn release(&mut self, stream: StreamEntry) {
-        if self.pool.len() < self.max_size {
-            self.pool.push(stream);
-        }
+    fn push(&self, stream: StreamEntry) {
+        let _ = self.pool.push(stream);
     }
 }
 
@@ -233,22 +229,20 @@ fn spawn_recv_loop(mut recv: RecvStream, inbound_tx: mpsc::Sender<Bytes>) {
     });
 }
 
-async fn return_send_stream(pool: &Arc<Mutex<StreamPool>>, stream: StreamEntry) {
-    let mut guard = pool.lock().await;
-    guard.release(stream);
+fn return_send_stream(pool: &Arc<StreamPool>, stream: StreamEntry) {
+    pool.push(stream);
 }
 
 async fn acquire_send_stream(
     conn: &Connection,
-    pool: &Arc<Mutex<StreamPool>>,
+    pool: &Arc<StreamPool>,
     inbound_tx: &mpsc::Sender<Bytes>,
     force_new: bool,
 ) -> std::io::Result<StreamEntry> {
-    if !force_new {
-        let mut guard = pool.lock().await;
-        if let Some(stream) = guard.acquire() {
-            return Ok(stream);
-        }
+    if !force_new
+        && let Some(stream) = pool.pop()
+    {
+        return Ok(stream);
     }
 
     let (send, recv) = conn.open_bi().await.map_err(map_connection_error)?;
@@ -267,14 +261,14 @@ async fn write_packet_on_stream(stream: &mut SendStream, payload: &Bytes) -> std
 
 async fn send_with_retry(
     conn: &Connection,
-    pool: &Arc<Mutex<StreamPool>>,
+    pool: &Arc<StreamPool>,
     inbound_tx: &mpsc::Sender<Bytes>,
     payload: &Bytes,
 ) -> std::io::Result<()> {
     let mut stream = acquire_send_stream(conn, pool, inbound_tx, false).await?;
     match write_packet_on_stream(&mut stream.send, payload).await {
         Ok(()) => {
-            return_send_stream(pool, stream).await;
+            return_send_stream(pool, stream);
             Ok(())
         }
         Err(first_err) => {
@@ -283,7 +277,7 @@ async fn send_with_retry(
             let mut retry_stream = acquire_send_stream(conn, pool, inbound_tx, true).await?;
             match write_packet_on_stream(&mut retry_stream.send, payload).await {
                 Ok(()) => {
-                    return_send_stream(pool, retry_stream).await;
+                    return_send_stream(pool, retry_stream);
                     Ok(())
                 }
                 Err(retry_err) => {
@@ -328,7 +322,7 @@ impl QuicLink {
         max_pool_size: usize,
     ) -> (JoinHandle<()>, JoinHandle<()>) {
         let send_conn = self.conn.clone();
-        let stream_pool = Arc::new(Mutex::new(StreamPool::new(pool_size, max_pool_size)));
+        let stream_pool = Arc::new(StreamPool::new(pool_size, max_pool_size));
         let send_pool = stream_pool.clone();
         let send_inbound_tx = inbound_tx.clone();
         let send_task = tokio::spawn(async move {
@@ -361,7 +355,7 @@ impl QuicLink {
                     }
                 };
 
-                return_send_stream(&recv_pool, StreamEntry::new(send)).await;
+                return_send_stream(&recv_pool, StreamEntry::new(send));
                 spawn_recv_loop(recv, inbound_tx_clone.clone());
             }
             drop(inbound_tx);
@@ -445,13 +439,13 @@ mod tests {
 
         let client_conn = client_link.conn.clone();
         let server_conn = server_link.conn.clone();
-        let pool = Arc::new(Mutex::new(StreamPool::new(1, 1)));
+        let pool = Arc::new(StreamPool::new(1, 1));
         let (inbound_tx, mut inbound_rx) = mpsc::channel(8);
 
         let (bad_send, _bad_recv) = client_conn.open_bi().await.expect("open bad stream failed");
         let mut bad_entry = StreamEntry::new(bad_send);
         let _ = bad_entry.send.reset(quinn::VarInt::from_u32(1));
-        return_send_stream(&pool, bad_entry).await;
+        return_send_stream(&pool, bad_entry);
 
         let payload = Bytes::from_static(b"retry-payload");
         send_with_retry(&client_conn, &pool, &inbound_tx, &payload)
