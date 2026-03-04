@@ -502,9 +502,7 @@ async fn recv_tun_payload(
         buf.advance_mut(len);
     }
 
-    let payload = Bytes::copy_from_slice(&buf[..len]);
-    buf.clear();
-    Ok(payload)
+    Ok(buf.split_to(len).freeze())
 }
 
 fn trace_packet_error(payload: &[u8], e: anyhow::Error) {
