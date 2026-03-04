@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 pub struct TunQueue {
@@ -154,16 +154,11 @@ impl TunQueue {
 
     #[cfg(target_os = "linux")]
     pub async fn send_batch_bytes(&self, packets: &[Bytes]) -> std::io::Result<usize> {
-        if packets.is_empty() {
-            return Ok(0);
+        let mut total = 0;
+        for payload in packets {
+            total += self.inner.send(payload).await?;
         }
-
-        let mut bufs: Vec<BytesMut> = packets
-            .iter()
-            .map(|payload| BytesMut::from(payload.as_ref()))
-            .collect();
-        let mut gro_table = Default::default();
-        self.inner.send_multiple(&mut gro_table, &mut bufs, 0).await
+        Ok(total)
     }
 
     #[cfg(not(target_os = "linux"))]

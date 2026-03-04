@@ -239,9 +239,7 @@ async fn acquire_send_stream(
     inbound_tx: &mpsc::Sender<Bytes>,
     force_new: bool,
 ) -> std::io::Result<StreamEntry> {
-    if !force_new
-        && let Some(stream) = pool.pop()
-    {
+    if !force_new && let Some(stream) = pool.pop() {
         return Ok(stream);
     }
 
