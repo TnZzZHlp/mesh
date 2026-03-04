@@ -10,7 +10,7 @@ pub struct LoggingConfig {
     pub file_log_path: Option<PathBuf>,
 }
 
-pub fn init(config: &LoggingConfig) -> Result<()> {
+pub fn init(config: &LoggingConfig) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
     let level = if config.verbose {
         Level::DEBUG
     } else {
@@ -27,7 +27,7 @@ pub fn init(config: &LoggingConfig) -> Result<()> {
             Compression::OnRotate(1),
             None,
         );
-        let (file_writer, _file_guard) = tracing_appender::non_blocking(file_appender);
+        let (file_writer, file_guard) = tracing_appender::non_blocking(file_appender);
         let file_layer = fmt::layer()
             .with_target(false)
             .compact()
@@ -40,13 +40,15 @@ pub fn init(config: &LoggingConfig) -> Result<()> {
             .with(file_layer)
             .try_init()
             .context("failed to initialize tracing subscriber")?;
+            
+        Ok(Some(file_guard))
     } else {
         tracing_subscriber::registry()
             .with(env_filter)
             .with(stdout_layer)
             .try_init()
             .context("failed to initialize tracing subscriber")?;
+            
+        Ok(None)
     }
-
-    Ok(())
 }

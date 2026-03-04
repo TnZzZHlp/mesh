@@ -8,7 +8,7 @@ use mesh::logging::{self, LoggingConfig};
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = extract_logging_config(&cli);
-    logging::init(&config)?;
+    let _guard = logging::init(&config)?;
     run(cli).await
 }
 
