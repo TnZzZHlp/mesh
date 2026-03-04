@@ -599,8 +599,22 @@ async fn handle_incoming_link(
         )))
         .await;
 
-    match session.recv().await {
-        Ok((_path, WireMessage::NodeRecord(wire))) => {
+    let handshake_timeout = Duration::from_secs(5);
+    let handshake_result = tokio::time::timeout(handshake_timeout, async {
+        loop {
+            match session.recv().await {
+                Ok((_path, WireMessage::NodeRecord(wire))) => break Ok(wire),
+                Ok(msg) => {
+                    debug!(?msg, "在 NodeRecord 握手完成前收到其他消息，已忽略");
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    })
+    .await;
+
+    match handshake_result {
+        Ok(Ok(wire)) => {
             let record = NodeRecord::from(wire);
             let node_id = record.node_id;
             let hostname = record.hostname.as_deref().unwrap_or("-");
@@ -645,11 +659,11 @@ async fn handle_incoming_link(
             );
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
         }
-        Ok(_) => {
-            warn!("匿名会话的首条消息不是 NodeRecord；正在关闭");
-        }
-        Err(e) => {
+        Ok(Err(e)) => {
             error!(error = ?e, "从匿名会话接收身份识别失败");
+        }
+        Err(_) => {
+            warn!("匿名会话握手超时；正在关闭");
         }
     }
 }
@@ -688,8 +702,22 @@ async fn connect_to_peer(
         )))
         .await;
 
-    match session.recv().await {
-        Ok((_path, WireMessage::NodeRecord(wire))) => {
+    let handshake_timeout = Duration::from_secs(5);
+    let handshake_result = tokio::time::timeout(handshake_timeout, async {
+        loop {
+            match session.recv().await {
+                Ok((_path, WireMessage::NodeRecord(wire))) => break Ok(wire),
+                Ok(msg) => {
+                    debug!(?msg, "在 NodeRecord 握手完成前收到其他消息，已忽略");
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    })
+    .await;
+
+    match handshake_result {
+        Ok(Ok(wire)) => {
             let record = NodeRecord::from(wire);
             let node_id = record.node_id;
             let hostname = record.hostname.as_deref().unwrap_or("-");
@@ -747,11 +775,11 @@ async fn connect_to_peer(
 
             send_endpoint_report(&local_record, &worker, &private_addrs, node_id).await;
         }
-        Ok(_) => {
-            warn!("匿名会话的首条消息不是 NodeRecord；正在关闭");
-        }
-        Err(e) => {
+        Ok(Err(e)) => {
             error!(error = ?e, "从匿名会话接收身份识别失败");
+        }
+        Err(_) => {
+            warn!("匿名会话握手超时；正在关闭");
         }
     }
 

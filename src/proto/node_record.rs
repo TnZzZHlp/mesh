@@ -350,4 +350,3 @@ fn mask_ipv6(ip: Ipv6Addr, prefix_len: u8) -> Ipv6Addr {
     };
     Ipv6Addr::from(raw & mask)
 }
-

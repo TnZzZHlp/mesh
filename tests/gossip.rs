@@ -1,5 +1,5 @@
+use mesh::proto::gossip::{GossipDigest, compute_missing_for_remote, compute_pull};
 use mesh::proto::node_record::NodeId;
-use mesh::proto::gossip::{compute_missing_for_remote, compute_pull, GossipDigest};
 
 fn id(v: u8) -> NodeId {
     let mut n = [0_u8; 32];

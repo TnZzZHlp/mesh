@@ -1,13 +1,13 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use bytes::Bytes;
-use tokio::sync::mpsc;
 use ed25519_dalek::SigningKey;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use tokio::sync::mpsc;
 
 use mesh::app::{
-    dedup_socket_addrs_stable, socket_addrs_to_wire, build_endpoint_report_addrs,
-    parse_advertise_routes, drain_transport_batch
+    build_endpoint_report_addrs, dedup_socket_addrs_stable, drain_transport_batch,
+    parse_advertise_routes, socket_addrs_to_wire,
 };
-use mesh::proto::node_record::{NodeRecord, Endpoint, AdvertisedRoute};
+use mesh::proto::node_record::{AdvertisedRoute, Endpoint, NodeRecord};
 
 #[test]
 fn dedup_socket_addrs_stable_keeps_first_seen_order() {
@@ -106,8 +106,7 @@ fn parse_advertise_routes_parses_and_dedups() {
     );
     assert_eq!(
         routes[1],
-        AdvertisedRoute::new(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0)), 64)
-            .unwrap()
+        AdvertisedRoute::new(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0)), 64).unwrap()
     );
 }
 
@@ -123,9 +122,8 @@ fn parse_advertise_routes_rejects_local_host_route() {
 
 #[test]
 fn parse_advertise_routes_rejects_invalid_cidr() {
-    let err =
-        parse_advertise_routes(Some("192.168.2.0"), IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)))
-            .unwrap_err();
+    let err = parse_advertise_routes(Some("192.168.2.0"), IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)))
+        .unwrap_err();
     assert!(err.to_string().contains("invalid CIDR"));
 }
 

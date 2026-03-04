@@ -122,4 +122,3 @@ pub fn collect_private_addrs(listen: SocketAddr, configured: &[SocketAddr]) -> V
 
     out
 }
-

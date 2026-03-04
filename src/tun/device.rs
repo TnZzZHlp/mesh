@@ -332,4 +332,3 @@ pub fn summarize_packet(packet: &[u8]) -> String {
         ),
     }
 }
-

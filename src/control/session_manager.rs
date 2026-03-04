@@ -236,4 +236,3 @@ impl SessionManager {
         results
     }
 }
-

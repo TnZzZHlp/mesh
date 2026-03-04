@@ -3,7 +3,9 @@ use mesh::control::session::{HeartbeatState, RecvError, Session};
 use mesh::proto::node_record::NodeId;
 use mesh::proto::wire::WireMessage;
 use mesh::transport::channel::OutboundPacket;
-use mesh::transport::dual_link::{DualLinkRuntime, DualLinkTransport, SelectionPolicy, SendTimeouts};
+use mesh::transport::dual_link::{
+    DualLinkRuntime, DualLinkTransport, SelectionPolicy, SendTimeouts,
+};
 use mesh::transport::link_state::LinkPath;
 use tokio::sync::mpsc;
 

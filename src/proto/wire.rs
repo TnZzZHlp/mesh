@@ -352,4 +352,3 @@ impl WireMessage {
             .context("failed to deserialize WireMessage")
     }
 }
-

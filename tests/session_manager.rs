@@ -4,7 +4,9 @@ use mesh::control::session_manager::{SessionHandle, SessionKind, SessionManager}
 use mesh::proto::node_record::NodeId;
 use mesh::proto::wire::WireMessage;
 use mesh::transport::channel::OutboundPacket;
-use mesh::transport::dual_link::{DualLinkRuntime, DualLinkTransport, SelectionPolicy, SendTimeouts};
+use mesh::transport::dual_link::{
+    DualLinkRuntime, DualLinkTransport, SelectionPolicy, SendTimeouts,
+};
 use tokio::sync::mpsc;
 
 fn build_mock_session_handle(id: u8) -> (SessionHandle, mpsc::Receiver<OutboundPacket>) {

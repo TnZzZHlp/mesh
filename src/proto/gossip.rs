@@ -71,4 +71,3 @@ fn digest_map(digests: &[GossipDigest]) -> HashMap<NodeId, GossipDigest> {
     }
     map
 }
-

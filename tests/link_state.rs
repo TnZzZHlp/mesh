@@ -1,4 +1,4 @@
-use mesh::transport::link_state::{LinkState, LinkPath, LinkEvent};
+use mesh::transport::link_state::{LinkEvent, LinkPath, LinkState};
 
 #[test]
 fn link_state_starts_with_quic_direct() {

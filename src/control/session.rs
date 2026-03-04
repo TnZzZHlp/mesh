@@ -159,4 +159,3 @@ impl Session {
         self.heartbeat.consecutive_losses.load(Ordering::Relaxed)
     }
 }
-

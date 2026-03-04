@@ -1,6 +1,6 @@
-use std::net::SocketAddr;
 use clap::Parser;
 use mesh::cli::{Cli, Command};
+use std::net::SocketAddr;
 
 #[test]
 fn daemon_args_peers_parses_comma_separated_with_bracketed_ipv6() {
