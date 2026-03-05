@@ -5,16 +5,18 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.102"
+base64 = "0.22.1"
 bytes = "1.11.1"
 clap = { version = "4.5.60", features = ["derive"] }
-crossbeam-queue = "0.3"
+crossbeam-queue = "0.3.12"
 dashmap = "6.1.0"
-ed25519-dalek = "2.2.0"
+ed25519-dalek = { version = "2.2.0", features = ["pkcs8"] }
 hostname = "0.4.2"
 quinn = { version = "0.11.9", default-features = false, features = [
     "runtime-tokio",
     "rustls-ring",
 ] }
+rcgen = "0.14.7"
 rustls = { version = "0.23.37", default-features = false, features = [
     "std",
     "ring",
@@ -23,7 +25,7 @@ rustls-pki-types = { version = "1.14.0", features = ["alloc", "std"] }
 rkyv = { version = "0.8.15", features = ["bytes-1"] }
 sha2 = "0.10.9"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.140"
+serde_json = "1.0.149"
 tokio = { version = "1.50.0", features = [
     "macros",
     "rt-multi-thread",
@@ -36,7 +38,7 @@ tokio = { version = "1.50.0", features = [
 ] }
 tokio-rustls = "0.26.4"
 tracing = "0.1.44"
-tracing-appender = "0.2.3"
+tracing-appender = "0.2.4"
 tracing-subscriber = { version = "0.3.22", features = [
     "env-filter",
     "fmt",
@@ -46,6 +48,9 @@ tun-rs = { version = "2.8.2", features = ["async"] }
 rand = { version = "0.10.0", features = ["std"] }
 if-addrs = "0.15.0"
 ipnet = "2.12.0"
-iptrie = "0.11"
-file-rotate = "0.8"
-socket2 = "0.6.1"
+iptrie = "0.11.1"
+file-rotate = "0.8.0"
+hex = "0.4.3"
+socket2 = "0.6.2"
+x509-parser = "0.18.1"
+pkcs8 = { version = "0.10.2", features = ["pem"] }

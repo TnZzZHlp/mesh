@@ -49,33 +49,33 @@
 ### 1.2 密码学模块 `src/crypto.rs`
 
 **实现内容**:
-- [ ] 定义密钥类型
+- [x] 定义密钥类型
   ```rust
   struct KeyPair {
       secret: ed25519_dalek::SigningKey,
       public: ed25519_dalek::VerifyingKey,
   }
   ```
-- [ ] 实现 `KeyPair::generate() -> KeyPair` - 生成新密钥对
-- [ ] 实现 `KeyPair::from_base64(secret_b64: &str) -> Result<KeyPair>`
-- [ ] 实现 `KeyPair::to_base64(&self) -> (String, String)` - 返回 (secret_b64, public_b64)
-- [ ] 实现 `KeyPair::sign(&self, message: &[u8]) -> Signature`
-- [ ] 实现 `verify(public_key: &VerifyingKey, message: &[u8], signature: &Signature) -> bool`
-- [ ] 实现 `generate_self_signed_cert(keypair: &KeyPair) -> Result<(Certificate, PrivateKey)>`
+- [x] 实现 `KeyPair::generate() -> KeyPair` - 生成新密钥对
+- [x] 实现 `KeyPair::from_base64(secret_b64: &str) -> Result<KeyPair>`
+- [x] 实现 `KeyPair::to_base64(&self) -> (String, String)` - 返回 (secret_b64, public_b64)
+- [x] 实现 `KeyPair::sign(&self, message: &[u8]) -> Signature`
+- [x] 实现 `verify(public_key: &VerifyingKey, message: &[u8], signature: &Signature) -> bool`
+- [x] 实现 `generate_self_signed_cert(keypair: &KeyPair) -> Result<(Certificate, PrivateKey)>`
   - 使用 rcgen 或手写生成自签名证书
   - 公钥作为证书 Subject Alternative Name
-- [ ] 实现 `verify_peer_cert(cert: &Certificate, expected_public_key: &VerifyingKey) -> bool`
+- [x] 实现 `verify_peer_cert(cert: &Certificate, expected_public_key: &VerifyingKey) -> bool`
 
 **测试计划**:
-- [ ] `test_keypair_generate` - 生成密钥对成功
-- [ ] `test_keypair_to_from_base64` - Base64 编解码往返正确
-- [ ] `test_keypair_from_invalid_base64` - 无效 Base64 返回错误
-- [ ] `test_sign_verify_success` - 签名验证成功
-- [ ] `test_sign_verify_wrong_key` - 错误公钥验证失败
-- [ ] `test_sign_verify_tampered_message` - 篡改消息验证失败
-- [ ] `test_generate_self_signed_cert` - 生成证书成功
-- [ ] `test_verify_peer_cert_success` - 证书验证成功
-- [ ] `test_verify_peer_cert_wrong_key` - 公钥不匹配验证失败
+- [x] `test_keypair_generate` - 生成密钥对成功
+- [x] `test_keypair_to_from_base64` - Base64 编解码往返正确
+- [x] `test_keypair_from_invalid_base64` - 无效 Base64 返回错误
+- [x] `test_sign_verify_success` - 签名验证成功
+- [x] `test_sign_verify_wrong_key` - 错误公钥验证失败
+- [x] `test_sign_verify_tampered_message` - 篡改消息验证失败
+- [x] `test_generate_self_signed_cert` - 生成证书成功
+- [x] `test_verify_peer_cert_success` - 证书验证成功
+- [x] `test_verify_peer_cert_wrong_key` - 公钥不匹配验证失败
 
 **验收标准**:
 - 所有单元测试通过

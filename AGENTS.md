@@ -26,6 +26,18 @@ cargo test --test-threads=1    # Run tests sequentially
 cargo fmt && cargo clippy -- -D warnings && cargo test
 ```
 
+## Dependency Management
+
+When adding new dependencies:
+```bash
+cargo add <package-name>           # Add dependency (uses latest version)
+cargo add <package-name> --features <features>  # Add with features
+```
+
+**IMPORTANT**: Always use `cargo add` to add dependencies. This ensures the
+latest version is used and Cargo.toml is properly updated. Do NOT manually
+edit Cargo.toml dependencies section unless absolutely necessary.
+
 ## Code Style
 
 ### Comments
@@ -49,6 +61,8 @@ use std::str::FromStr;
 use anyhow::{bail, Context, Result};
 use ipnet::IpNet;
 use serde::Deserialize;
+
+use crate::other_module::Type;
 ```
 
 ### Formatting
@@ -66,10 +80,11 @@ use serde::Deserialize;
 
 ### Naming Conventions
 
-- Structs: PascalCase (e.g., `InterfaceConfig`, `PeerConfig`)
+- Structs: PascalCase (e.g., `InterfaceConfig`, `PeerConfig`, `KeyPair`)
 - Functions: snake_case (e.g., `parse_address`, `from_file`)
-- Constants: SCREAMING_SNAKE_CASE (e.g., `DEFAULT_PORT`)
+- Constants: SCREAMING_SNAKE_CASE (e.g., `DEFAULT_PORT`, `ED25519_OID`)
 - Module names: snake_case (e.g., `config`, `crypto`)
+- Test functions: `test_<function>_<scenario>` (e.g., `test_parse_valid_config`)
 
 ### Error Handling
 
@@ -99,16 +114,23 @@ pub fn validate(&self) -> Result<()> {
 - Public fields when needed: `pub address: String`
 - Use `#[serde(default)]` for optional fields with defaults
 
+### Async Code
+
+- Use `tokio` runtime for async operations
+- Entry point: `#[tokio::main]` for binaries
+- Test functions: `#[tokio::test]` for async tests
+
 ## Project Structure
 
 ```
 src/
 ├── lib.rs          # Library entry point, exports public API
 ├── config.rs       # Configuration parsing
-├── crypto.rs       # Cryptographic operations (TODO)
+├── crypto.rs       # Cryptographic operations (Ed25519, certificates)
 ├── main.rs         # Binary entry point
 tests/
 ├── config_test.rs  # Integration tests for config module
+├── crypto_test.rs  # Integration tests for crypto module
 ```
 
 ## Module Organization
@@ -117,12 +139,14 @@ tests/
 2. Add `pub mod module_name;` in `src/lib.rs`
 3. Export public types: `pub use module_name::{TypeA, TypeB};`
 4. Create `tests/module_name_test.rs` for integration tests
+5. Import in tests: `use mesh::module_name::TypeName;`
 
 ## Testing
 
 - Integration tests: `tests/` directory
 - Import: `use mesh::module_name::TypeName;`
 - Naming: `test_<function>_<scenario>` (e.g., `test_parse_valid_config`)
+- Unit tests can be in same file with `#[cfg(test)] mod tests { }`
 
 ## Key Dependencies
 
@@ -135,6 +159,9 @@ tests/
 | `quinn` | QUIC protocol implementation |
 | `tokio` | Async runtime |
 | `tracing` | Logging and diagnostics |
+| `base64` | Base64 encoding/decoding |
+| `rcgen` | Certificate generation |
+| `rustls` | TLS implementation |
 
 ## Defaults
 
