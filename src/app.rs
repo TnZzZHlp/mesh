@@ -12,15 +12,13 @@ use tokio::process::Command as ProcessCommand;
 use anyhow::{Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use ed25519_dalek::SigningKey;
+use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::cli::{DaemonArgs, get_hostname};
-use crate::control::gossip_worker::{
-    GossipConfig, GossipWorker, gossip_sync_loop, spawn_session_loop,
-};
+use crate::control::p2p_worker::{P2pConfig, P2pWorker, spawn_session_loop};
 use crate::control::peer_manager::{PeerManager, UpdateResult};
 use crate::control::route_manager::RouteManager;
 use crate::control::session::Session;
@@ -28,9 +26,8 @@ use crate::control::session_manager::{SessionHandle, SessionKind, SessionManager
 use crate::control::socket;
 use crate::core::router::Router;
 use crate::nat::{collect_private_addrs, is_public_routable_addr};
-use crate::proto::gossip::GossipPush;
 use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord, TransportKind};
-use crate::proto::wire::{GossipPushWire, NodeRecordWire, WireEndpoint, WireMessage};
+use crate::proto::wire::{NodeRecordWire, WireEndpoint, WireMessage};
 use crate::time::now_ms;
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::{QuicAcceptError, QuicEndpoint};
@@ -152,17 +149,17 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
     }
 
     let session_manager = Arc::new(SessionManager::new(local_record.node_id));
-    let mut gossip_worker = GossipWorker::new(
+    let mut p2p_worker = P2pWorker::new(
         peer_manager.clone(),
         session_manager.clone(),
         local_record.clone(),
         Arc::new(signing_key),
-        GossipConfig::default(),
+        P2pConfig::default(),
     );
 
     let endpoint = Arc::new(QuicEndpoint::bind(args.bind)?);
     let local_addr = endpoint.local_addr()?;
-    gossip_worker.set_endpoint(endpoint.clone());
+    p2p_worker.set_endpoint(endpoint.clone());
 
     let bootstrap_candidates = dedup_socket_addrs_stable(&args.peers);
 
@@ -213,28 +210,9 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
         set.spawn(transport_to_tun(first_queue.clone(), transport_rx));
     }
 
-    let (gossip_tx, gossip_rx) = broadcast::channel(128);
-
-    let gw = gossip_worker.clone();
-    let g_tx = gossip_tx.clone();
-    set.spawn(async move {
-        gossip_sync_loop(gw, Duration::from_secs(5), g_tx).await;
-        Ok(())
-    });
-
-    let sm = session_manager.clone();
-    set.spawn(async move {
-        let mut rx = gossip_rx.resubscribe();
-        while let Ok(msg) = rx.recv().await {
-            sm.broadcast(&msg).await;
-        }
-        Ok(())
-    });
-
     let ep = endpoint.clone();
-    let worker = gossip_worker.clone();
+    let worker = p2p_worker.clone();
     let tx = transport_tx.clone();
-    let g_tx = gossip_tx.clone();
     let private = private_addrs.clone();
     set.spawn(async move {
         loop {
@@ -245,7 +223,6 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
                         link,
                         worker.clone(),
                         tx.clone(),
-                        g_tx.clone(),
                         private.clone(),
                     ));
                 }
@@ -264,9 +241,8 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
 
     if !bootstrap_candidates.is_empty() {
         let ep = endpoint.clone();
-        let worker = gossip_worker.clone();
+        let worker = p2p_worker.clone();
         let tx = transport_tx.clone();
-        let g_tx = gossip_tx.clone();
         let private = private_addrs.clone();
         let candidates = bootstrap_candidates.clone();
         tokio::spawn(async move {
@@ -278,7 +254,6 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
                     &candidates,
                     worker.clone(),
                     tx.clone(),
-                    g_tx.clone(),
                     private.clone(),
                 )
                 .await
@@ -457,7 +432,13 @@ async fn tun_to_transport(
                     {
                         match res {
                             Err(e) => {
-                                error!(%decision.node_id, %hostname, error = %e, "向节点发送数据失败");
+                                warn!(
+                                    %decision.node_id,
+                                    %hostname,
+                                    path = ?decision.path,
+                                    error = %e,
+                                    "向节点发送数据失败"
+                                );
                             }
                             Ok(_path) => {
                                 let _ = peer_manager.report_link_event(
@@ -468,7 +449,7 @@ async fn tun_to_transport(
                             }
                         }
                     } else {
-                        debug!(%decision.node_id, %hostname, "路由目标没有活跃会话");
+                        warn!(%decision.node_id, %hostname, "路由目标没有活跃会话");
                     }
                 }
                 Err(e) => {
@@ -573,9 +554,8 @@ pub fn drain_transport_batch(
 
 async fn handle_incoming_link(
     link: crate::transport::quic::QuicLink,
-    worker: GossipWorker,
+    worker: P2pWorker,
     transport_tx: mpsc::Sender<Bytes>,
-    gossip_tx: broadcast::Sender<WireMessage>,
     private_addrs: Arc<Vec<SocketAddr>>,
 ) {
     let remote_addr = link.remote_address();
@@ -634,11 +614,7 @@ async fn handle_incoming_link(
             }
 
             if matches!(result, UpdateResult::Inserted) {
-                info!(%node_id, %hostname, "发现新节点，广播到网络");
-                let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
-                    records: vec![record.clone()],
-                }));
-                let _ = gossip_tx.send(msg);
+                info!(%node_id, %hostname, "发现新节点并建立会话");
             }
 
             register_and_spawn_session(
@@ -664,9 +640,8 @@ async fn handle_incoming_link(
 async fn connect_to_peer(
     endpoint: Arc<QuicEndpoint>,
     peer_candidates: &[SocketAddr],
-    worker: GossipWorker,
+    worker: P2pWorker,
     transport_tx: mpsc::Sender<Bytes>,
-    gossip_tx: broadcast::Sender<WireMessage>,
     private_addrs: Arc<Vec<SocketAddr>>,
 ) -> Result<()> {
     let candidates = dedup_socket_addrs_stable(peer_candidates);
@@ -746,11 +721,7 @@ async fn connect_to_peer(
                 .add_observed_endpoint_at(node_id, remote_addr, now_ms);
 
             if matches!(result, UpdateResult::Inserted) {
-                info!(%node_id, %hostname, "发现新节点，广播到网络");
-                let msg = WireMessage::GossipPush(GossipPushWire::from(GossipPush {
-                    records: vec![record.clone()],
-                }));
-                let _ = gossip_tx.send(msg);
+                info!(%node_id, %hostname, "发现新节点并建立会话");
             }
 
             register_and_spawn_session(
@@ -781,7 +752,7 @@ fn register_and_spawn_session(
     session: Session,
     node_id: NodeId,
     session_kind: SessionKind,
-    worker: GossipWorker,
+    worker: P2pWorker,
     transport_tx: mpsc::Sender<Bytes>,
     remote_addr: SocketAddr,
     configured_addr: Option<SocketAddr>,
@@ -841,7 +812,7 @@ fn is_propagatable_addr(addr: SocketAddr) -> bool {
 
 async fn send_endpoint_report(
     local_record: &NodeRecord,
-    worker: &GossipWorker,
+    worker: &P2pWorker,
     local_addrs: &[SocketAddr],
     remote_node_id: NodeId,
 ) {

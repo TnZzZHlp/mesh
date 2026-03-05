@@ -2,6 +2,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
+use tracing::{debug, trace};
 
 use crate::control::session::Session;
 use crate::proto::node_record::NodeId;
@@ -95,6 +96,7 @@ impl SessionManager {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         handle.session_id = session_id;
         self.sessions.entry(node_id).or_default().put(handle);
+        debug!(%node_id, session_id, "insert: 注册新会话");
         session_id
     }
 
@@ -122,6 +124,7 @@ impl SessionManager {
             let _ = self.sessions.remove(node_id);
         }
 
+        debug!(%node_id, session_id, removed, "remove_if_session: 移除会话");
         removed
     }
 
@@ -153,8 +156,11 @@ impl SessionManager {
     ) -> Option<Result<LinkPath, anyhow::Error>> {
         let candidates = self.sessions.get(node_id)?.preferred_order(preferred_path);
         if candidates.is_empty() {
+            debug!(%node_id, ?preferred_path, "send_to: 无可用会话");
             return None;
         }
+
+        trace!(%node_id, candidates = candidates.len(), ?preferred_path, "send_to: 尝试发送");
 
         let payload = match msg.encode() {
             Ok(encoded) => Bytes::from(encoded),
@@ -164,7 +170,10 @@ impl SessionManager {
         let mut last_error = None;
         for handle in candidates {
             match handle.session.send_payload(payload.clone()).await {
-                Ok(path) => return Some(Ok(path)),
+                Ok(path) => {
+                    trace!(%node_id, ?path, "send_to: 发送成功");
+                    return Some(Ok(path));
+                }
                 Err(err) => last_error = Some(err),
             }
         }

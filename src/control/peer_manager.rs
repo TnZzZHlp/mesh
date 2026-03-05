@@ -8,10 +8,9 @@ use std::sync::{OnceLock, RwLock};
 use dashmap::DashMap;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use iptrie::{IpLCTrieMap, IpRTrieMap};
-use tracing::{info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::nat::is_public_routable_addr;
-use crate::proto::gossip::{GossipDigest, GossipPush, records_to_digests};
 use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord};
 use crate::time::now_ms;
 use crate::transport::link_state::{LinkEvent, LinkPath, LinkState, Transition};
@@ -66,15 +65,6 @@ pub struct RouteDecision {
 pub struct EndpointInfoSnapshot {
     pub addrs: Vec<SocketAddr>,
     pub ts_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct GossipApplyStats {
-    pub inserted: usize,
-    pub updated: usize,
-    pub ignored: usize,
-    pub rejected: usize,
-    pub duplicate: usize,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -266,20 +256,6 @@ impl PeerManager {
         }
     }
 
-    pub fn apply_gossip_push(&self, push: GossipPush, now_ms: u64) -> GossipApplyStats {
-        let mut stats = GossipApplyStats::default();
-        for record in push.records {
-            match self.upsert_record(record, now_ms) {
-                UpdateResult::Inserted => stats.inserted += 1,
-                UpdateResult::Updated => stats.updated += 1,
-                UpdateResult::IgnoredStale => stats.ignored += 1,
-                UpdateResult::RejectedInvalidSignature => stats.rejected += 1,
-                UpdateResult::RejectedDuplicateVirtualIp => stats.duplicate += 1,
-            }
-        }
-        stats
-    }
-
     pub fn resolve_dst(&self, dst_ip: IpAddr) -> Option<RouteDecision> {
         let node_id = self.resolve_node_for_destination(dst_ip)?;
         self.route_for_node(node_id, u64::MAX, u64::MAX)
@@ -310,6 +286,15 @@ impl PeerManager {
 
         if rendered.is_empty() {
             rendered = state.node_record.endpoints.clone();
+            if rendered.is_empty() {
+                debug!(
+                    %node_id,
+                    learned_count = state.learned_endpoints.len(),
+                    configured_count = state.configured_endpoints.len(),
+                    record_count = state.node_record.endpoints.len(),
+                    "route_for_node: 无可用端点"
+                );
+            }
         }
 
         Some(RouteDecision {
@@ -394,11 +379,6 @@ impl PeerManager {
                 record
             })
             .collect()
-    }
-
-    pub fn snapshot_digests(&self) -> Vec<GossipDigest> {
-        let records = self.snapshot_records();
-        records_to_digests(&records)
     }
 
     pub fn update_local_endpoints(&self, node_id: NodeId, endpoint: Endpoint) {
@@ -596,6 +576,7 @@ impl PeerManager {
 
         let mut learned = state.learned_endpoints.clone();
         learned.sort_by_key(|e| std::cmp::Reverse(e.ts_ms));
+        let learned_fresh_count = learned.iter().filter(|e| is_fresh(e)).count();
         for entry in learned.into_iter().filter(is_fresh) {
             if is_connectable(entry.addr) && seen.insert(entry.addr) {
                 output.push(entry.addr);
@@ -614,6 +595,29 @@ impl PeerManager {
             if is_connectable(endpoint.addr) && seen.insert(endpoint.addr) {
                 output.push(endpoint.addr);
             }
+        }
+
+        if output.is_empty() {
+            debug!(
+                node_id = %state.node_record.node_id,
+                learned_total = state.learned_endpoints.len(),
+                learned_fresh = learned_fresh_count,
+                configured = state.configured_endpoints.len(),
+                record = state.node_record.endpoints.len(),
+                now_ms,
+                max_age_ms,
+                "merge_endpoint_candidates: 无可用端点"
+            );
+        } else {
+            trace!(
+                node_id = %state.node_record.node_id,
+                output_count = output.len(),
+                learned_total = state.learned_endpoints.len(),
+                learned_fresh = learned_fresh_count,
+                configured = state.configured_endpoints.len(),
+                record = state.node_record.endpoints.len(),
+                "merge_endpoint_candidates: 端点合并完成"
+            );
         }
 
         output

@@ -5,6 +5,7 @@ use bytes::Bytes;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tracing::{trace, warn};
 
 use crate::transport::channel::OutboundPacket;
 use crate::transport::link_state::LinkPath;
@@ -120,6 +121,7 @@ impl DualLinkTransport {
     }
 
     pub async fn send(&self, payload: Bytes) -> Result<LinkPath, SendError> {
+        trace!(policy = ?self.policy, payload_len = payload.len(), "send: 开始发送");
         match self.policy {
             SelectionPolicy::PreferQuic => self.send_quic(payload).await,
         }
@@ -127,10 +129,19 @@ impl DualLinkTransport {
 
     pub async fn recv(&self) -> Option<(LinkPath, Bytes)> {
         let mut quic_rx = self.quic_rx.lock().await;
-        quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p))
+        let result = quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p));
+        if let Some((path, ref bytes)) = result {
+            trace!(?path, len = bytes.len(), "recv: 接收到数据");
+        }
+        result
     }
 
     async fn send_quic(&self, payload: Bytes) -> Result<LinkPath, SendError> {
+        trace!(
+            timeout_ms = self.send_timeouts.quic.as_millis(),
+            payload_len = payload.len(),
+            "send_quic: QUIC发送"
+        );
         let quic_tx = self.quic_tx.clone();
         let quic_timeout = self.send_timeouts.quic;
 
@@ -144,6 +155,13 @@ async fn timed_send(
     path: LinkPath,
     deadline: Duration,
 ) -> Result<LinkPath, SendError> {
+    trace!(
+        ?path,
+        timeout_ms = deadline.as_millis(),
+        payload_len = payload.len(),
+        "timed_send: 等待发送"
+    );
+
     let (ack_tx, ack_rx) = oneshot::channel();
     let packet = OutboundPacket {
         payload,
@@ -153,6 +171,7 @@ async fn timed_send(
     match timeout(deadline, tx.send(packet)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
+            warn!(?path, kind = ?SendErrorKind::Closed, error = %e, "timed_send: 发送通道已关闭");
             return Err(SendError {
                 error: e.into(),
                 path,
@@ -160,6 +179,7 @@ async fn timed_send(
             });
         }
         Err(e) => {
+            warn!(?path, kind = ?SendErrorKind::Timeout, "timed_send: 发送超时");
             return Err(SendError {
                 error: e.into(),
                 path,
@@ -169,21 +189,33 @@ async fn timed_send(
     }
 
     match timeout(deadline, ack_rx).await {
-        Ok(Ok(Ok(()))) => Ok(path),
-        Ok(Ok(Err(e))) => Err(SendError {
-            error: e.into(),
-            path,
-            kind: SendErrorKind::Io,
-        }),
-        Ok(Err(e)) => Err(SendError {
-            error: e.into(),
-            path,
-            kind: SendErrorKind::Closed,
-        }),
-        Err(e) => Err(SendError {
-            error: e.into(),
-            path,
-            kind: SendErrorKind::Timeout,
-        }),
+        Ok(Ok(Ok(()))) => {
+            trace!(?path, "timed_send: 发送成功");
+            Ok(path)
+        }
+        Ok(Ok(Err(e))) => {
+            warn!(?path, kind = ?SendErrorKind::Io, error = %e, "timed_send: IO错误");
+            Err(SendError {
+                error: e.into(),
+                path,
+                kind: SendErrorKind::Io,
+            })
+        }
+        Ok(Err(e)) => {
+            warn!(?path, kind = ?SendErrorKind::Closed, error = %e, "timed_send: ACK通道已关闭");
+            Err(SendError {
+                error: e.into(),
+                path,
+                kind: SendErrorKind::Closed,
+            })
+        }
+        Err(e) => {
+            warn!(?path, kind = ?SendErrorKind::Timeout, "timed_send: 等待ACK超时");
+            Err(SendError {
+                error: e.into(),
+                path,
+                kind: SendErrorKind::Timeout,
+            })
+        }
     }
 }

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::RwLock;
 
@@ -8,17 +7,12 @@ use tokio::sync::mpsc;
 use tracing::trace;
 use tracing::{debug, error, info, warn};
 
-use crate::control::peer_manager::{GossipApplyStats, PeerManager, UpdateResult};
+use crate::control::peer_manager::{PeerManager, UpdateResult};
 use crate::control::session::Session;
 use crate::control::session_manager::{SessionHandle, SessionKind, SessionManager};
 use crate::nat::is_public_routable_addr;
-use crate::proto::gossip::{
-    GossipPull, GossipPush, GossipSync, compute_missing_for_remote, compute_pull,
-};
 use crate::proto::node_record::{NodeId, NodeRecord};
-use crate::proto::wire::{
-    GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireEndpoint, WireMessage,
-};
+use crate::proto::wire::{NodeRecordWire, WireEndpoint, WireMessage};
 use crate::time::now_ms as time_now_ms;
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::link_state::LinkEvent;
@@ -30,12 +24,12 @@ const HEARTBEAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1)
 const HEARTBEAT_MAX_CONSECUTIVE_LOSSES: u32 = 2;
 
 #[derive(Debug, Clone)]
-pub struct GossipConfig {
+pub struct P2pConfig {
     pub fanout: usize,
     pub max_push_records: usize,
 }
 
-impl Default for GossipConfig {
+impl Default for P2pConfig {
     fn default() -> Self {
         Self {
             fanout: 2,
@@ -45,29 +39,27 @@ impl Default for GossipConfig {
 }
 
 #[derive(Debug, Clone)]
-pub struct GossipWorker {
+pub struct P2pWorker {
     pub peers: Arc<PeerManager>,
     pub sessions: Arc<SessionManager>,
     pub local_record: Arc<RwLock<NodeRecord>>,
     local_signing_key: Arc<SigningKey>,
-    config: GossipConfig,
     endpoint: Option<Arc<QuicEndpoint>>,
 }
 
-impl GossipWorker {
+impl P2pWorker {
     pub fn new(
         peers: Arc<PeerManager>,
         sessions: Arc<SessionManager>,
         local_record: NodeRecord,
         local_signing_key: Arc<SigningKey>,
-        config: GossipConfig,
+        _config: P2pConfig,
     ) -> Self {
         Self {
             peers,
             sessions,
             local_record: Arc::new(RwLock::new(local_record)),
             local_signing_key,
-            config,
             endpoint: None,
         }
     }
@@ -102,240 +94,13 @@ impl GossipWorker {
             info!(%addr, "从对端观察到新的外部地址，已添加到本地记录");
         }
     }
-
-    pub fn build_sync(&self) -> GossipSync {
-        let digests = self.peers.snapshot_digests();
-        GossipSync {
-            digests,
-            push_hint: self.config.max_push_records as u16,
-        }
-    }
-
-    pub fn build_new_node_push(record: &NodeRecord) -> WireMessage {
-        WireMessage::GossipPush(GossipPushWire::from(GossipPush {
-            records: vec![record.clone()],
-        }))
-    }
-
-    pub fn handle_sync(&self, remote_sync: &GossipSync) -> (GossipPull, Vec<NodeId>) {
-        let local = self.peers.snapshot_digests();
-        let pull = compute_pull(&remote_sync.digests, &local);
-        let missing_for_remote = compute_missing_for_remote(&remote_sync.digests, &local);
-        (pull, missing_for_remote)
-    }
-
-    pub fn build_push_from_pull(&self, pull: &GossipPull) -> GossipPush {
-        let want: HashSet<NodeId> = pull.want.iter().copied().collect();
-        let records = self
-            .peers
-            .snapshot_records()
-            .into_iter()
-            .filter(|record| want.contains(&record.node_id))
-            .take(self.config.max_push_records)
-            .collect();
-
-        GossipPush { records }
-    }
-
-    pub fn build_push_for_missing(&self, missing: &[NodeId]) -> GossipPush {
-        let want: HashSet<NodeId> = missing.iter().copied().collect();
-        let records = self
-            .peers
-            .snapshot_records()
-            .into_iter()
-            .filter(|record| want.contains(&record.node_id))
-            .take(self.config.max_push_records)
-            .collect();
-
-        GossipPush { records }
-    }
-
-    pub fn apply_push(
-        &self,
-        push: GossipPush,
-        now_ms: u64,
-        transport_tx: mpsc::Sender<Bytes>,
-    ) -> GossipApplyStats {
-        let local_node_id = self.local_record.read().unwrap().node_id;
-        let mut stats = GossipApplyStats::default();
-        for record in push.records {
-            if record.node_id == local_node_id {
-                stats.ignored += 1;
-                continue;
-            }
-            let res = self.peers.upsert_record(record.clone(), now_ms);
-            match res {
-                UpdateResult::Inserted => {
-                    debug!(
-                        node_id = %record.node_id,
-                        virtual_ip = %record.virtual_ip,
-                        endpoints = ?record.endpoints,
-                        epoch = record.epoch,
-                        ts_ms = record.ts_ms,
-                        "收到新节点记录"
-                    );
-                    stats.inserted += 1;
-                    self.maybe_connect_new_peer(record, transport_tx.clone());
-                }
-                UpdateResult::Updated => {
-                    debug!(
-                        node_id = %record.node_id,
-                        virtual_ip = %record.virtual_ip,
-                        endpoints = ?record.endpoints,
-                        epoch = record.epoch,
-                        ts_ms = record.ts_ms,
-                        "更新节点记录"
-                    );
-                    stats.updated += 1;
-                    if !self
-                        .sessions
-                        .contains_kind(&record.node_id, SessionKind::Quic)
-                    {
-                        self.maybe_connect_new_peer(record, transport_tx.clone());
-                    }
-                }
-                UpdateResult::IgnoredStale => stats.ignored += 1,
-                UpdateResult::RejectedInvalidSignature => stats.rejected += 1,
-                UpdateResult::RejectedDuplicateVirtualIp => stats.duplicate += 1,
-            }
-        }
-        stats
-    }
-
-    pub fn maybe_connect_new_peer(&self, record: NodeRecord, transport_tx: mpsc::Sender<Bytes>) {
-        let node_id = record.node_id;
-        let hostname = record.hostname.clone().unwrap_or_else(|| "-".to_string());
-        let virtual_ip = record.virtual_ip;
-        let endpoints = record.endpoints.clone();
-        let local_node_id = self.local_record.read().unwrap().node_id;
-        if self.sessions.contains_kind(&node_id, SessionKind::Quic) || node_id == local_node_id {
-            return;
-        }
-
-        let Some(endpoint) = self.endpoint.clone() else {
-            let hostname = hostname.as_str();
-            error!(%node_id, %hostname, "未设置 QuicEndpoint，无法连接新节点");
-            return;
-        };
-
-        let sessions = self.sessions.clone();
-        let worker = self.clone();
-        let local_record = self.get_local_record();
-
-        tokio::spawn(async move {
-            let hostname = hostname.as_str();
-            info!(%node_id, %hostname, %virtual_ip, ?endpoints, "尝试连接新发现的节点");
-
-            let now_ms = time_now_ms();
-            let quic_endpoints =
-                worker
-                    .peers
-                    .connection_candidates(node_id, now_ms, LEARNED_ENDPOINT_MAX_AGE_MS);
-
-            if quic_endpoints.is_empty() {
-                warn!(%node_id, %hostname, "未找到发现节点的 QUIC 端点，尝试向已连接节点查询 EndpointInfo");
-                request_endpoint_info(sessions.clone(), node_id).await;
-                return;
-            }
-
-            let Some((link, candidate, elapsed)) =
-                endpoint.connect_best(&quic_endpoints).await.ok()
-            else {
-                warn!(%node_id, %hostname, "连接发现节点失败：全部端点均不可达，尝试查询 EndpointInfo");
-                request_endpoint_info(sessions.clone(), node_id).await;
-                return;
-            };
-            info!(%node_id, %hostname, %candidate, rtt_ms = elapsed.as_millis(), "发现节点连接成功（最小时延候选）");
-
-            let (transport, runtime) = DualLinkTransport::with_quic_only(
-                link,
-                SelectionPolicy::PreferQuic,
-                SendTimeouts::default(),
-                1024,
-            );
-            let session = Session::new(node_id, transport, runtime);
-
-            let _ = session
-                .send(&WireMessage::NodeRecord(NodeRecordWire::from(
-                    &local_record,
-                )))
-                .await;
-
-            let (data_tx, _data_rx) = mpsc::channel(1024);
-            let session_id = sessions.insert(
-                node_id,
-                SessionHandle {
-                    session_id: 0,
-                    session: session.clone(),
-                    data_tx,
-                    kind: SessionKind::Quic,
-                },
-            );
-
-            info!(%node_id, %hostname, "已连接到发现节点");
-            crate::control::gossip_worker::spawn_session_loop(
-                session,
-                SessionKind::Quic,
-                session_id,
-                worker,
-                transport_tx,
-            );
-        });
-    }
-
-    pub fn handle_gossip_message(
-        &self,
-        msg: &WireMessage,
-        now_ms: u64,
-        transport_tx: mpsc::Sender<Bytes>,
-    ) -> Vec<WireMessage> {
-        match msg {
-            WireMessage::GossipSync(wire_sync) => {
-                let sync = GossipSync::from(wire_sync.clone());
-                let (pull, missing) = self.handle_sync(&sync);
-                let mut replies = Vec::new();
-
-                if !pull.want.is_empty() {
-                    replies.push(WireMessage::GossipPull(GossipPullWire::from(pull)));
-                }
-
-                if !missing.is_empty() {
-                    let push = self.build_push_for_missing(&missing);
-                    if !push.records.is_empty() {
-                        replies.push(WireMessage::GossipPush(GossipPushWire::from(push)));
-                    }
-                }
-
-                replies
-            }
-            WireMessage::GossipPull(wire_pull) => {
-                let pull = GossipPull::from(wire_pull.clone());
-                let push = self.build_push_from_pull(&pull);
-                if push.records.is_empty() {
-                    vec![]
-                } else {
-                    vec![WireMessage::GossipPush(GossipPushWire::from(push))]
-                }
-            }
-            WireMessage::GossipPush(wire_push) => {
-                let push = GossipPush::from(wire_push.clone());
-                self.apply_push(push, now_ms, transport_tx);
-                vec![]
-            }
-            _ => vec![],
-        }
-    }
-
-    pub fn fanout(&self) -> usize {
-        self.config.fanout
-    }
 }
 
 pub fn spawn_session_loop(
     session: Session,
     session_kind: SessionKind,
     session_id: u64,
-    worker: GossipWorker,
+    worker: P2pWorker,
     transport_tx: mpsc::Sender<Bytes>,
 ) {
     let node_id = *session.node_id();
@@ -450,14 +215,6 @@ pub fn spawn_session_loop(
                                 ts_ms,
                             );
                         }
-                        WireMessage::GossipSync(_)
-                        | WireMessage::GossipPull(_)
-                        | WireMessage::GossipPush(_) => {
-                            let replies = worker.handle_gossip_message(&msg, now_ms, transport_tx.clone());
-                            for reply in replies {
-                                let _ = session.send(&reply).await;
-                            }
-                        }
                     }
                 }
                 _ = heartbeat_tick.tick() => {
@@ -483,6 +240,7 @@ pub fn spawn_session_loop(
 
                     let (seq, ts_ms) = session.next_heartbeat_ping(now_ms);
                     let ping = WireMessage::HeartbeatPing { ts_ms, seq };
+                    trace!(%node_id, %hostname, seq, ts_ms, "发送 HeartbeatPing");
                     if let Err(e) = session.send(&ping).await {
                         warn!(%node_id, %hostname, error = %e, "发送 HeartbeatPing 失败");
                         let _ = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
@@ -502,7 +260,6 @@ pub fn spawn_session_loop(
         sessions.remove_if_session(&node_id, session_id);
         info!(%node_id, %hostname, %session_kind, "会话已关闭，尝试重连");
 
-        // 尝试 QUIC 重连
         if session_kind == SessionKind::Quic
             && attempt_session_rebind(node_id, worker.clone(), transport_tx.clone()).await
         {
@@ -519,14 +276,16 @@ fn now_ms() -> u64 {
 
 async fn attempt_session_rebind(
     node_id: NodeId,
-    worker: GossipWorker,
+    worker: P2pWorker,
     transport_tx: mpsc::Sender<Bytes>,
 ) -> bool {
     if worker.sessions.contains_kind(&node_id, SessionKind::Quic) {
+        debug!(%node_id, "attempt_session_rebind: 会话已存在，跳过重连");
         return true;
     }
 
     let Some(endpoint) = worker.endpoint.clone() else {
+        warn!(%node_id, "attempt_session_rebind: 无可用QUIC端点");
         return false;
     };
 
@@ -539,11 +298,14 @@ async fn attempt_session_rebind(
                 .peers
                 .connection_candidates(node_id, now_ms(), LEARNED_ENDPOINT_MAX_AGE_MS);
         if candidates.is_empty() {
+            warn!(%node_id, "attempt_session_rebind: 无可用连接候选，重连失败");
             return false;
         }
 
+        debug!(%node_id, candidates = candidates.len(), "attempt_session_rebind: 尝试连接候选");
+
         if let Ok((link, candidate, elapsed)) = endpoint.connect_best(&candidates).await {
-            debug!(%node_id, %candidate, rtt_ms = elapsed.as_millis(), "重连候选成功（最小时延）");
+            info!(%node_id, %candidate, rtt_ms = elapsed.as_millis(), "attempt_session_rebind: 重连成功");
 
             let (transport, runtime) = DualLinkTransport::with_quic_only(
                 link,
@@ -573,6 +335,7 @@ async fn attempt_session_rebind(
             return true;
         }
 
+        debug!(%node_id, backoff_ms, "attempt_session_rebind: 连接失败，等待重试");
         tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
     }
@@ -593,27 +356,4 @@ fn socket_addrs_to_wire_endpoints(addrs: Vec<std::net::SocketAddr>) -> Vec<WireE
         .map(crate::proto::node_record::Endpoint::new_quic)
         .map(|e| WireEndpoint::from(&e))
         .collect()
-}
-
-async fn request_endpoint_info(sessions: Arc<SessionManager>, target: NodeId) {
-    let msg = WireMessage::EndpointQuery { target: target.0 };
-    for peer in sessions.node_ids() {
-        let _ = sessions.send_to(&peer, &msg, None).await;
-    }
-}
-
-pub async fn gossip_sync_loop(
-    worker: GossipWorker,
-    interval: std::time::Duration,
-    tx: tokio::sync::broadcast::Sender<WireMessage>,
-) {
-    let mut ticker = tokio::time::interval(interval);
-    loop {
-        ticker.tick().await;
-        let sync = worker.build_sync();
-        let msg = WireMessage::GossipSync(GossipSyncWire::from(sync));
-        if tx.send(msg).is_err() {
-            break;
-        }
-    }
 }

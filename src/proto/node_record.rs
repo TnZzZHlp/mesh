@@ -275,14 +275,6 @@ impl NodeRecord {
         (self.epoch, self.ts_ms) > (old.epoch, old.ts_ms)
     }
 
-    pub fn digest(&self) -> super::gossip::GossipDigest {
-        super::gossip::GossipDigest {
-            node_id: self.node_id,
-            epoch: self.epoch,
-            ts_ms: self.ts_ms,
-        }
-    }
-
     pub fn has_endpoint(&self, addr: SocketAddr) -> bool {
         self.endpoints.iter().any(|e| e.addr == addr)
     }

@@ -12,7 +12,7 @@ pub struct LoggingConfig {
 
 pub fn init(config: &LoggingConfig) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
     let level = if config.verbose {
-        Level::DEBUG
+        Level::TRACE
     } else {
         Level::INFO
     };

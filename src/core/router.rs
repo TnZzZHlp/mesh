@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, Result};
+use tracing::{debug, trace};
 
 use crate::control::peer_manager::{PeerManager, RouteDecision};
 use crate::time::now_ms;
@@ -12,9 +13,24 @@ const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 impl Router {
     pub fn route_outbound(packet: &[u8], peers: &PeerManager) -> Result<RouteDecision> {
         let dst_ip = parse_ip_dst(packet).context("failed to parse outbound packet destination")?;
-        peers
-            .resolve_dst_with_endpoint_ttl(dst_ip, now_ms(), LEARNED_ENDPOINT_MAX_AGE_MS)
-            .with_context(|| format!("no route for virtual destination {dst_ip}"))
+        trace!(%dst_ip, "route_outbound: 开始路由查找");
+
+        match peers.resolve_dst_with_endpoint_ttl(dst_ip, now_ms(), LEARNED_ENDPOINT_MAX_AGE_MS) {
+            Some(decision) => {
+                trace!(
+                    %dst_ip,
+                    node_id = %decision.node_id,
+                    path = ?decision.path,
+                    endpoints = ?decision.endpoints,
+                    "route_outbound: 路由解析成功"
+                );
+                Ok(decision)
+            }
+            None => {
+                debug!(%dst_ip, "route_outbound: 路由解析失败，未找到目标节点");
+                Err(anyhow::anyhow!("no route for virtual destination {dst_ip}"))
+            }
+        }
     }
 }
 

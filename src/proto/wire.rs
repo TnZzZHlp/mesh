@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use crate::proto::gossip::{GossipDigest, GossipPull, GossipPush, GossipSync};
 use crate::proto::node_record::{AdvertisedRoute, NodeId, NodeRecord};
 
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -45,29 +44,6 @@ pub enum WireIpAddr {
 }
 
 #[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-pub struct GossipDigestWire {
-    pub node_id: [u8; 32],
-    pub epoch: u64,
-    pub ts_ms: u64,
-}
-
-#[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-pub struct GossipSyncWire {
-    pub digests: Vec<GossipDigestWire>,
-    pub push_hint: u16,
-}
-
-#[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-pub struct GossipPullWire {
-    pub want: Vec<[u8; 32]>,
-}
-
-#[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-pub struct GossipPushWire {
-    pub records: Vec<NodeRecordWire>,
-}
-
-#[derive(Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum WireMessage {
     Data(Bytes),
     HeartbeatPing {
@@ -92,9 +68,6 @@ pub enum WireMessage {
         addrs: Vec<WireEndpoint>,
         ts_ms: u64,
     },
-    GossipSync(GossipSyncWire),
-    GossipPull(GossipPullWire),
-    GossipPush(GossipPushWire),
 }
 
 impl From<std::net::IpAddr> for WireIpAddr {
@@ -219,80 +192,6 @@ impl TryFrom<WireRoutePrefix> for AdvertisedRoute {
     }
 }
 
-impl From<GossipDigest> for GossipDigestWire {
-    fn from(value: GossipDigest) -> Self {
-        Self {
-            node_id: value.node_id.0,
-            epoch: value.epoch,
-            ts_ms: value.ts_ms,
-        }
-    }
-}
-
-impl From<GossipDigestWire> for GossipDigest {
-    fn from(value: GossipDigestWire) -> Self {
-        Self {
-            node_id: NodeId(value.node_id),
-            epoch: value.epoch,
-            ts_ms: value.ts_ms,
-        }
-    }
-}
-
-impl From<GossipSync> for GossipSyncWire {
-    fn from(value: GossipSync) -> Self {
-        Self {
-            digests: value
-                .digests
-                .into_iter()
-                .map(GossipDigestWire::from)
-                .collect(),
-            push_hint: value.push_hint,
-        }
-    }
-}
-
-impl From<GossipSyncWire> for GossipSync {
-    fn from(value: GossipSyncWire) -> Self {
-        Self {
-            digests: value.digests.into_iter().map(GossipDigest::from).collect(),
-            push_hint: value.push_hint,
-        }
-    }
-}
-
-impl From<GossipPull> for GossipPullWire {
-    fn from(value: GossipPull) -> Self {
-        Self {
-            want: value.want.into_iter().map(|id| id.0).collect(),
-        }
-    }
-}
-
-impl From<GossipPullWire> for GossipPull {
-    fn from(value: GossipPullWire) -> Self {
-        Self {
-            want: value.want.into_iter().map(NodeId).collect(),
-        }
-    }
-}
-
-impl From<GossipPush> for GossipPushWire {
-    fn from(value: GossipPush) -> Self {
-        Self {
-            records: value.records.iter().map(NodeRecordWire::from).collect(),
-        }
-    }
-}
-
-impl From<GossipPushWire> for GossipPush {
-    fn from(value: GossipPushWire) -> Self {
-        Self {
-            records: value.records.into_iter().map(NodeRecord::from).collect(),
-        }
-    }
-}
-
 impl WireMessage {
     pub fn encoded_len_hint(&self) -> usize {
         const BASE_OVERHEAD: usize = 64;
@@ -314,21 +213,6 @@ impl WireMessage {
                 BASE_OVERHEAD + 48 + (addrs.len() * 32)
             }
             Self::EndpointQuery { .. } => 48,
-            Self::GossipSync(sync) => BASE_OVERHEAD + 16 + (sync.digests.len() * 56),
-            Self::GossipPull(pull) => BASE_OVERHEAD + 8 + (pull.want.len() * 32),
-            Self::GossipPush(push) => {
-                let records_bytes: usize = push
-                    .records
-                    .iter()
-                    .map(|record| {
-                        let endpoints_bytes = record.endpoints.len() * 32;
-                        let routes_bytes = record.advertise_routes.len() * 24;
-                        let hostname_bytes = record.hostname.as_ref().map_or(0, String::len);
-                        160 + endpoints_bytes + routes_bytes + hostname_bytes + record.sig.len()
-                    })
-                    .sum();
-                BASE_OVERHEAD + records_bytes
-            }
         }
     }
 

@@ -1,12 +1,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::Bytes;
-use mesh::proto::gossip::{GossipDigest, GossipPull, GossipPush, GossipSync};
 use mesh::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord, TransportKind};
-use mesh::proto::wire::{
-    GossipPullWire, GossipPushWire, GossipSyncWire, NodeRecordWire, WireEndpoint, WireIpAddr,
-    WireMessage,
-};
+use mesh::proto::wire::{NodeRecordWire, WireEndpoint, WireIpAddr, WireMessage};
 
 fn test_node_record() -> NodeRecord {
     NodeRecord {
@@ -105,70 +101,6 @@ fn node_record_roundtrip() {
         assert_eq!(recovered.sig, record.sig);
     } else {
         panic!("expected NodeRecord variant");
-    }
-}
-
-#[test]
-fn gossip_sync_roundtrip() {
-    let sync = GossipSync {
-        digests: vec![
-            GossipDigest {
-                node_id: NodeId([1u8; 32]),
-                epoch: 1,
-                ts_ms: 100,
-            },
-            GossipDigest {
-                node_id: NodeId([2u8; 32]),
-                epoch: 2,
-                ts_ms: 200,
-            },
-        ],
-        push_hint: 64,
-    };
-    let msg = WireMessage::GossipSync(GossipSyncWire::from(sync));
-    let encoded = msg.encode().unwrap();
-    let decoded = WireMessage::decode(&encoded).unwrap();
-
-    if let WireMessage::GossipSync(wire) = decoded {
-        let recovered = GossipSync::from(wire);
-        assert_eq!(recovered.digests.len(), 2);
-        assert_eq!(recovered.push_hint, 64);
-    } else {
-        panic!("expected GossipSync variant");
-    }
-}
-
-#[test]
-fn gossip_pull_roundtrip() {
-    let pull = GossipPull {
-        want: vec![NodeId([1u8; 32]), NodeId([2u8; 32])],
-    };
-    let msg = WireMessage::GossipPull(GossipPullWire::from(pull));
-    let encoded = msg.encode().unwrap();
-    let decoded = WireMessage::decode(&encoded).unwrap();
-
-    if let WireMessage::GossipPull(wire) = decoded {
-        let recovered = GossipPull::from(wire);
-        assert_eq!(recovered.want.len(), 2);
-    } else {
-        panic!("expected GossipPull variant");
-    }
-}
-
-#[test]
-fn gossip_push_roundtrip() {
-    let push = GossipPush {
-        records: vec![test_node_record()],
-    };
-    let msg = WireMessage::GossipPush(GossipPushWire::from(push));
-    let encoded = msg.encode().unwrap();
-    let decoded = WireMessage::decode(&encoded).unwrap();
-
-    if let WireMessage::GossipPush(wire) = decoded {
-        let recovered = GossipPush::from(wire);
-        assert_eq!(recovered.records.len(), 1);
-    } else {
-        panic!("expected GossipPush variant");
     }
 }
 
