@@ -13,7 +13,7 @@ use tracing::{debug, info, trace, warn};
 use crate::nat::is_public_routable_addr;
 use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord};
 use crate::time::now_ms;
-use crate::transport::link_state::{LinkEvent, LinkPath, LinkState, Transition};
+use crate::transport::link_state::{LinkEvent, LinkState};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerHealth {
@@ -57,7 +57,6 @@ pub enum UpdateResult {
 #[derive(Clone, Debug)]
 pub struct RouteDecision {
     pub node_id: NodeId,
-    pub path: LinkPath,
     pub endpoints: Vec<Endpoint>,
 }
 
@@ -299,7 +298,6 @@ impl PeerManager {
 
         Some(RouteDecision {
             node_id,
-            path: state.path_state.active_path(),
             endpoints: rendered,
         })
     }
@@ -347,14 +345,10 @@ impl PeerManager {
             .collect()
     }
 
-    pub fn report_link_event(
-        &self,
-        node_id: NodeId,
-        event: LinkEvent,
-        now_ms: u64,
-    ) -> Option<Transition> {
-        let mut state = self.by_node.get_mut(&node_id)?;
-        state.path_state.apply(event, now_ms)
+    pub fn report_link_event(&self, node_id: NodeId, event: LinkEvent, now_ms: u64) {
+        if let Some(mut state) = self.by_node.get_mut(&node_id) {
+            state.path_state.apply(event, now_ms);
+        }
     }
 
     pub fn snapshot_records(&self) -> Vec<NodeRecord> {
@@ -522,9 +516,7 @@ impl PeerManager {
                         PeerHealth::Suspect => "suspect".to_string(),
                         PeerHealth::Dead => "dead".to_string(),
                     },
-                    active_path: match state.path_state.active_path() {
-                        LinkPath::QuicDirect => "quic-direct".to_string(),
-                    },
+                    active_path: "quic-direct".to_string(),
                     primary_endpoint: primary_endpoint.map(|a| a.to_string()),
                     last_seen_ms: state.last_seen_ms,
                 }

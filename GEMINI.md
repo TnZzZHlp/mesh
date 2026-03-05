@@ -1,7 +1,7 @@
 # Mesh - Project Context
 
 ## Project Overview
-Mesh is a Rust-based Layer 3 virtual network (VPN) project. It is designed for networks of up to 50 nodes, aiming for a throughput of < 1 Gbps per P2P path. It employs a bootstrap-assisted decentralized mesh topology (full gossip + direct P2P). The preferred network path is QUIC direct, with a relay fallback mechanism.
+Mesh is a Rust-based Layer 3 virtual network (VPN) project. It is designed for networks of up to 50 nodes, aiming for a throughput of < 1 Gbps per P2P path. It employs a bootstrap-assisted decentralized mesh topology (full gossip + direct P2P).
 
 ## Architecture & Code Layout
 The application is built on top of `tokio` (async runtime) and `quinn` (QUIC transport). The architecture follows a strict layering model: `proto` (wire schema) -> `control` (state/logic) -> `core` (routing decisions) -> `transport` (physical paths) -> `tun` (OS I/O).
@@ -11,7 +11,7 @@ The application is built on top of `tokio` (async runtime) and `quinn` (QUIC tra
 *   **`src/tun/`**: TUN device creation, async receiving, and packet summary logic.
 *   **`src/proto/`**: Node identity (signatures, versioning), gossip data structures, and wire protocol message schemas.
 *   **`src/control/`**: Peer and routing state store (`DashMap`), gossip sync orchestration, and session management.
-*   **`src/transport/`**: QUIC direct datagram link management, QUIC/Relay path state machines, TLS configuration, and concurrent link selection policies.
+*   **`src/transport/`**: QUIC direct datagram link management, link state tracking, TLS configuration, and channel management.
 *   **`src/core/`**: IPv4/IPv6 destination extraction and route lookup algorithms.
 
 ## Building and Running
@@ -35,4 +35,4 @@ The project uses standard Cargo commands:
 1.  **Separation of Concerns:** Strict separation between control plane and data plane. `TunDevice` performs no routing/peer logic, and `Router` does not store global mutable state.
 2.  **Single Source of Truth:** `PeerManager` is the sole authority for route/peer state.
 3.  **Security:** Every `NodeRecord` must be cryptographically signed and verified prior to acceptance. 
-4.  **Transport:** Link switching is centralized through `transport::link_state::LinkState`. The default path is `QuicDirect`, falling back to `QuicRelay` after consecutive timeouts.
+4.  **Transport:** Link state tracking is handled by `transport::link_state::LinkState`. Monitors QUIC and heartbeat timeout counts.

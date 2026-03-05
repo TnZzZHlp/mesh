@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::proto::node_record::NodeId;
 use crate::proto::wire::WireMessage;
 use crate::transport::dual_link::{DualLinkRuntime, DualLinkTransport};
-use crate::transport::link_state::LinkPath;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HeartbeatState {
@@ -90,23 +89,23 @@ impl Session {
         }
     }
 
-    pub async fn send(&self, msg: &WireMessage) -> Result<LinkPath> {
+    pub async fn send(&self, msg: &WireMessage) -> Result<()> {
         let payload = msg.encode().context("failed to encode WireMessage")?;
         self.send_payload(Bytes::from(payload)).await
     }
 
-    pub async fn send_payload(&self, payload: Bytes) -> Result<LinkPath> {
+    pub async fn send_payload(&self, payload: Bytes) -> Result<()> {
         self.transport
             .send(payload)
             .await
             .map_err(|e| anyhow::anyhow!("transport send error: {:?}", e))
     }
 
-    pub async fn recv(&self) -> Result<(LinkPath, WireMessage), RecvError> {
+    pub async fn recv(&self) -> Result<WireMessage, RecvError> {
         match self.transport.recv().await {
-            Some((path, bytes)) => {
+            Some(bytes) => {
                 let msg = WireMessage::decode(&bytes).map_err(RecvError::Decode)?;
-                Ok((path, msg))
+                Ok(msg)
             }
             None => Err(RecvError::Closed),
         }

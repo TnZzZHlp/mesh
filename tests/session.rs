@@ -3,10 +3,7 @@ use mesh::control::session::{HeartbeatState, RecvError, Session};
 use mesh::proto::node_record::NodeId;
 use mesh::proto::wire::WireMessage;
 use mesh::transport::channel::OutboundPacket;
-use mesh::transport::dual_link::{
-    DualLinkRuntime, DualLinkTransport, SelectionPolicy, SendTimeouts,
-};
-use mesh::transport::link_state::LinkPath;
+use mesh::transport::dual_link::{DualLinkRuntime, DualLinkTransport, SendTimeouts};
 use tokio::sync::mpsc;
 
 type MockSessionParts = (Session, mpsc::Receiver<OutboundPacket>, mpsc::Sender<Bytes>);
@@ -15,12 +12,7 @@ fn build_mock_session() -> MockSessionParts {
     let (quic_send_tx, quic_send_rx) = mpsc::channel(8);
     let (quic_in_tx, quic_in_rx) = mpsc::channel(8);
 
-    let transport = DualLinkTransport::new(
-        quic_send_tx,
-        quic_in_rx,
-        SelectionPolicy::PreferQuic,
-        SendTimeouts::default(),
-    );
+    let transport = DualLinkTransport::new(quic_send_tx, quic_in_rx, SendTimeouts::default());
 
     let node_id = NodeId([1u8; 32]);
     let session = Session::new(
@@ -41,8 +33,7 @@ async fn session_send_encodes_wire_message() {
 
     let packet = quic_send_rx.recv().await.unwrap();
     let _ = packet.ack.send(Ok(()));
-    let path = send_task.await.unwrap();
-    assert_eq!(path, LinkPath::QuicDirect);
+    send_task.await.unwrap();
 
     let decoded = WireMessage::decode(&packet.payload).unwrap();
     assert!(matches!(decoded, WireMessage::Data(ref d) if d.as_ref() == [1_u8, 2, 3]));
@@ -56,8 +47,7 @@ async fn session_recv_decodes_wire_message() {
     let encoded = msg.encode().unwrap();
     quic_in_tx.send(Bytes::from(encoded)).await.unwrap();
 
-    let (path, received) = session.recv().await.unwrap();
-    assert_eq!(path, LinkPath::QuicDirect);
+    let received = session.recv().await.unwrap();
     assert!(matches!(received, WireMessage::Data(ref d) if d.as_ref() == [4_u8, 5, 6]));
 }
 

@@ -8,13 +8,7 @@ use tokio::time::timeout;
 use tracing::{trace, warn};
 
 use crate::transport::channel::OutboundPacket;
-use crate::transport::link_state::LinkPath;
 use crate::transport::quic::QuicLink;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SelectionPolicy {
-    PreferQuic,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SendTimeouts {
@@ -39,7 +33,6 @@ pub enum SendErrorKind {
 #[derive(Debug)]
 pub struct SendError {
     pub error: anyhow::Error,
-    pub path: LinkPath,
     pub kind: SendErrorKind,
 }
 
@@ -79,7 +72,6 @@ impl Drop for DualLinkRuntime {
 pub struct DualLinkTransport {
     quic_tx: mpsc::Sender<OutboundPacket>,
     quic_rx: Mutex<mpsc::Receiver<Bytes>>,
-    policy: SelectionPolicy,
     send_timeouts: SendTimeouts,
 }
 
@@ -87,20 +79,17 @@ impl DualLinkTransport {
     pub fn new(
         quic_tx: mpsc::Sender<OutboundPacket>,
         quic_rx: mpsc::Receiver<Bytes>,
-        policy: SelectionPolicy,
         send_timeouts: SendTimeouts,
     ) -> Self {
         Self {
             quic_tx,
             quic_rx: Mutex::new(quic_rx),
-            policy,
             send_timeouts,
         }
     }
 
     pub fn with_quic_only(
         quic: QuicLink,
-        policy: SelectionPolicy,
         send_timeouts: SendTimeouts,
         channel_capacity: usize,
     ) -> (Self, DualLinkRuntime) {
@@ -112,7 +101,7 @@ impl DualLinkTransport {
         let (quic_send_task, quic_recv_task) = quic.spawn(quic_send_rx, quic_in_tx);
 
         (
-            Self::new(quic_send_tx, quic_in_rx, policy, send_timeouts),
+            Self::new(quic_send_tx, quic_in_rx, send_timeouts),
             DualLinkRuntime {
                 quic_send_task,
                 quic_recv_task,
@@ -120,23 +109,21 @@ impl DualLinkTransport {
         )
     }
 
-    pub async fn send(&self, payload: Bytes) -> Result<LinkPath, SendError> {
-        trace!(policy = ?self.policy, payload_len = payload.len(), "send: 开始发送");
-        match self.policy {
-            SelectionPolicy::PreferQuic => self.send_quic(payload).await,
-        }
+    pub async fn send(&self, payload: Bytes) -> Result<(), SendError> {
+        trace!(payload_len = payload.len(), "send: 开始发送");
+        self.send_quic(payload).await
     }
 
-    pub async fn recv(&self) -> Option<(LinkPath, Bytes)> {
+    pub async fn recv(&self) -> Option<Bytes> {
         let mut quic_rx = self.quic_rx.lock().await;
-        let result = quic_rx.recv().await.map(|p| (LinkPath::QuicDirect, p));
-        if let Some((path, ref bytes)) = result {
-            trace!(?path, len = bytes.len(), "recv: 接收到数据");
+        let result = quic_rx.recv().await;
+        if let Some(ref bytes) = result {
+            trace!(len = bytes.len(), "recv: 接收到数据");
         }
         result
     }
 
-    async fn send_quic(&self, payload: Bytes) -> Result<LinkPath, SendError> {
+    async fn send_quic(&self, payload: Bytes) -> Result<(), SendError> {
         trace!(
             timeout_ms = self.send_timeouts.quic.as_millis(),
             payload_len = payload.len(),
@@ -145,18 +132,16 @@ impl DualLinkTransport {
         let quic_tx = self.quic_tx.clone();
         let quic_timeout = self.send_timeouts.quic;
 
-        timed_send(quic_tx, payload, LinkPath::QuicDirect, quic_timeout).await
+        timed_send(quic_tx, payload, quic_timeout).await
     }
 }
 
 async fn timed_send(
     tx: mpsc::Sender<OutboundPacket>,
     payload: Bytes,
-    path: LinkPath,
     deadline: Duration,
-) -> Result<LinkPath, SendError> {
+) -> Result<(), SendError> {
     trace!(
-        ?path,
         timeout_ms = deadline.as_millis(),
         payload_len = payload.len(),
         "timed_send: 等待发送"
@@ -171,18 +156,16 @@ async fn timed_send(
     match timeout(deadline, tx.send(packet)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            warn!(?path, kind = ?SendErrorKind::Closed, error = %e, "timed_send: 发送通道已关闭");
+            warn!(kind = ?SendErrorKind::Closed, error = %e, "timed_send: 发送通道已关闭");
             return Err(SendError {
                 error: e.into(),
-                path,
                 kind: SendErrorKind::Closed,
             });
         }
         Err(e) => {
-            warn!(?path, kind = ?SendErrorKind::Timeout, "timed_send: 发送超时");
+            warn!(kind = ?SendErrorKind::Timeout, "timed_send: 发送超时");
             return Err(SendError {
                 error: e.into(),
-                path,
                 kind: SendErrorKind::Timeout,
             });
         }
@@ -190,30 +173,27 @@ async fn timed_send(
 
     match timeout(deadline, ack_rx).await {
         Ok(Ok(Ok(()))) => {
-            trace!(?path, "timed_send: 发送成功");
-            Ok(path)
+            trace!("timed_send: 发送成功");
+            Ok(())
         }
         Ok(Ok(Err(e))) => {
-            warn!(?path, kind = ?SendErrorKind::Io, error = %e, "timed_send: IO错误");
+            warn!(kind = ?SendErrorKind::Io, error = %e, "timed_send: IO错误");
             Err(SendError {
                 error: e.into(),
-                path,
                 kind: SendErrorKind::Io,
             })
         }
         Ok(Err(e)) => {
-            warn!(?path, kind = ?SendErrorKind::Closed, error = %e, "timed_send: ACK通道已关闭");
+            warn!(kind = ?SendErrorKind::Closed, error = %e, "timed_send: ACK通道已关闭");
             Err(SendError {
                 error: e.into(),
-                path,
                 kind: SendErrorKind::Closed,
             })
         }
         Err(e) => {
-            warn!(?path, kind = ?SendErrorKind::Timeout, "timed_send: 等待ACK超时");
+            warn!(kind = ?SendErrorKind::Timeout, "timed_send: 等待ACK超时");
             Err(SendError {
                 error: e.into(),
-                path,
                 kind: SendErrorKind::Timeout,
             })
         }

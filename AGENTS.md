@@ -8,7 +8,6 @@ Mesh is a Rust Layer 3 virtual network project with the following targets:
 
 - Network size: <= 50 nodes
 - Throughput target: per P2P path < 1 Gbps
-- Preferred path: QUIC direct first, relay fallback
 - Topology: bootstrap-assisted decentralized mesh (full gossip + direct P2P)
 
 ## 2. Code Layout
@@ -29,9 +28,9 @@ src/
     session_manager.rs      # Session registry and routing
   transport/
     channel.rs              # Outbound packet + ack channel envelope
-    link_state.rs           # QUIC/Relay path state machine
+    link_state.rs           # QUIC link state tracking
     quic.rs                 # QUIC direct datagram link (quinn-based)
-    dual_link.rs            # QUIC direct / relay concurrent select policy
+    dual_link.rs            # QUIC send/recv channel management
     crypto.rs               # TLS configuration for QUIC
   core/
     router.rs               # IPv4/IPv6 dst extraction + route lookup
@@ -153,9 +152,8 @@ Define helpers at module level within tests module. Use factory functions for te
 2. `TunDevice` does no route/peer logic.
 3. `Router` does not store global mutable state.
 4. `PeerManager` is the only source of route/peer truth.
-5. Link switching must go through `transport::link_state::LinkState`.
+5. Link state tracking is handled by `transport::link_state::LinkState`.
 6. Every `NodeRecord` must be signed and verified before acceptance.
-7. QUIC direct/relay concurrent send/recv arbitration must be centralized in `transport::dual_link`.
 
 ## 7. Protocol Invariants
 
@@ -170,9 +168,8 @@ Define helpers at module level within tests module. Use factory functions for te
 - Pull unknown or newer records only
 
 ### Link State
-- Default active path: `QuicDirect`
-- 2 consecutive `QuicTimeout` -> `QuicRelay`
-- Recovery requires cooldown + consecutive `QuicOk`
+- Tracks QUIC timeout and heartbeat timeout counts
+- `QuicOk`/`HeartbeatOk` resets respective timeout counters
 
 ## 8. Definition of Done
 

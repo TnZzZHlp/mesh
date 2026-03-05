@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use ed25519_dalek::SigningKey;
 use mesh::control::peer_manager::{PeerManager, UpdateResult};
 use mesh::proto::node_record::{AdvertisedRoute, Endpoint, NodeRecord, TransportKind};
-use mesh::transport::link_state::{LinkEvent, LinkPath};
+use mesh::transport::link_state::LinkEvent;
 
 fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -55,7 +55,6 @@ fn insert_and_resolve() {
         .resolve_dst(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 2)))
         .unwrap();
     assert_eq!(route.node_id, r.node_id);
-    assert_eq!(route.path, LinkPath::QuicDirect);
 }
 
 #[test]
@@ -126,7 +125,7 @@ fn allow_same_node_update_same_ip() {
 }
 
 #[test]
-fn link_event_updates_routing_path() {
+fn link_event_updates_timeout_count() {
     let manager = PeerManager::new();
     let r = record(3, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 4)), 1, 1);
     let node_id = r.node_id;
@@ -139,7 +138,7 @@ fn link_event_updates_routing_path() {
     let route = manager
         .resolve_dst(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 4)))
         .unwrap();
-    assert_eq!(route.path, LinkPath::QuicDirect);
+    assert_eq!(route.node_id, node_id);
 }
 
 #[test]

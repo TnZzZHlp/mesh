@@ -15,7 +15,7 @@ use crate::nat::is_public_routable_addr;
 use crate::proto::node_record::{NodeId, NodeRecord};
 use crate::proto::wire::{NodeRecordWire, WireEndpoint, WireMessage};
 use crate::time::now_ms as time_now_ms;
-use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
+use crate::transport::dual_link::{DualLinkTransport, SendTimeouts};
 use crate::transport::link_state::LinkEvent;
 use crate::transport::quic::QuicEndpoint;
 
@@ -119,7 +119,7 @@ pub fn spawn_session_loop(
         loop {
             tokio::select! {
                 recv = session.recv() => {
-                    let Ok((_path, msg)) = recv else {
+                    let Ok(msg) = recv else {
                         break;
                     };
 
@@ -175,10 +175,10 @@ pub fn spawn_session_loop(
                                 trace!(ts_ms, seq, to = %node_id, %hostname, "发送 HeartbeatPong");
                             }
                         }
-                        WireMessage::HeartbeatPong { ts_ms, seq } => {
+WireMessage::HeartbeatPong { ts_ms, seq } => {
                             awaiting_pong_deadline_ms = None;
                             let _ = session.on_heartbeat_pong(now_ms);
-                            let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatOk, now_ms);
+                            worker.peers.report_link_event(node_id, LinkEvent::HeartbeatOk, now_ms);
                             trace!(ts_ms, seq, from = %node_id, %hostname, "收到 HeartbeatPong");
                         }
                         WireMessage::NodeRecord(wire) => {
@@ -262,7 +262,7 @@ pub fn spawn_session_loop(
                     {
                         let state = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
                         let losses = session.consecutive_heartbeat_losses();
-                        let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatTimeout, now_ms);
+                        worker.peers.report_link_event(node_id, LinkEvent::HeartbeatTimeout, now_ms);
                         warn!(%node_id, %hostname, losses, ?state, "心跳超时");
 
                         if state == crate::control::session::HeartbeatState::Reconnecting {
@@ -282,7 +282,7 @@ pub fn spawn_session_loop(
                     if let Err(e) = session.send(&ping).await {
                         warn!(%node_id, %hostname, error = %e, "发送 HeartbeatPing 失败");
                         let _ = session.on_heartbeat_timeout(HEARTBEAT_MAX_CONSECUTIVE_LOSSES);
-                        let _ = worker.peers.report_link_event(node_id, LinkEvent::HeartbeatTimeout, now_ms);
+                        worker.peers.report_link_event(node_id, LinkEvent::HeartbeatTimeout, now_ms);
                         let err_str = e.to_string();
                         if err_str.contains("Closed") || err_str.contains("channel closed") {
                             warn!(%node_id, %hostname, "传输通道已关闭，立即退出会话循环");
@@ -345,12 +345,8 @@ async fn attempt_session_rebind(
         if let Ok((link, candidate, elapsed)) = endpoint.connect_best(&candidates).await {
             info!(%node_id, %candidate, rtt_ms = elapsed.as_millis(), "attempt_session_rebind: 重连成功");
 
-            let (transport, runtime) = DualLinkTransport::with_quic_only(
-                link,
-                SelectionPolicy::PreferQuic,
-                SendTimeouts::default(),
-                1024,
-            );
+            let (transport, runtime) =
+                DualLinkTransport::with_quic_only(link, SendTimeouts::default(), 1024);
             let rebound = Session::new(node_id, transport, runtime);
             let _ = rebound
                 .send(&WireMessage::NodeRecord(NodeRecordWire::from(

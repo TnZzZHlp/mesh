@@ -1,10 +1,4 @@
-use mesh::transport::link_state::{LinkEvent, LinkPath, LinkState};
-
-#[test]
-fn link_state_starts_with_quic_direct() {
-    let state = LinkState::new();
-    assert_eq!(state.active_path(), LinkPath::QuicDirect);
-}
+use mesh::transport::link_state::{LinkEvent, LinkState};
 
 #[test]
 fn quic_ok_resets_timeout_count() {
@@ -25,11 +19,13 @@ fn heartbeat_ok_resets_timeout_count() {
 }
 
 #[test]
-fn no_transitions_without_relay() {
+fn timeout_counts_accumulate() {
     let mut state = LinkState::new();
-    assert_eq!(state.apply(LinkEvent::QuicTimeout, 1), None);
-    assert_eq!(state.apply(LinkEvent::QuicTimeout, 2), None);
-    assert_eq!(state.apply(LinkEvent::HeartbeatTimeout, 3), None);
-    assert_eq!(state.apply(LinkEvent::HeartbeatTimeout, 4), None);
-    assert_eq!(state.active_path(), LinkPath::QuicDirect);
+    state.apply(LinkEvent::QuicTimeout, 1);
+    state.apply(LinkEvent::QuicTimeout, 2);
+    assert_eq!(state.quic_timeout_count, 2);
+
+    state.apply(LinkEvent::HeartbeatTimeout, 3);
+    state.apply(LinkEvent::HeartbeatTimeout, 4);
+    assert_eq!(state.heartbeat_timeout_count, 2);
 }

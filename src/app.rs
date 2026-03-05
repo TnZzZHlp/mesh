@@ -29,7 +29,7 @@ use crate::nat::{collect_private_addrs, is_public_routable_addr};
 use crate::proto::node_record::{AdvertisedRoute, Endpoint, NodeId, NodeRecord, TransportKind};
 use crate::proto::wire::{NodeRecordWire, WireEndpoint, WireMessage};
 use crate::time::now_ms;
-use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
+use crate::transport::dual_link::{DualLinkTransport, SendTimeouts};
 use crate::transport::quic::{QuicAcceptError, QuicEndpoint};
 use crate::tun::device::{Ipv6Config, TunQueue, summarize_packet};
 
@@ -452,11 +452,10 @@ async fn tun_to_transport(
                         %packet_summary,
                         node_id = %decision.node_id,
                         %hostname,
-                        path = ?decision.path,
                         "TUN 出站数据已路由，准备发送"
                     );
                     if let Some(res) = session_manager
-                        .send_data(&decision.node_id, payload.clone(), Some(decision.path))
+                        .send_data(&decision.node_id, payload.clone())
                         .await
                     {
                         match res {
@@ -464,12 +463,11 @@ async fn tun_to_transport(
                                 warn!(
                                     %decision.node_id,
                                     %hostname,
-                                    path = ?decision.path,
                                     error = %e,
                                     "向节点发送数据失败"
                                 );
                             }
-                            Ok(_path) => {
+                            Ok(()) => {
                                 trace!(
                                     queue_id,
                                     packet_len = payload.len(),
@@ -478,7 +476,7 @@ async fn tun_to_transport(
                                     %hostname,
                                     "TUN 出站数据发送成功"
                                 );
-                                let _ = peer_manager.report_link_event(
+                                peer_manager.report_link_event(
                                     decision.node_id,
                                     crate::transport::link_state::LinkEvent::QuicOk,
                                     now_ms(),
@@ -594,12 +592,8 @@ async fn handle_incoming_link(
     private_addrs: Arc<Vec<SocketAddr>>,
 ) {
     let remote_addr = link.remote_address();
-    let (transport, runtime) = DualLinkTransport::with_quic_only(
-        link,
-        SelectionPolicy::PreferQuic,
-        SendTimeouts::default(),
-        1024,
-    );
+    let (transport, runtime) =
+        DualLinkTransport::with_quic_only(link, SendTimeouts::default(), 1024);
 
     let session = Session::new(NodeId([0; 32]), transport, runtime);
 
@@ -614,9 +608,9 @@ async fn handle_incoming_link(
     let handshake_result = tokio::time::timeout(handshake_timeout, async {
         loop {
             match session.recv().await {
-                Ok((_path, WireMessage::NodeRecord(wire))) => break Ok(wire),
+                Ok(WireMessage::NodeRecord(wire)) => break Ok(wire),
                 Ok(msg) => {
-                    debug!(?msg, "在 NodeRecord 握手完成前收到其他消息，已忽略");
+                    debug!(?msg, "在 NodeRecord 握手完成前收到其他消息，忽略");
                 }
                 Err(e) => break Err(e),
             }
@@ -689,12 +683,8 @@ async fn connect_to_peer(
     info!(candidate = %selected_addr, rtt_ms = selected_rtt.as_millis(), "已连接初始节点（最小时延候选）");
 
     let remote_addr = link.remote_address();
-    let (transport, runtime) = DualLinkTransport::with_quic_only(
-        link,
-        SelectionPolicy::PreferQuic,
-        SendTimeouts::default(),
-        1024,
-    );
+    let (transport, runtime) =
+        DualLinkTransport::with_quic_only(link, SendTimeouts::default(), 1024);
 
     let session = Session::new(NodeId([0; 32]), transport, runtime);
 
@@ -709,9 +699,9 @@ async fn connect_to_peer(
     let handshake_result = tokio::time::timeout(handshake_timeout, async {
         loop {
             match session.recv().await {
-                Ok((_path, WireMessage::NodeRecord(wire))) => break Ok(wire),
+                Ok(WireMessage::NodeRecord(wire)) => break Ok(wire),
                 Ok(msg) => {
-                    debug!(?msg, "在 NodeRecord 握手完成前收到其他消息，已忽略");
+                    debug!(?msg, "在 NodeRecord 握手完成前收到其他消息，忽略");
                 }
                 Err(e) => break Err(e),
             }
@@ -860,7 +850,7 @@ async fn send_endpoint_report(
         addrs,
         ts_ms,
     };
-    let _ = worker.sessions.send_to(&remote_node_id, &msg, None).await;
+    let _ = worker.sessions.send_to(&remote_node_id, &msg).await;
 }
 
 pub fn build_endpoint_report_addrs(

@@ -7,7 +7,6 @@ use tracing::{debug, trace};
 use crate::control::session::Session;
 use crate::proto::node_record::NodeId;
 use crate::proto::wire::WireMessage;
-use crate::transport::link_state::LinkPath;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionKind {
@@ -63,7 +62,7 @@ impl SessionSet {
         false
     }
 
-    fn preferred_order(&self, _preferred_path: Option<LinkPath>) -> Vec<SessionHandle> {
+    fn preferred_order(&self) -> Vec<SessionHandle> {
         let mut ordered = Vec::new();
         if let Some(handle) = self.get_by_kind(SessionKind::Quic) {
             ordered.push(handle);
@@ -152,15 +151,14 @@ impl SessionManager {
         &self,
         node_id: &NodeId,
         msg: &WireMessage,
-        preferred_path: Option<LinkPath>,
-    ) -> Option<Result<LinkPath, anyhow::Error>> {
-        let candidates = self.sessions.get(node_id)?.preferred_order(preferred_path);
+    ) -> Option<Result<(), anyhow::Error>> {
+        let candidates = self.sessions.get(node_id)?.preferred_order();
         if candidates.is_empty() {
-            debug!(%node_id, ?preferred_path, "send_to: 无可用会话");
+            debug!(%node_id, "send_to: 无可用会话");
             return None;
         }
 
-        trace!(%node_id, candidates = candidates.len(), ?preferred_path, "send_to: 尝试发送");
+        trace!(%node_id, candidates = candidates.len(), "send_to: 尝试发送");
 
         let payload = match msg.encode() {
             Ok(encoded) => Bytes::from(encoded),
@@ -170,9 +168,9 @@ impl SessionManager {
         let mut last_error = None;
         for handle in candidates {
             match handle.session.send_payload(payload.clone()).await {
-                Ok(path) => {
-                    trace!(%node_id, ?path, "send_to: 发送成功");
-                    return Some(Ok(path));
+                Ok(()) => {
+                    trace!(%node_id, "send_to: 发送成功");
+                    return Some(Ok(()));
                 }
                 Err(err) => last_error = Some(err),
             }
@@ -187,20 +185,15 @@ impl SessionManager {
         &self,
         node_id: &NodeId,
         data: Bytes,
-        preferred_path: Option<LinkPath>,
-    ) -> Option<Result<LinkPath, anyhow::Error>> {
-        self.send_to(node_id, &WireMessage::Data(data), preferred_path)
-            .await
+    ) -> Option<Result<(), anyhow::Error>> {
+        self.send_to(node_id, &WireMessage::Data(data)).await
     }
 
     pub fn node_ids(&self) -> Vec<NodeId> {
         self.sessions.iter().map(|entry| *entry.key()).collect()
     }
 
-    pub async fn broadcast(
-        &self,
-        msg: &WireMessage,
-    ) -> Vec<(NodeId, Result<LinkPath, anyhow::Error>)> {
+    pub async fn broadcast(&self, msg: &WireMessage) -> Vec<(NodeId, Result<(), anyhow::Error>)> {
         let mut results = Vec::new();
         let payload = match msg.encode() {
             Ok(encoded) => Bytes::from(encoded),
@@ -215,7 +208,7 @@ impl SessionManager {
 
         for entry in self.sessions.iter() {
             let node_id = *entry.key();
-            let candidates = entry.preferred_order(None);
+            let candidates = entry.preferred_order();
             if candidates.is_empty() {
                 continue;
             }
@@ -224,8 +217,8 @@ impl SessionManager {
             let mut sent = false;
             for handle in candidates {
                 match handle.session.send_payload(payload.clone()).await {
-                    Ok(path) => {
-                        results.push((node_id, Ok(path)));
+                    Ok(()) => {
+                        results.push((node_id, Ok(())));
                         sent = true;
                         break;
                     }

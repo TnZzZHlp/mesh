@@ -20,7 +20,6 @@ impl Router {
                 trace!(
                     %dst_ip,
                     node_id = %decision.node_id,
-                    path = ?decision.path,
                     endpoints = ?decision.endpoints,
                     "route_outbound: 路由解析成功"
                 );

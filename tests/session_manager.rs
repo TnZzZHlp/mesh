@@ -4,21 +4,14 @@ use mesh::control::session_manager::{SessionHandle, SessionKind, SessionManager}
 use mesh::proto::node_record::NodeId;
 use mesh::proto::wire::WireMessage;
 use mesh::transport::channel::OutboundPacket;
-use mesh::transport::dual_link::{
-    DualLinkRuntime, DualLinkTransport, SelectionPolicy, SendTimeouts,
-};
+use mesh::transport::dual_link::{DualLinkRuntime, DualLinkTransport, SendTimeouts};
 use tokio::sync::mpsc;
 
 fn build_mock_session_handle(id: u8) -> (SessionHandle, mpsc::Receiver<OutboundPacket>) {
     let (quic_send_tx, quic_send_rx) = mpsc::channel(8);
     let (_quic_in_tx, quic_in_rx) = mpsc::channel(8);
 
-    let transport = DualLinkTransport::new(
-        quic_send_tx,
-        quic_in_rx,
-        SelectionPolicy::PreferQuic,
-        SendTimeouts::default(),
-    );
+    let transport = DualLinkTransport::new(quic_send_tx, quic_in_rx, SendTimeouts::default());
 
     let node_id = NodeId([id; 32]);
     let session = Session::new(
