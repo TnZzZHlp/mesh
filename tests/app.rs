@@ -1,13 +1,21 @@
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use mesh::app::{
     build_endpoint_report_addrs, dedup_socket_addrs_stable, drain_transport_batch,
-    parse_advertise_routes, socket_addrs_to_wire,
+    has_established_session_for_candidates, parse_advertise_routes, socket_addrs_to_wire,
 };
+use mesh::control::p2p_worker::{P2pConfig, P2pWorker};
+use mesh::control::peer_manager::PeerManager;
+use mesh::control::session::Session;
+use mesh::control::session_manager::{SessionHandle, SessionKind, SessionManager};
 use mesh::proto::node_record::{AdvertisedRoute, Endpoint, NodeRecord};
+use mesh::transport::dual_link::{
+    DualLinkRuntime, DualLinkTransport, SelectionPolicy, SendTimeouts,
+};
 
 #[test]
 fn dedup_socket_addrs_stable_keeps_first_seen_order() {
@@ -157,4 +165,70 @@ async fn drain_transport_batch_handles_disconnected_channel() {
     drain_transport_batch(&mut batch, first, &mut rx, 8);
 
     assert_eq!(batch, vec![Bytes::from_static(b"one")]);
+}
+
+fn build_record(seed: u8, vip: IpAddr, endpoints: Vec<Endpoint>) -> NodeRecord {
+    let mut record = NodeRecord::new(vip, endpoints, vec![], 1, 1, 0, None);
+    record.sign(&SigningKey::from_bytes(&[seed; 32])).unwrap();
+    record
+}
+
+#[tokio::test]
+async fn established_session_for_candidates_accepts_single_side_connection() {
+    let peers = Arc::new(PeerManager::new());
+    let local = build_record(1, IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)), vec![]);
+    peers.set_local_node_id(local.node_id);
+    let _ = peers.upsert_record(local.clone(), 1);
+
+    let sessions = Arc::new(SessionManager::new(local.node_id));
+    let worker = P2pWorker::new(
+        peers.clone(),
+        sessions.clone(),
+        local,
+        Arc::new(SigningKey::from_bytes(&[1; 32])),
+        P2pConfig::default(),
+    );
+
+    let candidate: SocketAddr = "198.51.100.10:32000".parse().unwrap();
+    let remote = build_record(
+        2,
+        IpAddr::V4(Ipv4Addr::new(10, 10, 0, 2)),
+        vec![Endpoint::new_quic(candidate)],
+    );
+    let remote_node_id = remote.node_id;
+    let _ = peers.upsert_record(remote, 2);
+
+    assert!(!has_established_session_for_candidates(
+        &worker,
+        &[candidate]
+    ));
+
+    let (quic_send_tx, _quic_send_rx) = mpsc::channel(8);
+    let (_quic_in_tx, quic_in_rx) = mpsc::channel(8);
+    let transport = DualLinkTransport::new(
+        quic_send_tx,
+        quic_in_rx,
+        SelectionPolicy::PreferQuic,
+        SendTimeouts::default(),
+    );
+    let session = Session::new(
+        remote_node_id,
+        transport,
+        DualLinkRuntime::new(tokio::spawn(async {}), tokio::spawn(async {})),
+    );
+    let (data_tx, _data_rx) = mpsc::channel(8);
+    sessions.insert(
+        remote_node_id,
+        SessionHandle {
+            session_id: 0,
+            session,
+            data_tx,
+            kind: SessionKind::Quic,
+        },
+    );
+
+    assert!(has_established_session_for_candidates(
+        &worker,
+        &[candidate]
+    ));
 }

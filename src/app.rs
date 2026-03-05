@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -31,7 +31,7 @@ use crate::proto::wire::{NodeRecordWire, WireEndpoint, WireMessage};
 use crate::time::now_ms;
 use crate::transport::dual_link::{DualLinkTransport, SelectionPolicy, SendTimeouts};
 use crate::transport::quic::{QuicAcceptError, QuicEndpoint};
-use crate::tun::device::{Ipv6Config, TunQueue};
+use crate::tun::device::{Ipv6Config, TunQueue, summarize_packet};
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
 const ROUTE_SYNC_INTERVAL: Duration = Duration::from_secs(5);
@@ -249,6 +249,14 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
             let mut backoff = Duration::from_millis(500);
             let max_backoff = Duration::from_secs(5);
             loop {
+                if has_established_session_for_candidates(&worker, &candidates) {
+                    info!(
+                        candidates = ?candidates,
+                        "已通过任一方向建立会话，停止主动连接重试"
+                    );
+                    break;
+                }
+
                 match connect_to_peer(
                     ep.clone(),
                     &candidates,
@@ -262,6 +270,14 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
                         break;
                     }
                     Err(e) => {
+                        if has_established_session_for_candidates(&worker, &candidates) {
+                            info!(
+                                candidates = ?candidates,
+                                "连接探测失败但已存在会话，停止主动连接重试"
+                            );
+                            break;
+                        }
+
                         warn!(error = %e, backoff_ms = backoff.as_millis(), candidates = ?candidates, "候选组连接失败，准备重试");
                         tokio::time::sleep(backoff).await;
                         backoff = std::cmp::min(max_backoff, backoff.saturating_mul(2));
@@ -408,9 +424,7 @@ async fn tun_to_transport(
     let mtu = TUN_RECV_BUFFER_SIZE;
     let batch_size = TUN_RX_BATCH_SIZE;
     let mut original_buffer = vec![0u8; mtu * batch_size];
-    let mut bufs: Vec<BytesMut> = (0..batch_size)
-        .map(|_| BytesMut::with_capacity(mtu))
-        .collect();
+    let mut bufs: Vec<Vec<u8>> = (0..batch_size).map(|_| vec![0u8; mtu]).collect();
     let mut sizes = vec![0usize; batch_size];
 
     loop {
@@ -418,14 +432,29 @@ async fn tun_to_transport(
             .await
             .with_context(|| format!("queue {queue_id}: batch read failed"))?;
 
+        if count == 0 {
+            warn!(queue_id, "TUN 批量读取返回 0 个数据包");
+            continue;
+        }
+
         for i in 0..count {
-            let payload = bufs[i].split_to(sizes[i]).freeze();
+            let payload = Bytes::copy_from_slice(&bufs[i][..sizes[i]]);
+            let packet_summary = summarize_packet(payload.as_ref());
 
             match Router::route_outbound(&payload, &peer_manager) {
                 Ok(decision) => {
                     let hostname = peer_manager
                         .get_hostname(decision.node_id)
                         .unwrap_or_else(|| "-".to_string());
+                    trace!(
+                        queue_id,
+                        packet_len = payload.len(),
+                        %packet_summary,
+                        node_id = %decision.node_id,
+                        %hostname,
+                        path = ?decision.path,
+                        "TUN 出站数据已路由，准备发送"
+                    );
                     if let Some(res) = session_manager
                         .send_data(&decision.node_id, payload.clone(), Some(decision.path))
                         .await
@@ -441,6 +470,14 @@ async fn tun_to_transport(
                                 );
                             }
                             Ok(_path) => {
+                                trace!(
+                                    queue_id,
+                                    packet_len = payload.len(),
+                                    %packet_summary,
+                                    node_id = %decision.node_id,
+                                    %hostname,
+                                    "TUN 出站数据发送成功"
+                                );
                                 let _ = peer_manager.report_link_event(
                                     decision.node_id,
                                     crate::transport::link_state::LinkEvent::QuicOk,
@@ -463,25 +500,18 @@ async fn tun_to_transport(
 async fn recv_tun_batch(
     queue: &TunQueue,
     original_buffer: &mut [u8],
-    bufs: &mut [BytesMut],
+    bufs: &mut [Vec<u8>],
     sizes: &mut [usize],
     mtu: usize,
 ) -> std::io::Result<usize> {
     for buf in bufs.iter_mut() {
-        buf.clear();
-        buf.reserve(mtu);
+        if buf.len() != mtu {
+            buf.resize(mtu, 0);
+        }
     }
     sizes.fill(0);
 
-    let count = queue.recv_batch(original_buffer, bufs, sizes, 0).await?;
-
-    for i in 0..count {
-        unsafe {
-            bufs[i].advance_mut(sizes[i]);
-        }
-    }
-
-    Ok(count)
+    queue.recv_batch(original_buffer, bufs, sizes, 0).await
 }
 
 fn trace_packet_error(payload: &[u8], e: anyhow::Error) {
@@ -497,10 +527,13 @@ async fn transport_to_tun(
     let mut batch = Vec::with_capacity(TUN_TX_BATCH_SIZE);
     while let Some(payload) = transport_rx.recv().await {
         drain_transport_batch(&mut batch, payload, &mut transport_rx, TUN_TX_BATCH_SIZE);
+        trace!(batch_size = batch.len(), "transport_to_tun: 准备写入 TUN");
 
         if batch.len() == 1 {
             if let Err(e) = queue.send(&batch[0]).await {
                 error!(error = %e, "写入 TUN 失败");
+            } else {
+                trace!(batch_size = 1, "transport_to_tun: 单包写入成功");
             }
             continue;
         }
@@ -518,7 +551,9 @@ async fn transport_to_tun(
                     }
                 }
             }
-            Ok(_) => {}
+            Ok(_) => {
+                trace!(batch_size = batch.len(), "transport_to_tun: 批量写入成功");
+            }
             Err(e) => {
                 warn!(
                     error = %e,
@@ -856,4 +891,16 @@ pub fn dedup_socket_addrs_stable(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
         .copied()
         .filter(|addr| unique.insert(*addr))
         .collect()
+}
+
+pub fn has_established_session_for_candidates(
+    worker: &P2pWorker,
+    candidates: &[SocketAddr],
+) -> bool {
+    candidates.iter().copied().any(|candidate| {
+        worker
+            .peers
+            .find_node_by_endpoint(candidate)
+            .is_some_and(|node_id| worker.sessions.contains(&node_id))
+    })
 }

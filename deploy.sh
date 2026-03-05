@@ -12,10 +12,10 @@ FREEBSD_SERVERS=(
 )
 
 echo "==> Building native ($PROFILE)"
-cargo build --$PROFILE
+cargo build --profile $PROFILE 
 
 echo "==> Building FreeBSD ($PROFILE)"
-cross b --$PROFILE --target x86_64-unknown-freebsd
+cross b --profile $PROFILE --target x86_64-unknown-freebsd
 
 deploy_one() {
   local host=$1
@@ -31,6 +31,9 @@ deploy_one() {
     mv /usr/local/bin/$BIN_NAME.new /usr/local/bin/$BIN_NAME &&
     service mesh start
   "
+
+   rsync -az --rsh="ssh -p $PORT" \
+     "$bin_path" root@$host:/root/$BIN_NAME
 
   echo "==> $host done"
 }

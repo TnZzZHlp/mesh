@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::time::Instant;
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
@@ -22,6 +23,7 @@ const LEARNED_ENDPOINT_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const HEARTBEAT_MAX_CONSECUTIVE_LOSSES: u32 = 2;
+const DATA_FORWARD_WARN_LATENCY_MS: u128 = 50;
 
 #[derive(Debug, Clone)]
 pub struct P2pConfig {
@@ -124,9 +126,43 @@ pub fn spawn_session_loop(
                     let now_ms = now_ms();
                     match msg {
                         WireMessage::Data(payload) => {
-                            let _ = transport_tx.send(payload).await;
+                            let payload_len = payload.len();
+                            let send_started = Instant::now();
+                            match transport_tx.send(payload).await {
+                                Ok(()) => {
+                                    let elapsed_ms = send_started.elapsed().as_millis();
+                                    if elapsed_ms >= DATA_FORWARD_WARN_LATENCY_MS {
+                                        warn!(
+                                            %node_id,
+                                            %hostname,
+                                            payload_len,
+                                            elapsed_ms,
+                                            "入站数据转发到 TUN 通道耗时过高"
+                                        );
+                                    } else {
+                                        trace!(
+                                            %node_id,
+                                            %hostname,
+                                            payload_len,
+                                            elapsed_ms,
+                                            "入站数据已转发到 TUN 通道"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        %node_id,
+                                        %hostname,
+                                        payload_len,
+                                        error = %e,
+                                        "入站数据转发失败：TUN 通道已关闭"
+                                    );
+                                    break;
+                                }
+                            }
                         }
                         WireMessage::HeartbeatPing { ts_ms, seq } => {
+                            trace!(ts_ms, seq, from = %node_id, %hostname, "收到 HeartbeatPing");
                             let pong = WireMessage::HeartbeatPong { ts_ms, seq };
                             if let Err(e) = session.send(&pong).await {
                                 debug!(error = %e, "发送 HeartbeatPong 失败");
@@ -135,6 +171,8 @@ pub fn spawn_session_loop(
                                     warn!(%node_id, %hostname, "传输通道已关闭，立即退出会话循环");
                                     break;
                                 }
+                            } else {
+                                trace!(ts_ms, seq, to = %node_id, %hostname, "发送 HeartbeatPong");
                             }
                         }
                         WireMessage::HeartbeatPong { ts_ms, seq } => {
