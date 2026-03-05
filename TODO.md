@@ -5,12 +5,12 @@
 ### 1.1 配置模块 `src/config.rs`
 
 **实现内容**:
-- [ ] 定义配置结构体
+- [x] 定义配置结构体
   ```rust
   struct InterfaceConfig {
       private_key: String,      // Base64 Ed25519 私钥
       address: String,          // CIDR 格式，如 "10.0.0.1/24"
-      listen_port: u16,         // 监听端口，默认 9000
+      listen_port: u16,         // 监听端口，默认 30003
   }
   
   struct PeerConfig {
@@ -24,20 +24,20 @@
       peers: Vec<PeerConfig>,
   }
   ```
-- [ ] 实现 `Config::from_file(path: &Path) -> Result<Config>`
-- [ ] 实现 `Config::from_str(json: &str) -> Result<Config>`
-- [ ] 实现 IP 地址解析：`address` 字段解析为 `(IpAddr, u8)` (IP + 前缀长度)
-- [ ] 实现 `allowed_ips` 解析为 `Vec<IpNet>`
+- [x] 实现 `Config::from_file(path: &Path) -> Result<Config>`
+- [x] 实现 `Config::parse(json: &str) -> Result<Config>`
+- [x] 实现 IP 地址解析：`address` 字段解析为 `(IpAddr, u8)` (IP + 前缀长度)
+- [x] 实现 `allowed_ips` 解析为 `Vec<IpNet>`
 
 **测试计划**:
-- [ ] `test_parse_valid_config` - 解析有效配置文件
-- [ ] `test_parse_invalid_json` - 无效 JSON 返回错误
-- [ ] `test_parse_missing_required_field` - 缺少必填字段返回错误
-- [ ] `test_parse_ipv4_address` - IPv4 地址解析正确
-- [ ] `test_parse_ipv6_address` - IPv6 地址解析正确
-- [ ] `test_parse_allowed_ips` - allowed_ips 解析为正确的 IP 网段
-- [ ] `test_empty_peers_list` - 空 peers 列表有效
-- [ ] `test_multiple_peers` - 多个 peer 解析正确
+- [x] `test_parse_valid_config` - 解析有效配置文件
+- [x] `test_parse_invalid_json` - 无效 JSON 返回错误
+- [x] `test_parse_missing_required_field` - 缺少必填字段返回错误
+- [x] `test_parse_ipv4_address` - IPv4 地址解析正确
+- [x] `test_parse_ipv6_address` - IPv6 地址解析正确
+- [x] `test_parse_allowed_ips` - allowed_ips 解析为正确的 IP 网段
+- [x] `test_empty_peers_list` - 空 peers 列表有效
+- [x] `test_multiple_peers` - 多个 peer 解析正确
 
 **验收标准**:
 - 所有单元测试通过
