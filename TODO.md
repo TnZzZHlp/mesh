@@ -160,7 +160,7 @@
 ### 2.2 Wire Protocol `src/proto/wire.rs`
 
 **实现内容**:
-- [ ] 定义消息类型枚举
+- [x] 定义消息类型枚举
   ```rust
   enum MessageType: u8 {
       Data = 0x01,
@@ -171,7 +171,7 @@
       Heartbeat = 0x20,
   }
   ```
-- [ ] 定义数据消息
+- [x] 定义数据消息
   ```rust
   struct DataMessage {
       src_ip: IpAddr,        // 源虚拟 IP
@@ -179,25 +179,25 @@
       payload: Bytes,        // 原始 IP 包
   }
   ```
-- [ ] 定义握手消息
+- [x] 定义握手消息
   ```rust
   struct HandshakeMessage {
       node_record: NodeRecord,
       supported_versions: Vec<u32>,
   }
   ```
-- [ ] 实现 `WireMessage` 枚举和序列化
-- [ ] 实现消息编解码函数
+- [x] 实现 `WireMessage` 枚举和序列化
+- [x] 实现消息编解码函数
   - `encode_message(msg: &WireMessage) -> Result<Bytes>`
   - `decode_message(data: &[u8]) -> Result<WireMessage>`
 
 **测试计划**:
-- [ ] `test_encode_decode_data_message` - 数据消息编解码正确
-- [ ] `test_encode_decode_handshake_message` - 握手消息编解码正确
-- [ ] `test_encode_decode_gossip_messages` - Gossip 消息编解码正确
-- [ ] `test_message_type_discrimination` - 消息类型区分正确
-- [ ] `test_decode_invalid_message` - 无效数据返回错误
-- [ ] `test_decode_truncated_message` - 截断数据返回错误
+- [x] `test_encode_decode_data_message` - 数据消息编解码正确
+- [x] `test_encode_decode_handshake_message` - 握手消息编解码正确
+- [x] `test_encode_decode_gossip_messages` - Gossip 消息编解码正确
+- [x] `test_message_type_discrimination` - 消息类型区分正确
+- [x] `test_decode_invalid_message` - 无效数据返回错误
+- [x] `test_decode_truncated_message` - 截断数据返回错误
 
 **验收标准**:
 - 消息类型区分明确
