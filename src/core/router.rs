@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, Result};
-use tracing::{debug, trace};
+use tracing::{trace, warn};
 
 use crate::control::peer_manager::{PeerManager, RouteDecision};
 use crate::time::now_ms;
@@ -26,7 +26,16 @@ impl Router {
                 Ok(decision)
             }
             None => {
-                debug!(%dst_ip, "route_outbound: 路由解析失败，未找到目标节点");
+                let known_vips: Vec<_> = peers
+                    .list_peers()
+                    .iter()
+                    .map(|p| format!("{}({})", p.virtual_ip, p.node_id))
+                    .collect();
+                warn!(
+                    %dst_ip,
+                    known_peers = ?known_vips,
+                    "route_outbound: 路由解析失败，未找到目标节点"
+                );
                 Err(anyhow::anyhow!("no route for virtual destination {dst_ip}"))
             }
         }

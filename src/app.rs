@@ -513,9 +513,12 @@ async fn recv_tun_batch(
 }
 
 fn trace_packet_error(payload: &[u8], e: anyhow::Error) {
-    if payload.len() > 4 {
-        trace!(error = %e, "路由出站数据包失败");
-    }
+    warn!(
+        error = %e,
+        packet_len = payload.len(),
+        summary = %summarize_packet(payload),
+        "路由出站数据包失败（无匹配路由）"
+    );
 }
 
 async fn transport_to_tun(

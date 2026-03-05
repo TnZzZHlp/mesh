@@ -154,20 +154,22 @@ impl TunQueue {
 
     #[cfg(target_os = "linux")]
     pub async fn send_batch_bytes(&self, packets: &[Bytes]) -> std::io::Result<usize> {
-        let mut total = 0;
+        let mut count = 0;
         for payload in packets {
-            total += self.inner.send(payload).await?;
+            self.inner.send(payload).await?;
+            count += 1;
         }
-        Ok(total)
+        Ok(count)
     }
 
     #[cfg(not(target_os = "linux"))]
     pub async fn send_batch_bytes(&self, packets: &[Bytes]) -> std::io::Result<usize> {
-        let mut total = 0;
+        let mut count = 0;
         for payload in packets {
-            total += self.inner.send(payload).await?;
+            self.inner.send(payload).await?;
+            count += 1;
         }
-        Ok(total)
+        Ok(count)
     }
 
     #[cfg(target_os = "freebsd")]
