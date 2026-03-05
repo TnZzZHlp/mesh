@@ -127,7 +127,7 @@
 ### 2.1 节点记录 `src/proto/node_record.rs`
 
 **实现内容**:
-- [ ] 定义节点记录结构
+- [x] 定义节点记录结构
   ```rust
   struct NodeRecord {
       public_key: VerifyingKey,     // 节点公钥
@@ -137,18 +137,18 @@
       signature: Signature,        // 签名
   }
   ```
-- [ ] 实现 `NodeRecord::new(keypair: &KeyPair, virtual_ip: IpAddr) -> NodeRecord`
-- [ ] 实现 `NodeRecord::verify(&self) -> bool` - 验证签名
-- [ ] 实现 `NodeRecord::is_newer_than(&self, other: &NodeRecord) -> bool`
-- [ ] 实现 `NodeRecord` 的序列化/反序列化（rkyv 或 bincode）
+- [x] 实现 `NodeRecord::new(keypair: &KeyPair, virtual_ip: IpAddr) -> NodeRecord`
+- [x] 实现 `NodeRecord::verify(&self) -> bool` - 验证签名
+- [x] 实现 `NodeRecord::is_newer_than(&self, other: &NodeRecord) -> bool`
+- [x] 实现 `NodeRecord` 的序列化/反序列化（rkyv 或 bincode）
 
 **测试计划**:
-- [ ] `test_node_record_create` - 创建节点记录成功
-- [ ] `test_node_record_verify_valid` - 有效签名验证通过
-- [ ] `test_node_record_verify_invalid` - 无效签名验证失败
-- [ ] `test_node_record_newer_comparison` - 时间戳比较正确
-- [ ] `test_node_record_serialize_deserialize` - 序列化往返正确
-- [ ] `test_node_record_tampered_fails_verify` - 篡改数据验证失败
+- [x] `test_node_record_create` - 创建节点记录成功
+- [x] `test_node_record_verify_valid` - 有效签名验证通过
+- [x] `test_node_record_verify_invalid` - 无效签名验证失败
+- [x] `test_node_record_newer_comparison` - 时间戳比较正确
+- [x] `test_node_record_serialize_deserialize` - 序列化往返正确
+- [x] `test_node_record_tampered_fails_verify` - 篡改数据验证失败
 
 **验收标准**:
 - 签名验证严格
