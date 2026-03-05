@@ -1,10 +1,11 @@
 use std::net::IpAddr;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::proto::NodeRecord;
+use crate::proto::gossip::{GossipDigest, GossipPull, GossipPush};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -44,28 +45,6 @@ pub struct DataMessage {
 pub struct HandshakeMessage {
     pub node_record: NodeRecord,
     pub supported_versions: Vec<u32>,
-}
-
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct GossipDigest {
-    pub entries: Vec<DigestEntry>,
-}
-
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct DigestEntry {
-    pub public_key_bytes: [u8; 32],
-    pub epoch: u64,
-    pub ts_ms: u32,
-}
-
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct GossipPull {
-    pub requested_keys: Vec<[u8; 32]>,
-}
-
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct GossipPush {
-    pub records: Vec<NodeRecord>,
 }
 
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]

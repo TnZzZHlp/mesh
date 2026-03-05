@@ -209,7 +209,7 @@
 ### 2.3 Gossip 协议 `src/proto/gossip.rs`
 
 **实现内容**:
-- [ ] 定义 Gossip Digest
+- [x] 定义 Gossip Digest
   ```rust
   struct GossipDigest {
       entries: Vec<DigestEntry>,
@@ -221,31 +221,31 @@
       ts_ms: u32,
   }
   ```
-- [ ] 定义 Gossip Pull 请求
+- [x] 定义 Gossip Pull 请求
   ```rust
   struct GossipPull {
       requested_keys: Vec<VerifyingKey>,
   }
   ```
-- [ ] 定义 Gossip Push 响应
+- [x] 定义 Gossip Push 响应
   ```rust
   struct GossipPush {
       records: Vec<NodeRecord>,
   }
   ```
-- [ ] 实现 Digest 生成函数（从 NodeRecord 列表）
-- [ ] 实现差异检测函数
+- [x] 实现 Digest 生成函数（从 NodeRecord 列表）
+- [x] 实现差异检测函数
   ```rust
   fn diff_digests(local: &GossipDigest, remote: &GossipDigest) -> Vec<VerifyingKey>
   ```
 
 **测试计划**:
-- [ ] `test_gossip_digest_creation` - Digest 创建正确
-- [ ] `test_gossip_digest_diff_empty` - 空 Digest 差异检测
-- [ ] `test_gossip_digest_diff_partial` - 部分差异检测正确
-- [ ] `test_gossip_pull_encode_decode` - Pull 请求编解码正确
-- [ ] `test_gossip_push_encode_decode` - Push 响应编解码正确
-- [ ] `test_gossip_digest_ordering` - Digest 排序不影响结果
+- [x] `test_gossip_digest_creation` - Digest 创建正确
+- [x] `test_gossip_digest_diff_empty` - 空 Digest 差异检测
+- [x] `test_gossip_digest_diff_partial` - 部分差异检测正确
+- [x] `test_gossip_pull_encode_decode` - Pull 请求编解码正确
+- [x] `test_gossip_push_encode_decode` - Push 响应编解码正确
+- [x] `test_gossip_digest_ordering` - Digest 排序不影响结果
 
 **验收标准**:
 - Gossip 协议状态机清晰
@@ -286,9 +286,11 @@
   - 需要 root 权限，标记 `#[ignore]`
 
 **验收标准**:
-- 支持 Linux 平台
+- 支持 Linux, FreeBSD 平台
 - 异步 IO 正常工作
 - 错误处理完善（权限不足、设备不存在等）
+
+**注意**: 在 FreeBSD 上需要先使用tunX(X为u8类型数字)作为设备名称创建 TUN 设备，然后再使用 ifconfig 进行重命名接口，否则无法正常使用。
 
 ---
 
