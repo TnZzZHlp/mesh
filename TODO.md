@@ -87,7 +87,7 @@
 ### 1.3 CLI 和日志 `src/main.rs`
 
 **实现内容**:
-- [ ] 定义 CLI 参数
+- [x] 定义 CLI 参数
   ```rust
   #[derive(Parser)]
   struct Args {
@@ -100,20 +100,20 @@
       log_level: String,
   }
   ```
-- [ ] 实现 `init_logging(level: &str) -> Result<()>`
+- [x] 实现 `init_logging(level: &str) -> Result<()>`
   - 使用 tracing_subscriber
   - 输出到 stdout，格式化时间戳
-- [ ] 实现 `keygen` 子命令
+- [x] 实现 `keygen` 子命令
   ```rust
   mesh keygen  # 输出 private_key 和 public_key
   ```
-- [ ] 主函数骨架：解析参数 -> 加载配置 -> 初始化日志
+- [x] 主函数骨架：解析参数 -> 加载配置 -> 初始化日志
 
 **测试计划**:
-- [ ] `test_cli_parse_config_arg` - 解析 --config 参数
-- [ ] `test_cli_default_log_level` - 默认日志级别为 info
-- [ ] `test_keygen_output_format` - keygen 输出正确格式
-- [ ] `test_keygen_keys_valid` - keygen 生成的密钥有效
+- [x] `test_cli_parse_config_arg` - 解析 --config 参数
+- [x] `test_cli_default_log_level` - 默认日志级别为 info
+- [x] `test_keygen_output_format` - keygen 输出正确格式
+- [x] `test_keygen_keys_valid` - keygen 生成的密钥有效
 
 **验收标准**:
 - CLI 帮助信息清晰
