@@ -246,6 +246,36 @@ fn test_session_manager_concurrent_add_remove() {
 }
 
 #[tokio::test]
+async fn test_session_manager_replace_session() {
+    let peer_manager = Arc::new(PeerManager::new());
+    let session_manager = SessionManager::new(peer_manager);
+
+    let keypair = KeyPair::generate();
+
+    let (session1, _) = create_session_pair().await;
+    let (session2, _) = create_session_pair().await;
+
+    assert_eq!(session_manager.session_count(), 0);
+
+    let old = session_manager.replace_session(keypair.public, session1.clone());
+    assert!(old.is_none());
+    assert_eq!(session_manager.session_count(), 1);
+
+    let old = session_manager.replace_session(keypair.public, session2.clone());
+    assert!(old.is_some());
+    let old_session = old.unwrap();
+    assert!(old_session.is_connected());
+    assert_eq!(session_manager.session_count(), 1);
+
+    let retrieved = session_manager.get_session(&keypair.public);
+    assert!(retrieved.is_some());
+    assert!(retrieved.unwrap().is_connected());
+
+    old_session.close().await;
+    assert!(!session1.is_connected());
+}
+
+#[tokio::test]
 async fn test_session_manager_multiple_routes() {
     let peer_manager = Arc::new(PeerManager::new());
     let session_manager = SessionManager::new(peer_manager.clone());

@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use tokio::select;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, PeerConfig};
 use crate::control::{
@@ -185,7 +185,7 @@ impl App {
                         match packet {
                             Some(pkt) => {
                                 if let Err(e) = session_manager_clone.route_and_send(pkt).await {
-                                    warn!("failed to route packet: {}", e);
+                                    debug!("failed to route packet: {}", e);
                                 }
                             }
                             None => break,
@@ -233,7 +233,7 @@ impl App {
                                 if let Some(public_key) = peer_key {
                                     let session = Session::new(connection.clone(), public_key);
                                     if let Some(old_session) = session_manager_clone.replace_session(public_key, session.clone()) {
-                                        info!("replaced existing session for peer");
+                                        info!("replaced existing session for {}", format_peer_id(&public_key));
                                         old_session.close().await;
                                     }
 
@@ -356,7 +356,10 @@ async fn run_peer_connection(
 ) {
     loop {
         if !reconnect_manager.should_attempt(&peer_key) {
-            warn!("max reconnection attempts reached for peer, stopping");
+            warn!(
+                "max reconnection attempts reached for {}, stopping",
+                format_peer_id(&peer_key)
+            );
             break;
         }
 
@@ -377,14 +380,21 @@ async fn run_peer_connection(
         info!("attempting to connect to peer at {}", endpoint);
         match quic.connect(endpoint).await {
             Ok(connection) => {
-                info!("successfully connected to peer {}", endpoint);
+                info!(
+                    "successfully connected to {} at {}",
+                    format_peer_id(&peer_key),
+                    endpoint
+                );
                 reconnect_manager.record_success(&peer_key);
 
                 let session = Session::new(connection.clone(), peer_key);
                 if let Some(old_session) =
                     session_manager.replace_session(peer_key, session.clone())
                 {
-                    info!("closed previous session for peer on reconnect");
+                    info!(
+                        "closed previous session for {} on reconnect",
+                        format_peer_id(&peer_key)
+                    );
                     old_session.close().await;
                 }
 
@@ -423,7 +433,7 @@ async fn run_peer_connection(
                         break;
                     }
                     reason = session_for_monitor.wait_for_disconnect() => {
-                        info!("session disconnected: {:?}", reason);
+                        info!("{} disconnected: {:?}", format_peer_id(&peer_key), reason);
                         recv_handle.abort();
                         if reason == DisconnectReason::LocalShutdown {
                             break;
@@ -476,4 +486,10 @@ fn extract_peer_key(connection: &quinn::Connection) -> Option<VerifyingKey> {
         .ok()?;
 
     VerifyingKey::from_bytes(&public_key_bytes).ok()
+}
+
+fn format_peer_id(peer_key: &VerifyingKey) -> String {
+    let encoded = STANDARD.encode(peer_key.as_bytes());
+    let end = encoded.len().min(8);
+    format!("peer[{}]", &encoded[..end])
 }

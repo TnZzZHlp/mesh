@@ -135,24 +135,24 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
 
 ### Tasks
 
-- [ ] Refactor `src/app.rs` connect logic into per-peer connection tasks
+- [x] Refactor `src/app.rs` connect logic into per-peer connection tasks
 
-- [ ] Create `run_peer_connection()` async function
+- [x] Create `run_peer_connection()` async function
   - Loop: connect -> monitor -> reconnect on disconnect
   - Integrate ReconnectManager for backoff
   - Respect CancellationToken for shutdown
 
-- [ ] Add session monitoring helper
+- [x] Add session monitoring helper
   - Wait for session disconnect
   - Clean up session on disconnect
 
-- [ ] Update `SessionManager` to support session replacement
+- [x] Update `SessionManager` to support session replacement
   - `replace_session(peer: VerifyingKey, session: Session) -> Option<Session>`
   - Close old session if exists
 
-- [ ] Modify main run loop to spawn per-peer connection tasks
+- [x] Modify main run loop to spawn per-peer connection tasks
 
-- [ ] Add tests to `tests/app_test.rs` (may need mocking)
+- [x] Add tests to `tests/app_test.rs` (may need mocking)
   - `test_app_creates_connection_task_per_peer`
   - `test_app_connection_task_uses_backoff`
 
@@ -168,21 +168,22 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
 
 ### Tasks
 
-- [ ] Update accept loop in `src/app.rs` to handle reconnecting peers
+- [x] Update accept loop in `src/app.rs` to handle reconnecting peers
 
-- [ ] On accept, check if session already exists for peer
+- [x] On accept, check if session already exists for peer
   - If yes, close old session and replace with new
   - Log the replacement
 
-- [ ] Ensure old session resources are cleaned up
+- [x] Ensure old session resources are cleaned up
 
-- [ ] Add test to `tests/app_test.rs`
-  - `test_app_accept_replaces_existing_session`
+- [x] Add test to `tests/control_session_manager_test.rs`
+  - `test_session_manager_replace_session`
 
 ### Files Changed
 
-- `src/app.rs` (modify)
-- `tests/app_test.rs` (modify)
+- `src/app.rs` (modify) ✅
+- `src/control/session_manager.rs` (modify) ✅
+- `tests/control_session_manager_test.rs` (modify) ✅
 
 ---
 
@@ -190,37 +191,37 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
 
 ### Tasks
 
-- [ ] Create `tests/reconnect_integration_test.rs`
+- [x] Create `tests/reconnect_integration_test.rs`
 
-- [ ] Implement test: `test_reconnect_after_server_restart`
+- [x] Implement test: `test_reconnect_after_server_restart`
   - Start two endpoints, connect them
   - Stop server endpoint
   - Verify client detects disconnect
   - Restart server endpoint
   - Verify client reconnects automatically
 
-- [ ] Implement test: `test_reconnect_backoff_prevents_storm`
+- [x] Implement test: `test_reconnect_backoff_prevents_storm`
   - Fail connections repeatedly
   - Verify backoff increases
   - Verify no connection storm
 
-- [ ] Implement test: `test_session_replaced_on_peer_reconnect`
+- [x] Implement test: `test_session_replaced_on_peer_reconnect`
   - Establish connection from A to B
   - B already has session with A
   - Verify old session is replaced
 
-- [ ] Implement test: `test_multiple_peers_independent_reconnect`
+- [x] Implement test: `test_multiple_peers_independent_reconnect`
   - Multiple peers with different endpoints
   - One peer disconnects
   - Verify only that peer's connection task reconnects
 
-- [ ] Implement test: `test_reconnect_respects_shutdown`
+- [x] Implement test: `test_reconnect_respects_shutdown`
   - Cancel token triggered
   - Verify reconnection stops
 
 ### Files Changed
 
-- `tests/reconnect_integration_test.rs` (create)
+- `tests/reconnect_integration_test.rs` (create) ✅
 
 ---
 
@@ -228,28 +229,29 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
 
 ### Tasks
 
-- [ ] Update `config.json` example with new reconnect fields
+- [x] Update `config.json` example with new reconnect fields
 
-- [ ] Add logging for reconnection events
+- [x] Add logging for reconnection events
   - Connection attempt start
   - Connection success/failure
   - Backoff wait
   - Session replacement
 
-- [ ] Ensure all new code follows project conventions
+- [x] Ensure all new code follows project conventions
   - No comments unless requested
   - Imports sorted alphabetically in groups
   - Use `anyhow::Result` with `.context()`
 
-- [ ] Run full test suite: `cargo test`
+- [x] Run full test suite: `cargo test`
 
-- [ ] Run linter: `cargo clippy -- -D warnings`
+- [x] Run linter: `cargo clippy -- -D warnings`
 
-- [ ] Format: `cargo fmt`
+- [x] Format: `cargo fmt`
 
 ### Files Changed
 
-- `config.json` (modify example)
+- `config.json` (modify example) ✅
+- `src/app.rs` (add peer identifier to logs) ✅
 
 ---
 
