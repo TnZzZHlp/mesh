@@ -12,12 +12,36 @@ fn default_listen_port() -> u16 {
     30003
 }
 
+fn default_reconnect_interval_ms() -> u64 {
+    5000
+}
+
+fn default_max_reconnect_attempts() -> u32 {
+    0
+}
+
+fn default_reconnect_backoff_multiplier() -> f64 {
+    2.0
+}
+
+fn default_max_reconnect_interval_ms() -> u64 {
+    60000
+}
+
 #[derive(Debug, Deserialize)]
 pub struct InterfaceConfig {
     pub private_key: String,
     pub address: String,
     #[serde(default = "default_listen_port")]
     pub listen_port: u16,
+    #[serde(default = "default_reconnect_interval_ms")]
+    pub reconnect_interval_ms: u64,
+    #[serde(default = "default_max_reconnect_attempts")]
+    pub max_reconnect_attempts: u32,
+    #[serde(default = "default_reconnect_backoff_multiplier")]
+    pub reconnect_backoff_multiplier: f64,
+    #[serde(default = "default_max_reconnect_interval_ms")]
+    pub max_reconnect_interval_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +101,23 @@ impl InterfaceConfig {
         }
 
         Ok((ip, prefix))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.reconnect_interval_ms == 0 {
+            bail!("reconnect_interval_ms must be greater than 0");
+        }
+        if self.reconnect_backoff_multiplier < 1.0 {
+            bail!("reconnect_backoff_multiplier must be at least 1.0");
+        }
+        if self.max_reconnect_interval_ms < self.reconnect_interval_ms {
+            bail!(
+                "max_reconnect_interval_ms ({}) must be >= reconnect_interval_ms ({})",
+                self.max_reconnect_interval_ms,
+                self.reconnect_interval_ms
+            );
+        }
+        Ok(())
     }
 }
 

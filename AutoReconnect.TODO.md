@@ -10,23 +10,28 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
 
 ### Tasks
 
-- [ ] Add reconnect configuration fields to `InterfaceConfig` in `src/config.rs`
+- [x] Add reconnect configuration fields to `InterfaceConfig` in `src/config.rs`
   - `reconnect_interval_ms: u64` (default: 5000)
   - `max_reconnect_attempts: u32` (default: 0 = unlimited)
   - `reconnect_backoff_multiplier: f64` (default: 2.0)
   - `max_reconnect_interval_ms: u64` (default: 60000)
 
-- [ ] Add serde defaults for new config fields
+- [x] Add serde defaults for new config fields
 
-- [ ] Update `tests/config_test.rs`
+- [x] Add validation for reconnect fields in `InterfaceConfig::validate()`
+
+- [x] Update `tests/config_test.rs`
   - `test_config_default_reconnect_settings`
   - `test_config_custom_reconnect_settings`
-  - `test_config_reconnect_interval_bounds`
+  - `test_config_validate_zero_interval`
+  - `test_config_validate_backoff_multiplier`
+  - `test_config_validate_interval_ordering`
+  - `test_config_validate_success`
 
 ### Files Changed
 
-- `src/config.rs` (modify)
-- `tests/config_test.rs` (modify)
+- `src/config.rs` (modify) ✅
+- `tests/config_test.rs` (modify) ✅
 
 ---
 

@@ -61,6 +61,10 @@ fn test_parse_ipv4_address() {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
         listen_port: 30003,
+        reconnect_interval_ms: 5000,
+        max_reconnect_attempts: 0,
+        reconnect_backoff_multiplier: 2.0,
+        max_reconnect_interval_ms: 60000,
     };
     let (ip, prefix) = iface.parse_address().unwrap();
     assert_eq!(ip.to_string(), "10.0.0.1");
@@ -73,6 +77,10 @@ fn test_parse_ipv6_address() {
         private_key: "test".to_string(),
         address: "fd00::1/64".to_string(),
         listen_port: 30003,
+        reconnect_interval_ms: 5000,
+        max_reconnect_attempts: 0,
+        reconnect_backoff_multiplier: 2.0,
+        max_reconnect_interval_ms: 60000,
     };
     let (ip, prefix) = iface.parse_address().unwrap();
     assert_eq!(ip.to_string(), "fd00::1");
@@ -152,6 +160,10 @@ fn test_address_missing_prefix() {
         private_key: "test".to_string(),
         address: "10.0.0.1".to_string(),
         listen_port: 30003,
+        reconnect_interval_ms: 5000,
+        max_reconnect_attempts: 0,
+        reconnect_backoff_multiplier: 2.0,
+        max_reconnect_interval_ms: 60000,
     };
     let result = iface.parse_address();
     assert!(result.is_err());
@@ -164,6 +176,10 @@ fn test_address_invalid_prefix() {
         private_key: "test".to_string(),
         address: "10.0.0.1/33".to_string(),
         listen_port: 30003,
+        reconnect_interval_ms: 5000,
+        max_reconnect_attempts: 0,
+        reconnect_backoff_multiplier: 2.0,
+        max_reconnect_interval_ms: 60000,
     };
     let result = iface.parse_address();
     assert!(result.is_err());
@@ -180,4 +196,115 @@ fn test_allowed_ips_invalid_entry() {
     };
     let result = peer.parse_allowed_ips();
     assert!(result.is_err());
+}
+
+#[test]
+fn test_config_default_reconnect_settings() {
+    let json = r#"{
+        "interface": {
+            "private_key": "abc123",
+            "address": "10.0.0.1/24"
+        }
+    }"#;
+    let config = Config::parse(json).unwrap();
+    assert_eq!(config.interface.reconnect_interval_ms, 5000);
+    assert_eq!(config.interface.max_reconnect_attempts, 0);
+    assert_eq!(config.interface.reconnect_backoff_multiplier, 2.0);
+    assert_eq!(config.interface.max_reconnect_interval_ms, 60000);
+}
+
+#[test]
+fn test_config_custom_reconnect_settings() {
+    let json = r#"{
+        "interface": {
+            "private_key": "abc123",
+            "address": "10.0.0.1/24",
+            "reconnect_interval_ms": 3000,
+            "max_reconnect_attempts": 10,
+            "reconnect_backoff_multiplier": 1.5,
+            "max_reconnect_interval_ms": 30000
+        }
+    }"#;
+    let config = Config::parse(json).unwrap();
+    assert_eq!(config.interface.reconnect_interval_ms, 3000);
+    assert_eq!(config.interface.max_reconnect_attempts, 10);
+    assert_eq!(config.interface.reconnect_backoff_multiplier, 1.5);
+    assert_eq!(config.interface.max_reconnect_interval_ms, 30000);
+}
+
+#[test]
+fn test_config_validate_zero_interval() {
+    let iface = InterfaceConfig {
+        private_key: "test".to_string(),
+        address: "10.0.0.1/24".to_string(),
+        listen_port: 30003,
+        reconnect_interval_ms: 0,
+        max_reconnect_attempts: 0,
+        reconnect_backoff_multiplier: 2.0,
+        max_reconnect_interval_ms: 60000,
+    };
+    let result = iface.validate();
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("reconnect_interval_ms must be greater than 0")
+    );
+}
+
+#[test]
+fn test_config_validate_backoff_multiplier() {
+    let iface = InterfaceConfig {
+        private_key: "test".to_string(),
+        address: "10.0.0.1/24".to_string(),
+        listen_port: 30003,
+        reconnect_interval_ms: 5000,
+        max_reconnect_attempts: 0,
+        reconnect_backoff_multiplier: 0.5,
+        max_reconnect_interval_ms: 60000,
+    };
+    let result = iface.validate();
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("reconnect_backoff_multiplier must be at least 1.0")
+    );
+}
+
+#[test]
+fn test_config_validate_interval_ordering() {
+    let iface = InterfaceConfig {
+        private_key: "test".to_string(),
+        address: "10.0.0.1/24".to_string(),
+        listen_port: 30003,
+        reconnect_interval_ms: 5000,
+        max_reconnect_attempts: 0,
+        reconnect_backoff_multiplier: 2.0,
+        max_reconnect_interval_ms: 1000,
+    };
+    let result = iface.validate();
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("max_reconnect_interval_ms")
+    );
+}
+
+#[test]
+fn test_config_validate_success() {
+    let iface = InterfaceConfig {
+        private_key: "test".to_string(),
+        address: "10.0.0.1/24".to_string(),
+        listen_port: 30003,
+        reconnect_interval_ms: 5000,
+        max_reconnect_attempts: 10,
+        reconnect_backoff_multiplier: 2.0,
+        max_reconnect_interval_ms: 60000,
+    };
+    assert!(iface.validate().is_ok());
 }
