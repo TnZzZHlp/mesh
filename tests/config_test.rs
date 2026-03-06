@@ -12,6 +12,7 @@ fn test_parse_valid_config() {
             {
                 "public_key": "peer1",
                 "endpoint": "192.168.1.2:9000",
+                "virtual_ip": "10.0.0.2",
                 "allowed_ips": ["10.0.0.2/32"]
             }
         ]
@@ -80,6 +81,7 @@ fn test_parse_allowed_ips() {
     let peer = PeerConfig {
         public_key: "test".to_string(),
         endpoint: "127.0.0.1:9000".to_string(),
+        virtual_ip: "10.0.0.2".to_string(),
         allowed_ips: vec!["10.0.0.0/24".to_string(), "192.168.1.0/24".to_string()],
     };
     let ips = peer.parse_allowed_ips().unwrap();
@@ -111,11 +113,13 @@ fn test_multiple_peers() {
             {
                 "public_key": "peer1",
                 "endpoint": "192.168.1.2:9000",
+                "virtual_ip": "10.0.0.2",
                 "allowed_ips": ["10.0.0.2/32"]
             },
             {
                 "public_key": "peer2",
                 "endpoint": "192.168.1.3:9000",
+                "virtual_ip": "10.0.0.3",
                 "allowed_ips": ["10.0.0.3/32", "10.0.1.0/24"]
             }
         ]
@@ -168,6 +172,7 @@ fn test_allowed_ips_invalid_entry() {
     let peer = PeerConfig {
         public_key: "test".to_string(),
         endpoint: "127.0.0.1:9000".to_string(),
+        virtual_ip: "10.0.0.2".to_string(),
         allowed_ips: vec!["invalid".to_string()],
     };
     let result = peer.parse_allowed_ips();

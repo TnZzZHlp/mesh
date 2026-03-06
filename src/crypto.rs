@@ -7,7 +7,7 @@ use rcgen::{CertificateParams, DistinguishedName, KeyPair as RcgenKeyPair};
 
 const ED25519_OID: &str = "1.3.101.112";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct KeyPair {
     pub secret: SigningKey,
     pub public: VerifyingKey,

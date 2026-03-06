@@ -1,3 +1,4 @@
+pub mod app;
 pub mod config;
 pub mod control;
 pub mod core;
@@ -6,6 +7,7 @@ pub mod proto;
 pub mod transport;
 pub mod tun;
 
+pub use app::App;
 pub use config::{Config, InterfaceConfig, PeerConfig};
 pub use control::{
     GossipCommand, GossipHandle, GossipWorker, PeerInfo, PeerManager, Session, SessionManager,

@@ -1,19 +1,22 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_stream::stream;
 use ed25519_dalek::VerifyingKey;
 use futures_util::Stream;
-use quinn::Endpoint;
+use quinn::{Endpoint, TransportConfig};
 
 use crate::crypto::KeyPair;
 
 use super::crypto::{make_client_config, make_server_config};
 
+#[derive(Clone)]
 pub struct QuicEndpoint {
     endpoint: Endpoint,
-    peer_keys: HashSet<VerifyingKey>,
+    peer_keys: Arc<std::sync::Mutex<HashSet<VerifyingKey>>>,
 }
 
 impl QuicEndpoint {
@@ -28,15 +31,21 @@ impl QuicEndpoint {
         let mut endpoint =
             Endpoint::server(server_config, addr).context("failed to bind QUIC endpoint")?;
 
+        let mut transport_config = TransportConfig::default();
+        transport_config.keep_alive_interval(Some(Duration::from_secs(5)));
+        transport_config.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+
         let client_config = make_client_config(&keypair, &peer_public_keys)
             .context("failed to create client config")?;
+        let mut client_config = client_config;
+        client_config.transport_config(Arc::new(transport_config));
         endpoint.set_default_client_config(client_config);
 
         let peer_keys: HashSet<VerifyingKey> = peer_public_keys.into_iter().collect();
 
         Ok(Self {
             endpoint,
-            peer_keys,
+            peer_keys: Arc::new(std::sync::Mutex::new(peer_keys)),
         })
     }
 
@@ -74,11 +83,11 @@ impl QuicEndpoint {
             .context("failed to get local address")
     }
 
-    pub fn add_peer_key(&mut self, key: VerifyingKey) {
-        self.peer_keys.insert(key);
+    pub fn add_peer_key(&self, key: VerifyingKey) {
+        self.peer_keys.lock().unwrap().insert(key);
     }
 
-    pub fn remove_peer_key(&mut self, key: &VerifyingKey) {
-        self.peer_keys.remove(key);
+    pub fn remove_peer_key(&self, key: &VerifyingKey) {
+        self.peer_keys.lock().unwrap().remove(key);
     }
 }

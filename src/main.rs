@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use mesh::{Config, KeyPair};
+use mesh::{App, Config, KeyPair};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -41,17 +41,16 @@ fn run_keygen() -> Result<()> {
     Ok(())
 }
 
-fn run(config_path: PathBuf, log_level: String) -> Result<()> {
-    init_logging(&log_level)?;
-    let _config = Config::from_file(&config_path)?;
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run { config, log_level } => run(config, log_level)?,
+        Commands::Run { config, log_level } => {
+            init_logging(&log_level)?;
+            let cfg = Config::from_file(&config)?;
+            let app = App::new(cfg)?;
+            app.run().await?;
+        }
         Commands::Keygen => run_keygen()?,
     }
     Ok(())

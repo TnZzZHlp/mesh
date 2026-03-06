@@ -24,6 +24,7 @@ pub struct InterfaceConfig {
 pub struct PeerConfig {
     pub public_key: String,
     pub endpoint: String,
+    pub virtual_ip: String,
     pub allowed_ips: Vec<String>,
 }
 

@@ -659,7 +659,7 @@ src/transport/
 ### 7.1 应用运行时 `src/app.rs`
 
 **实现内容**:
-- [ ] 定义 App 结构
+- [x] 定义 App 结构
   ```rust
   struct App {
       config: Config,
@@ -669,23 +669,23 @@ src/transport/
       session_manager: Arc<SessionManager>,
   }
   ```
-- [ ] 实现 `App::new(config: Config) -> Result<App>`
-- [ ] 实现 `App::run(&self) -> Result<()>`
+- [x] 实现 `App::new(config: Config) -> Result<App>`
+- [x] 实现 `App::run(&self) -> Result<()>`
   - 启动 TUN 读取任务
   - 启动 QUIC 接受任务
   - 启动 Gossip 任务
-  - 启动心跳任务
-- [ ] 实现数据流任务
+  - ~~启动心跳任务~~ (使用 QUIC 原生 keepalive 替代)
+- [x] 实现数据流任务
   - TUN -> Router -> SessionManager -> QUIC
   - QUIC -> SessionManager -> TUN
-- [ ] 实现优雅关闭
+- [x] 实现优雅关闭
   - 处理 SIGTERM/SIGINT
   - 关闭所有连接
   - 清理资源
 
 **测试计划**:
-- [ ] `test_app_create` - App 创建成功
-- [ ] `test_app_shutdown_graceful` - 优雅关闭正确
+- [x] `test_app_create` - App 创建成功
+- [x] `test_app_shutdown_graceful` - 优雅关闭正确
 - [ ] `test_app_data_flow` - 数据流正确（集成测试）
   - 需要 root 权限
 - [ ] `test_app_peer_connection` - Peer 连接成功（集成测试）
