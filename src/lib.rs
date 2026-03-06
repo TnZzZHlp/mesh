@@ -1,5 +1,6 @@
 pub mod config;
 pub mod control;
+pub mod core;
 pub mod crypto;
 pub mod proto;
 pub mod transport;
@@ -9,6 +10,7 @@ pub use config::{Config, InterfaceConfig, PeerConfig};
 pub use control::{
     GossipCommand, GossipHandle, GossipWorker, PeerInfo, PeerManager, Session, SessionManager,
 };
+pub use core::Router;
 pub use crypto::KeyPair;
 pub use proto::NodeRecord;
 pub use tun::TunDevice;

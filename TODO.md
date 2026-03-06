@@ -621,31 +621,31 @@ src/transport/
 ### 6.1 Router `src/core/router.rs`
 
 **实现内容**:
-- [ ] 定义 Router
+- [x] 定义 Router
   ```rust
   struct Router {
       peer_manager: Arc<PeerManager>,
   }
   ```
-- [ ] 实现路由查找
+- [x] 实现路由查找
   ```rust
   fn extract_dst(packet: &[u8]) -> Result<IpAddr>
   ```
   - 解析 IP 包头
   - 提取目标 IP 地址
   - 支持 IPv4 和 IPv6
-- [ ] 实现 `route(&self, packet: &[u8]) -> Result<Option<VerifyingKey>>`
+- [x] 实现 `route(&self, packet: &[u8]) -> Result<Option<VerifyingKey>>`
   - 提取目标 IP
   - 在 PeerManager 中查找路由
-- [ ] 实现 `is_local(&self, ip: IpAddr) -> bool` - 检查是否本机虚拟 IP
+- [x] 实现 `is_local(&self, ip: IpAddr) -> bool` - 检查是否本机虚拟 IP
 
 **测试计划**:
-- [ ] `test_router_extract_dst_ipv4` - IPv4 目标提取正确
-- [ ] `test_router_extract_dst_ipv6` - IPv6 目标提取正确
-- [ ] `test_router_extract_dst_invalid` - 无效包处理
-- [ ] `test_router_route_found` - 路由查找成功
-- [ ] `test_router_route_not_found` - 路由查找失败
-- [ ] `test_router_is_local` - 本机 IP 检查正确
+- [x] `test_router_extract_dst_ipv4` - IPv4 目标提取正确
+- [x] `test_router_extract_dst_ipv6` - IPv6 目标提取正确
+- [x] `test_router_extract_dst_invalid` - 无效包处理
+- [x] `test_router_route_found` - 路由查找成功
+- [x] `test_router_route_not_found` - 路由查找失败
+- [x] `test_router_is_local` - 本机 IP 检查正确
 
 **验收标准**:
 - IP 包解析正确
