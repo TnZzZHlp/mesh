@@ -2,7 +2,44 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use mesh::crypto::KeyPair;
+use mesh::transport::crypto::{PublicKeyClientCertVerifier, PublicKeyServerCertVerifier};
 use mesh::transport::{make_client_config, make_endpoint_config, make_server_config};
+use rcgen::{CertificateParams, DistinguishedName, KeyPair as RcgenKeyPair};
+use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::ClientCertVerifier;
+use rustls::{CertificateError, Error as RustlsError};
+
+fn self_signed_cert_for(keypair: &KeyPair) -> CertificateDer<'static> {
+    let (cert_der, _) = mesh::crypto::generate_self_signed_cert(keypair).unwrap();
+    CertificateDer::from(cert_der)
+}
+
+fn non_ed25519_cert() -> CertificateDer<'static> {
+    let mut params = CertificateParams::default();
+    params.distinguished_name = DistinguishedName::new();
+    let signing_key = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = params.self_signed(&signing_key).unwrap();
+    CertificateDer::from(cert.der().to_vec())
+}
+
+fn invalid_cert_der() -> CertificateDer<'static> {
+    CertificateDer::from(b"definitely not a certificate".to_vec())
+}
+
+fn assert_bad_encoding(error: RustlsError) {
+    assert!(matches!(
+        error,
+        RustlsError::InvalidCertificate(CertificateError::BadEncoding)
+    ));
+}
+
+fn assert_unknown_issuer(error: RustlsError) {
+    assert!(matches!(
+        error,
+        RustlsError::InvalidCertificate(CertificateError::UnknownIssuer)
+    ));
+}
 
 #[test]
 fn test_make_server_config() {
@@ -130,4 +167,105 @@ async fn test_mutual_tls_handshake() {
     drop(connection);
     drop(client_endpoint);
     drop(server_endpoint);
+}
+
+#[test]
+fn test_server_cert_verifier_rejects_invalid_der() {
+    let allowed = KeyPair::generate();
+    let verifier = PublicKeyServerCertVerifier::new(&[allowed.public]);
+    let server_name = ServerName::try_from("mesh.test").unwrap();
+
+    let result = ServerCertVerifier::verify_server_cert(
+        &verifier,
+        &invalid_cert_der(),
+        &[],
+        &server_name,
+        &[],
+        UnixTime::since_unix_epoch(Duration::from_secs(0)),
+    );
+
+    assert_bad_encoding(result.unwrap_err());
+}
+
+#[test]
+fn test_server_cert_verifier_rejects_non_ed25519_cert() {
+    let allowed = KeyPair::generate();
+    let verifier = PublicKeyServerCertVerifier::new(&[allowed.public]);
+    let server_name = ServerName::try_from("mesh.test").unwrap();
+
+    let result = ServerCertVerifier::verify_server_cert(
+        &verifier,
+        &non_ed25519_cert(),
+        &[],
+        &server_name,
+        &[],
+        UnixTime::since_unix_epoch(Duration::from_secs(0)),
+    );
+
+    assert_bad_encoding(result.unwrap_err());
+}
+
+#[test]
+fn test_server_cert_verifier_rejects_unknown_key() {
+    let server_keypair = KeyPair::generate();
+    let allowed_keypair = KeyPair::generate();
+    let verifier = PublicKeyServerCertVerifier::new(&[allowed_keypair.public]);
+    let server_name = ServerName::try_from("mesh.test").unwrap();
+
+    let result = ServerCertVerifier::verify_server_cert(
+        &verifier,
+        &self_signed_cert_for(&server_keypair),
+        &[],
+        &server_name,
+        &[],
+        UnixTime::since_unix_epoch(Duration::from_secs(0)),
+    );
+
+    assert_unknown_issuer(result.unwrap_err());
+}
+
+#[test]
+fn test_client_cert_verifier_rejects_invalid_der() {
+    let allowed = KeyPair::generate();
+    let verifier = PublicKeyClientCertVerifier::new(&[allowed.public]);
+
+    let result = ClientCertVerifier::verify_client_cert(
+        &verifier,
+        &invalid_cert_der(),
+        &[],
+        UnixTime::since_unix_epoch(Duration::from_secs(0)),
+    );
+
+    assert_bad_encoding(result.unwrap_err());
+}
+
+#[test]
+fn test_client_cert_verifier_rejects_non_ed25519_cert() {
+    let allowed = KeyPair::generate();
+    let verifier = PublicKeyClientCertVerifier::new(&[allowed.public]);
+
+    let result = ClientCertVerifier::verify_client_cert(
+        &verifier,
+        &non_ed25519_cert(),
+        &[],
+        UnixTime::since_unix_epoch(Duration::from_secs(0)),
+    );
+
+    assert_bad_encoding(result.unwrap_err());
+}
+
+#[test]
+fn test_client_cert_verifier_rejects_unknown_key() {
+    let client_keypair = KeyPair::generate();
+    let allowed_keypair = KeyPair::generate();
+    let verifier = PublicKeyClientCertVerifier::new(&[allowed_keypair.public]);
+
+    let result = ClientCertVerifier::verify_client_cert(
+        &verifier,
+        &self_signed_cert_for(&client_keypair),
+        &[],
+        UnixTime::since_unix_epoch(Duration::from_secs(0)),
+    );
+
+    assert_unknown_issuer(result.unwrap_err());
 }

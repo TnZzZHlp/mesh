@@ -1,5 +1,6 @@
 use base64::Engine;
 use mesh::crypto::{self, KeyPair};
+use rcgen::{CertificateParams, DistinguishedName, KeyPair as RcgenKeyPair};
 
 #[test]
 fn test_keypair_generate() {
@@ -37,6 +38,21 @@ fn test_keypair_from_invalid_base64() {
     let result = KeyPair::from_base64("invalid!@#$");
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("decode base64"));
+}
+
+#[test]
+fn test_keypair_from_base64_invalid_length() {
+    let secret_b64 = base64::engine::general_purpose::STANDARD.encode([7u8; 31]);
+
+    let result = KeyPair::from_base64(&secret_b64);
+
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("invalid secret key length")
+    );
 }
 
 #[test]
@@ -104,5 +120,27 @@ fn test_verify_peer_cert_wrong_key() {
     let (cert_der, _key_der) = crypto::generate_self_signed_cert(&keypair1).unwrap();
 
     let is_valid = crypto::verify_peer_cert(&cert_der, &keypair2.public);
+    assert!(!is_valid);
+}
+
+#[test]
+fn test_verify_peer_cert_invalid_der() {
+    let keypair = KeyPair::generate();
+
+    let is_valid = crypto::verify_peer_cert(b"definitely not a certificate", &keypair.public);
+
+    assert!(!is_valid);
+}
+
+#[test]
+fn test_verify_peer_cert_non_ed25519_certificate() {
+    let expected_keypair = KeyPair::generate();
+    let mut params = CertificateParams::default();
+    params.distinguished_name = DistinguishedName::new();
+    let signing_key = RcgenKeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = params.self_signed(&signing_key).unwrap();
+
+    let is_valid = crypto::verify_peer_cert(cert.der().as_ref(), &expected_keypair.public);
+
     assert!(!is_valid);
 }
