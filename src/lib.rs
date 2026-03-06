@@ -10,7 +10,8 @@ pub mod tun;
 pub use app::App;
 pub use config::{Config, InterfaceConfig, PeerConfig};
 pub use control::{
-    GossipCommand, GossipHandle, GossipWorker, PeerInfo, PeerManager, Session, SessionManager,
+    DisconnectReason, GossipCommand, GossipHandle, GossipWorker, PeerInfo, PeerManager,
+    ReconnectConfig, ReconnectManager, Session, SessionManager,
 };
 pub use core::Router;
 pub use crypto::KeyPair;

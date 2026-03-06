@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,14 +13,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::config::{Config, PeerConfig};
-use crate::control::{GossipHandle, GossipWorker, PeerInfo, PeerManager, Session, SessionManager};
+use crate::control::{
+    DisconnectReason, GossipHandle, GossipWorker, PeerInfo, PeerManager, ReconnectConfig,
+    ReconnectManager, Session, SessionManager,
+};
 use crate::core::Router;
 use crate::crypto::KeyPair;
 use crate::transport::QuicEndpoint;
 use crate::tun::TunDevice;
 
 pub struct App {
-    #[allow(dead_code)]
     config: Config,
     tun: Arc<TunDevice>,
     quic: QuicEndpoint,
@@ -121,6 +124,15 @@ impl App {
         })
     }
 
+    fn build_reconnect_config(interface: &crate::config::InterfaceConfig) -> ReconnectConfig {
+        ReconnectConfig {
+            initial_interval: Duration::from_millis(interface.reconnect_interval_ms),
+            max_interval: Duration::from_millis(interface.max_reconnect_interval_ms),
+            backoff_multiplier: interface.reconnect_backoff_multiplier,
+            max_attempts: interface.max_reconnect_attempts,
+        }
+    }
+
     pub async fn run(self) -> Result<()> {
         let Self {
             tun,
@@ -131,7 +143,7 @@ impl App {
             keypair: _keypair,
             gossip_handle,
             cancel_token,
-            ..
+            config,
         } = self;
 
         let (tun_tx, mut tun_rx) = mpsc::channel::<Bytes>(256);
@@ -220,12 +232,16 @@ impl App {
                                 let peer_key = extract_peer_key(&connection);
                                 if let Some(public_key) = peer_key {
                                     let session = Session::new(connection.clone(), public_key);
-                                    session_manager_clone.add_session(public_key, session.clone());
+                                    if let Some(old_session) = session_manager_clone.replace_session(public_key, session.clone()) {
+                                        info!("replaced existing session for peer");
+                                        old_session.close().await;
+                                    }
 
                                     let session_tx = session_tx_clone.clone();
                                     let cancel_inner = cancel_clone.clone();
+                                    let session_for_recv = session.clone();
                                     tokio::spawn(async move {
-                                        let mut recv_stream = std::pin::pin!(session.recv());
+                                        let mut recv_stream = std::pin::pin!(session_for_recv.recv());
                                         loop {
                                             select! {
                                                 _ = cancel_inner.cancelled() => break,
@@ -258,66 +274,30 @@ impl App {
             }
         });
 
-        let cancel_clone = cancel_token.clone();
-        let quic_clone = quic.clone();
-        let session_manager_clone = session_manager.clone();
-        let session_tx_clone = session_tx.clone();
-        let connect_handle = tokio::spawn(async move {
-            for peer_key in peer_manager.list_peers() {
-                if let Some(peer_info) = peer_manager.get_peer(&peer_key) {
-                    let endpoint = match peer_info.endpoint {
-                        Some(ep) => ep,
-                        None => continue,
-                    };
+        let reconnect_config = Self::build_reconnect_config(&config.interface);
+        let reconnect_manager = Arc::new(ReconnectManager::new(reconnect_config));
 
-                    let session_manager_inner = session_manager_clone.clone();
-                    let session_tx_inner = session_tx_clone.clone();
-                    let cancel_inner = cancel_clone.clone();
-                    let peer_key_inner = peer_key;
-                    let quic_inner = quic_clone.clone();
+        let mut connection_handles = Vec::new();
 
-                    tokio::spawn(async move {
-                        info!("attempting to connect to peer at {}", endpoint);
-                        match quic_inner.connect(endpoint).await {
-                            Ok(connection) => {
-                                info!("successfully connected to peer {}", endpoint);
-                                let session = Session::new(connection.clone(), peer_key_inner);
-                                session_manager_inner.add_session(peer_key_inner, session.clone());
+        for peer_key in peer_manager.list_peers() {
+            if let Some(peer_info) = peer_manager.get_peer(&peer_key) {
+                let endpoint = match peer_info.endpoint {
+                    Some(ep) => ep,
+                    None => continue,
+                };
 
-                                let session_tx = session_tx_inner.clone();
-                                let cancel = cancel_inner.clone();
-                                tokio::spawn(async move {
-                                    let mut recv_stream = std::pin::pin!(session.recv());
-                                    loop {
-                                        select! {
-                                            _ = cancel.cancelled() => break,
-                                            packet = recv_stream.next() => {
-                                                match packet {
-                                                    Some(Ok(pkt)) => {
-                                                        if session_tx.send(pkt).await.is_err() {
-                                                            break;
-                                                        }
-                                                    }
-                                                    Some(Err(e)) => {
-                                                        warn!("session recv error: {}", e);
-                                                        break;
-                                                    }
-                                                    None => break,
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                warn!("failed to connect to peer {}: {:?}", endpoint, e);
-                            }
-                        }
-                    });
-                }
+                let handle = tokio::spawn(run_peer_connection(
+                    peer_key,
+                    endpoint,
+                    quic.clone(),
+                    session_manager.clone(),
+                    session_tx.clone(),
+                    reconnect_manager.clone(),
+                    cancel_token.clone(),
+                ));
+                connection_handles.push(handle);
             }
-            Ok::<_, anyhow::Error>(())
-        });
+        }
 
         let cancel_clone = cancel_token.clone();
         let signal_handle = tokio::spawn(async move {
@@ -354,12 +334,109 @@ impl App {
         let _ = router_handle.await;
         let _ = session_writer_handle.await;
         let _ = quic_accept_handle.await;
-        let _ = connect_handle.await;
+        for handle in connection_handles {
+            let _ = handle.await;
+        }
         let _ = signal_handle.await;
 
         info!("shutdown complete");
 
         Ok(())
+    }
+}
+
+async fn run_peer_connection(
+    peer_key: VerifyingKey,
+    endpoint: SocketAddr,
+    quic: QuicEndpoint,
+    session_manager: Arc<SessionManager>,
+    session_tx: mpsc::Sender<Bytes>,
+    reconnect_manager: Arc<ReconnectManager>,
+    cancel_token: CancellationToken,
+) {
+    loop {
+        if !reconnect_manager.should_attempt(&peer_key) {
+            warn!("max reconnection attempts reached for peer, stopping");
+            break;
+        }
+
+        if let Some(backoff) = reconnect_manager.get_backoff(&peer_key)
+            && !backoff.is_zero()
+        {
+            info!("waiting {:?} before reconnect attempt", backoff);
+            select! {
+                _ = cancel_token.cancelled() => break,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+        }
+
+        if cancel_token.is_cancelled() {
+            break;
+        }
+
+        info!("attempting to connect to peer at {}", endpoint);
+        match quic.connect(endpoint).await {
+            Ok(connection) => {
+                info!("successfully connected to peer {}", endpoint);
+                reconnect_manager.record_success(&peer_key);
+
+                let session = Session::new(connection.clone(), peer_key);
+                if let Some(old_session) =
+                    session_manager.replace_session(peer_key, session.clone())
+                {
+                    info!("closed previous session for peer on reconnect");
+                    old_session.close().await;
+                }
+
+                let session_for_monitor = session.clone();
+                let session_for_recv = session.clone();
+                let session_tx_clone = session_tx.clone();
+                let cancel_clone = cancel_token.clone();
+
+                let recv_handle = tokio::spawn(async move {
+                    let mut recv_stream = std::pin::pin!(session_for_recv.recv());
+                    loop {
+                        select! {
+                            _ = cancel_clone.cancelled() => break,
+                            packet = recv_stream.next() => {
+                                match packet {
+                                    Some(Ok(pkt)) => {
+                                        if session_tx_clone.send(pkt).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Some(Err(e)) => {
+                                        warn!("session recv error: {}", e);
+                                        break;
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let cancel_clone = cancel_token.clone();
+                select! {
+                    _ = cancel_clone.cancelled() => {
+                        recv_handle.abort();
+                        break;
+                    }
+                    reason = session_for_monitor.wait_for_disconnect() => {
+                        info!("session disconnected: {:?}", reason);
+                        recv_handle.abort();
+                        if reason == DisconnectReason::LocalShutdown {
+                            break;
+                        }
+                        reconnect_manager.record_failure(&peer_key);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("failed to connect to peer {}: {:?}", endpoint, e);
+                reconnect_manager.record_failure(&peer_key);
+            }
+        }
     }
 }
 

@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use mesh::Session;
 use mesh::crypto::KeyPair;
 use mesh::transport::QuicEndpoint;
+use mesh::{DisconnectReason, Session};
 
 async fn create_session_pair() -> (Session, Session) {
     let keypair1 = KeyPair::generate();
@@ -162,4 +162,41 @@ async fn test_session_link_state() {
     session1.quic_timeout().await;
     session1.quic_timeout().await;
     assert!(!session1.is_healthy().await);
+}
+
+#[tokio::test]
+async fn test_session_disconnect_detection() {
+    let (session1, session2) = create_session_pair().await;
+
+    assert!(session1.is_connected());
+    assert!(session2.is_connected());
+    assert!(session1.disconnect_reason().is_none());
+    assert!(session2.disconnect_reason().is_none());
+}
+
+#[tokio::test]
+async fn test_session_state_after_close() {
+    let (session1, _session2) = create_session_pair().await;
+
+    session1.close().await;
+
+    assert!(!session1.is_connected());
+    assert_eq!(
+        session1.disconnect_reason(),
+        Some(DisconnectReason::LocalShutdown)
+    );
+}
+
+#[tokio::test]
+async fn test_session_wait_for_disconnect() {
+    let (session1, session2) = create_session_pair().await;
+
+    session1.close().await;
+
+    let reason = tokio::time::timeout(Duration::from_secs(2), session2.wait_for_disconnect())
+        .await
+        .expect("timeout waiting for disconnect");
+
+    assert!(!session2.is_connected());
+    assert_eq!(reason, DisconnectReason::ConnectionError);
 }

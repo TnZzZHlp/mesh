@@ -26,6 +26,12 @@ impl SessionManager {
         self.sessions.insert(public_key, session);
     }
 
+    pub fn replace_session(&self, public_key: VerifyingKey, session: Session) -> Option<Session> {
+        let old_session = self.sessions.remove(&public_key).map(|(_, s)| s);
+        self.sessions.insert(public_key, session);
+        old_session
+    }
+
     pub fn remove_session(&self, public_key: &VerifyingKey) {
         self.sessions.remove(public_key);
     }

@@ -39,7 +39,7 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
 
 ### Tasks
 
-- [ ] Add disconnect reason enum to `src/control/session.rs`
+- [x] Add disconnect reason enum to `src/control/session.rs`
   ```rust
   pub enum DisconnectReason {
       ConnectionError,
@@ -49,18 +49,18 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
   }
   ```
 
-- [ ] Add state tracking to `Session`
+- [x] Add state tracking to `Session`
   - `is_connected() -> bool`
   - `disconnect_reason() -> Option<DisconnectReason>`
   - Internal state: `AtomicBool` for connected, `AtomicU8` for reason
 
-- [ ] Update `Session::close()` to set disconnect reason
+- [x] Update `Session::close()` to set disconnect reason
 
-- [ ] Update packet receiving logic to detect and record disconnect
+- [x] Update packet receiving logic to detect and record disconnect
 
-- [ ] Add method `Session::wait_for_disconnect() -> impl Future<Output=DisconnectReason>`
+- [x] Add method `Session::wait_for_disconnect() -> impl Future<Output=DisconnectReason>`
 
-- [ ] Add tests to `tests/control_session_test.rs`
+- [x] Add tests to `tests/control_session_test.rs`
   - `test_session_disconnect_detection`
   - `test_session_state_after_close`
   - `test_session_state_after_connection_error`
@@ -68,8 +68,8 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
 
 ### Files Changed
 
-- `src/control/session.rs` (modify)
-- `tests/control_session_test.rs` (modify)
+- `src/control/session.rs` (modify) ✅
+- `tests/control_session_test.rs` (modify) ✅
 
 ---
 
@@ -77,9 +77,9 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
 
 ### Tasks
 
-- [ ] Create `src/control/reconnect_manager.rs`
+- [x] Create `src/control/reconnect_manager.rs`
 
-- [ ] Define `ReconnectConfig` struct
+- [x] Define `ReconnectConfig` struct
   ```rust
   pub struct ReconnectConfig {
       pub initial_interval: Duration,
@@ -89,7 +89,7 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
   }
   ```
 
-- [ ] Define `ReconnectState` struct
+- [x] Define `ReconnectState` struct
   ```rust
   struct ReconnectState {
       attempts: u32,
@@ -98,7 +98,7 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
   }
   ```
 
-- [ ] Implement `ReconnectManager`
+- [x] Implement `ReconnectManager`
   - `new(config: ReconnectConfig) -> Self`
   - `should_attempt(peer: &VerifyingKey) -> bool`
   - `record_success(peer: &VerifyingKey)`
@@ -106,14 +106,14 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
   - `get_backoff(peer: &VerifyingKey) -> Option<Duration>`
   - `reset(peer: &VerifyingKey)`
 
-- [ ] Implement exponential backoff logic
+- [x] Implement exponential backoff logic
   - Double interval on each failure (up to max)
   - Reset to initial on success
   - Cap at max_interval
 
-- [ ] Export module in `src/control/mod.rs`
+- [x] Export module in `src/control/mod.rs`
 
-- [ ] Create `tests/control_reconnect_manager_test.rs`
+- [x] Create `tests/control_reconnect_manager_test.rs`
   - `test_reconnect_initial_state`
   - `test_reconnect_backoff_doubles_on_failure`
   - `test_reconnect_backoff_capped_at_max`
@@ -125,9 +125,9 @@ Implement automatic reconnection for mesh VPN peers. Currently, connections are 
 
 ### Files Changed
 
-- `src/control/reconnect_manager.rs` (create)
-- `src/control/mod.rs` (modify)
-- `tests/control_reconnect_manager_test.rs` (create)
+- `src/control/reconnect_manager.rs` (create) ✅
+- `src/control/mod.rs` (modify) ✅
+- `tests/control_reconnect_manager_test.rs` (create) ✅
 
 ---
 

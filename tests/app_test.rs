@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use mesh::control::ReconnectConfig;
 use mesh::{App, Config};
 
 fn create_test_config() -> Config {
@@ -72,4 +75,35 @@ fn test_config_virtual_ip_required() {
     }"#;
     let result = Config::parse(json);
     assert!(result.is_err());
+}
+
+#[test]
+fn test_reconnect_config_from_interface_config() {
+    let json = r#"{
+        "interface": {
+            "private_key": "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=",
+            "address": "10.0.0.1/24",
+            "reconnect_interval_ms": 3000,
+            "max_reconnect_interval_ms": 30000,
+            "reconnect_backoff_multiplier": 1.5,
+            "max_reconnect_attempts": 5
+        },
+        "peers": []
+    }"#;
+    let config = Config::parse(json).unwrap();
+
+    let reconnect_config = ReconnectConfig {
+        initial_interval: Duration::from_millis(config.interface.reconnect_interval_ms),
+        max_interval: Duration::from_millis(config.interface.max_reconnect_interval_ms),
+        backoff_multiplier: config.interface.reconnect_backoff_multiplier,
+        max_attempts: config.interface.max_reconnect_attempts,
+    };
+
+    assert_eq!(
+        reconnect_config.initial_interval,
+        Duration::from_millis(3000)
+    );
+    assert_eq!(reconnect_config.max_interval, Duration::from_millis(30000));
+    assert_eq!(reconnect_config.backoff_multiplier, 1.5);
+    assert_eq!(reconnect_config.max_attempts, 5);
 }
