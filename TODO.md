@@ -551,25 +551,25 @@ src/transport/
 ### 5.3 Session Manager `src/control/session_manager.rs`
 
 **实现内容**:
-- [ ] 定义 SessionManager
+- [x] 定义 SessionManager
   ```rust
   struct SessionManager {
       sessions: DashMap<VerifyingKey, Session>,
       peer_manager: Arc<PeerManager>,
   }
   ```
-- [ ] 实现方法
+- [x] 实现方法
   - `add_session(&self, public_key: VerifyingKey, session: Session)` - 添加会话
   - `remove_session(&self, public_key: &VerifyingKey)` - 移除会话
   - `get_session(&self, public_key: &VerifyingKey) -> Option<Session>`
   - `route_and_send(&self, packet: Bytes) -> Result<()>` - 路由并发送
 
 **测试计划**:
-- [ ] `test_session_manager_add_session` - 添加会话成功
-- [ ] `test_session_manager_remove_session` - 移除会话成功
-- [ ] `test_session_manager_route_packet` - 数据包路由正确
-- [ ] `test_session_manager_route_unknown` - 未知目标处理
-- [ ] `test_session_manager_concurrent_sessions` - 并发会话处理
+- [x] `test_session_manager_add_session` - 添加会话成功
+- [x] `test_session_manager_remove_session` - 移除会话成功
+- [x] `test_session_manager_route_packet` - 数据包路由正确
+- [x] `test_session_manager_route_unknown` - 未知目标处理
+- [x] `test_session_manager_concurrent_sessions` - 并发会话处理
 
 **验收标准**:
 - 会话管理线程安全

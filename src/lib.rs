@@ -6,7 +6,7 @@ pub mod transport;
 pub mod tun;
 
 pub use config::{Config, InterfaceConfig, PeerConfig};
-pub use control::{PeerInfo, PeerManager, Session};
+pub use control::{PeerInfo, PeerManager, Session, SessionManager};
 pub use crypto::KeyPair;
 pub use proto::NodeRecord;
 pub use tun::TunDevice;
