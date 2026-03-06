@@ -281,3 +281,196 @@ async fn test_quic_reject_unknown_peer() {
 
     assert!(connect_result.is_err() || connect_result.unwrap().is_err());
 }
+
+#[tokio::test]
+async fn test_recv_both_types() {
+    let keypair1 = KeyPair::generate();
+    let keypair2 = KeyPair::generate();
+
+    let pub1 = keypair1.public;
+    let pub2 = keypair2.public;
+
+    let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    let endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
+    let endpoint2 = QuicEndpoint::bind(addr2, keypair2, vec![pub1]).unwrap();
+
+    let server_addr = endpoint2.local_addr().unwrap();
+
+    let connect_future = async {
+        tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
+            .await
+            .expect("connection timeout")
+    };
+
+    let accept_future = async {
+        let mut stream = pin!(endpoint2.accept());
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("accept timeout")
+            .expect("no connection")
+    };
+
+    let (conn1, conn2_result) = tokio::join!(connect_future, accept_future);
+    let conn2 = conn2_result.expect("accept failed");
+
+    let conn1 = conn1.expect("connect failed");
+    let packet_io1 = PacketIO::new(conn1);
+    let packet_io2 = PacketIO::new(conn2);
+
+    let small_data = Bytes::from(vec![1u8; 100]);
+    let large_data = Bytes::from(vec![2u8; 2000]);
+
+    packet_io1
+        .send(small_data.clone())
+        .await
+        .expect("send small failed");
+    packet_io1
+        .send(large_data.clone())
+        .await
+        .expect("send large failed");
+
+    let mut recv_stream = pin!(packet_io2.recv());
+
+    let first = tokio::time::timeout(Duration::from_secs(2), recv_stream.next())
+        .await
+        .expect("receive timeout")
+        .expect("no data")
+        .expect("receive error");
+
+    let second = tokio::time::timeout(Duration::from_secs(2), recv_stream.next())
+        .await
+        .expect("receive timeout")
+        .expect("no data")
+        .expect("receive error");
+
+    let sizes = vec![first.len(), second.len()];
+    assert!(sizes.contains(&100));
+    assert!(sizes.contains(&2000));
+}
+
+#[tokio::test]
+async fn test_stream_reliable() {
+    let keypair1 = KeyPair::generate();
+    let keypair2 = KeyPair::generate();
+
+    let pub1 = keypair1.public;
+    let pub2 = keypair2.public;
+
+    let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    let endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
+    let endpoint2 = QuicEndpoint::bind(addr2, keypair2, vec![pub1]).unwrap();
+
+    let server_addr = endpoint2.local_addr().unwrap();
+
+    let connect_future = async {
+        tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
+            .await
+            .expect("connection timeout")
+    };
+
+    let accept_future = async {
+        let mut stream = pin!(endpoint2.accept());
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("accept timeout")
+            .expect("no connection")
+    };
+
+    let (conn1, conn2_result) = tokio::join!(connect_future, accept_future);
+    let conn2 = conn2_result.expect("accept failed");
+
+    let conn1 = conn1.expect("connect failed");
+    let packet_io1 = PacketIO::new(conn1);
+    let packet_io2 = PacketIO::new(conn2);
+
+    let mut expected_data = vec![0u8; 5000];
+    for (i, byte) in expected_data.iter_mut().enumerate() {
+        *byte = (i % 256) as u8;
+    }
+    let data = Bytes::from(expected_data.clone());
+
+    packet_io1.send(data).await.expect("send failed");
+
+    let mut recv_stream = pin!(packet_io2.recv());
+    let received = tokio::time::timeout(Duration::from_secs(2), recv_stream.next())
+        .await
+        .expect("receive timeout")
+        .expect("no data")
+        .expect("receive error");
+
+    assert_eq!(received.as_ref(), expected_data.as_slice());
+}
+
+#[tokio::test]
+async fn test_concurrent_mixed() {
+    let keypair1 = KeyPair::generate();
+    let keypair2 = KeyPair::generate();
+
+    let pub1 = keypair1.public;
+    let pub2 = keypair2.public;
+
+    let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    let endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
+    let endpoint2 = QuicEndpoint::bind(addr2, keypair2, vec![pub1]).unwrap();
+
+    let server_addr = endpoint2.local_addr().unwrap();
+
+    let connect_future = async {
+        tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
+            .await
+            .expect("connection timeout")
+    };
+
+    let accept_future = async {
+        let mut stream = pin!(endpoint2.accept());
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("accept timeout")
+            .expect("no connection")
+    };
+
+    let (conn1, conn2_result) = tokio::join!(connect_future, accept_future);
+    let conn2 = conn2_result.expect("accept failed");
+
+    let conn1 = conn1.expect("connect failed");
+    let packet_io1 = PacketIO::new(conn1);
+    let packet_io2 = PacketIO::new(conn2);
+
+    let send_task = async {
+        for i in 0..10 {
+            let size = if i % 2 == 0 { 100 } else { 2000 };
+            let data = Bytes::from(vec![i as u8; size]);
+            packet_io1.send(data).await.expect("send failed");
+        }
+    };
+
+    let recv_task = async {
+        let mut recv_stream = pin!(packet_io2.recv());
+        let mut small_count = 0;
+        let mut large_count = 0;
+        while small_count + large_count < 10 {
+            let result = tokio::time::timeout(Duration::from_secs(3), recv_stream.next())
+                .await
+                .expect("receive timeout")
+                .expect("no data")
+                .expect("receive error");
+            if result.len() == 100 {
+                small_count += 1;
+            } else if result.len() == 2000 {
+                large_count += 1;
+            } else {
+                panic!("unexpected size: {}", result.len());
+            }
+        }
+        assert_eq!(small_count, 5);
+        assert_eq!(large_count, 5);
+    };
+
+    tokio::join!(send_task, recv_task);
+}

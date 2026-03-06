@@ -377,9 +377,9 @@ src/transport/
 - [x] `test_send_large_stream` - >= 1000 字节走 bidirectional stream
 - [x] `test_threshold_999` - 999 字节走 datagram
 - [x] `test_threshold_1000` - 1000 字节走 stream
-- [ ] `test_recv_both_types` - 同时接收 datagram 和 stream
-- [ ] `test_stream_reliable` - stream 保证可靠送达
-- [ ] `test_concurrent_mixed` - 并发发送混合大小包
+- [x] `test_recv_both_types` - 同时接收 datagram 和 stream
+- [x] `test_stream_reliable` - stream 保证可靠送达
+- [x] `test_concurrent_mixed` - 并发发送混合大小包
 - [x] `test_quic_reject_unknown_peer` - 拒绝未知对端
 
 **验收标准**:
@@ -395,7 +395,7 @@ src/transport/
 ### 4.3 链路状态 `src/transport/link_state.rs`
 
 **实现内容**:
-- [ ] 定义链路状态
+- [x] 定义链路状态
   ```rust
   struct LinkState {
       quic_ok: bool,
@@ -405,22 +405,22 @@ src/transport/
       last_seen: Instant,
   }
   ```
-- [ ] 实现状态更新方法
+- [x] 实现状态更新方法
   - `quic_ok()` - 重置 QUIC 超时计数
   - `heartbeat_ok()` - 重置心跳超时计数
   - `quic_timeout()` - 增加 QUIC 超时计数
   - `heartbeat_timeout()` - 增加心跳超时计数
-- [ ] 实现状态查询方法
+- [x] 实现状态查询方法
   - `is_healthy(&self) -> bool` - 链路是否健康
   - `should_reconnect(&self) -> bool` - 是否需要重连
 
 **测试计划**:
-- [ ] `test_link_state_initial` - 初始状态正确
-- [ ] `test_link_state_quic_ok` - QUIC OK 状态更新
-- [ ] `test_link_state_heartbeat_ok` - 心跳 OK 状态更新
-- [ ] `test_link_state_timeout_counts` - 超时计数正确
-- [ ] `test_link_state_healthy_check` - 健康检查正确
-- [ ] `test_link_state_reconnect_threshold` - 重连阈值正确
+- [x] `test_link_state_initial` - 初始状态正确
+- [x] `test_link_state_quic_ok` - QUIC OK 状态更新
+- [x] `test_link_state_heartbeat_ok` - 心跳 OK 状态更新
+- [x] `test_link_state_timeout_counts` - 超时计数正确
+- [x] `test_link_state_healthy_check` - 健康检查正确
+- [x] `test_link_state_reconnect_threshold` - 重连阈值正确
 
 **验收标准**:
 - 状态转换明确
