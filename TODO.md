@@ -432,7 +432,7 @@ src/transport/
 ### 4.4 数据通道 `src/transport/channel.rs`
 
 **实现内容**:
-- [ ] 定义出站通道
+- [x] 定义出站通道
   ```rust
   struct OutboundChannel {
       sender: mpsc::Sender<OutboundPacket>,
@@ -443,7 +443,7 @@ src/transport/
       data: Bytes,
   }
   ```
-- [ ] 定义入站通道
+- [x] 定义入站通道
   ```rust
   struct InboundChannel {
       receiver: mpsc::Receiver<InboundPacket>,
@@ -455,16 +455,16 @@ src/transport/
       data: Bytes,
   }
   ```
-- [ ] 实现通道创建函数
+- [x] 实现通道创建函数
   ```rust
   fn create_channels(capacity: usize) -> (OutboundChannel, InboundChannel)
   ```
 
 **测试计划**:
-- [ ] `test_channel_send_recv` - 通道收发正确
-- [ ] `test_channel_capacity` - 容量限制正确
-- [ ] `test_channel_backpressure` - 背压处理
-- [ ] `test_channel_closed` - 关闭通道处理
+- [x] `test_channel_send_recv` - 通道收发正确
+- [x] `test_channel_capacity` - 容量限制正确
+- [x] `test_channel_backpressure` - 背压处理
+- [x] `test_channel_closed` - 关闭通道处理
 
 **验收标准**:
 - 使用 tokio::sync::mpsc
