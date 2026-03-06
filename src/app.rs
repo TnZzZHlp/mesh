@@ -94,10 +94,14 @@ impl App {
         let public_key = parse_public_key(&peer_cfg.public_key)
             .with_context(|| format!("failed to parse public key: {}", peer_cfg.public_key))?;
 
-        let endpoint: SocketAddr = peer_cfg
+        let endpoint = peer_cfg
             .endpoint
-            .parse()
-            .with_context(|| format!("failed to parse endpoint: {}", peer_cfg.endpoint))?;
+            .as_ref()
+            .map(|e| {
+                e.parse::<SocketAddr>()
+                    .with_context(|| format!("failed to parse endpoint: {}", e))
+            })
+            .transpose()?;
 
         let virtual_ip = peer_cfg
             .virtual_ip
@@ -261,7 +265,10 @@ impl App {
         let connect_handle = tokio::spawn(async move {
             for peer_key in peer_manager.list_peers() {
                 if let Some(peer_info) = peer_manager.get_peer(&peer_key) {
-                    let endpoint = peer_info.endpoint;
+                    let endpoint = match peer_info.endpoint {
+                        Some(ep) => ep,
+                        None => continue,
+                    };
 
                     let session_manager_inner = session_manager_clone.clone();
                     let session_tx_inner = session_tx_clone.clone();
@@ -270,8 +277,10 @@ impl App {
                     let quic_inner = quic_clone.clone();
 
                     tokio::spawn(async move {
+                        info!("attempting to connect to peer at {}", endpoint);
                         match quic_inner.connect(endpoint).await {
                             Ok(connection) => {
+                                info!("successfully connected to peer {}", endpoint);
                                 let session = Session::new(connection.clone(), peer_key_inner);
                                 session_manager_inner.add_session(peer_key_inner, session.clone());
 

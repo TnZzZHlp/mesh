@@ -20,7 +20,7 @@ fn create_test_peer_info(id: u8) -> PeerInfo {
 
     PeerInfo {
         public_key,
-        endpoint,
+        endpoint: Some(endpoint),
         virtual_ip,
         allowed_ips,
         link_state: mesh::transport::LinkState::new(),
@@ -110,7 +110,10 @@ fn test_peer_manager_overlapping_routes() {
     let keypair1 = generate_test_keypair();
     let peer_info1 = PeerInfo {
         public_key: keypair1.public,
-        endpoint: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 30003),
+        endpoint: Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            30003,
+        )),
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         allowed_ips: vec![IpNet::from_str("10.0.0.0/16").unwrap()],
         link_state: mesh::transport::LinkState::new(),
@@ -119,7 +122,10 @@ fn test_peer_manager_overlapping_routes() {
     let keypair2 = generate_test_keypair();
     let peer_info2 = PeerInfo {
         public_key: keypair2.public,
-        endpoint: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 30003),
+        endpoint: Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
+            30003,
+        )),
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
         allowed_ips: vec![IpNet::from_str("10.0.1.0/24").unwrap()],
         link_state: mesh::transport::LinkState::new(),
@@ -142,7 +148,10 @@ fn test_peer_manager_multiple_allowed_ips() {
 
     let peer_info = PeerInfo {
         public_key: keypair.public,
-        endpoint: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 30003),
+        endpoint: Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            30003,
+        )),
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         allowed_ips: vec![
             IpNet::from_str("10.0.1.0/24").unwrap(),
@@ -231,10 +240,10 @@ fn test_peer_manager_ipv6_route() {
 
     let peer_info = PeerInfo {
         public_key: keypair.public,
-        endpoint: SocketAddr::new(
+        endpoint: Some(SocketAddr::new(
             IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
             30003,
-        ),
+        )),
         virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
         allowed_ips: vec![IpNet::from_str("fd00::/48").unwrap()],
         link_state: mesh::transport::LinkState::new(),

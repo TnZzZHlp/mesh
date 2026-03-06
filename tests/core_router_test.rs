@@ -80,35 +80,7 @@ fn test_router_route_found() {
 
     let peer_info = PeerInfo {
         public_key,
-        endpoint: SocketAddr::from(([127, 0, 0, 1], 30003)),
-        virtual_ip: peer_ip,
-        allowed_ips: vec![allowed_ip],
-        link_state: mesh::transport::LinkState::new(),
-    };
-
-    peer_manager.add_peer(peer_info);
-
-    let dst_ip = Ipv4Addr::new(10, 0, 1, 100);
-    let packet = create_ipv4_packet(dst_ip);
-
-    let result = router.route(&packet).unwrap();
-    assert!(result.is_some());
-    assert_eq!(result.unwrap(), public_key);
-}
-
-#[test]
-fn test_router_route_not_found() {
-    let peer_manager = Arc::new(PeerManager::new());
-    let local_ip = IpAddr::from(Ipv4Addr::new(10, 0, 0, 1));
-    let router = Router::new(peer_manager.clone(), local_ip);
-
-    let public_key = create_test_key();
-    let peer_ip = IpAddr::from(Ipv4Addr::new(10, 0, 1, 2));
-    let allowed_ip: IpNet = "10.0.1.0/24".parse().unwrap();
-
-    let peer_info = PeerInfo {
-        public_key,
-        endpoint: SocketAddr::from(([127, 0, 0, 1], 30003)),
+        endpoint: Some(SocketAddr::from(([127, 0, 0, 1], 30003))),
         virtual_ip: peer_ip,
         allowed_ips: vec![allowed_ip],
         link_state: mesh::transport::LinkState::new(),

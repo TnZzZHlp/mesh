@@ -23,7 +23,8 @@ pub struct InterfaceConfig {
 #[derive(Debug, Deserialize)]
 pub struct PeerConfig {
     pub public_key: String,
-    pub endpoint: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
     pub virtual_ip: String,
     pub allowed_ips: Vec<String>,
 }

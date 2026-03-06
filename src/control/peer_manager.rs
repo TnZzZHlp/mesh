@@ -8,7 +8,7 @@ use crate::transport::LinkState;
 
 pub struct PeerInfo {
     pub public_key: VerifyingKey,
-    pub endpoint: SocketAddr,
+    pub endpoint: Option<SocketAddr>,
     pub virtual_ip: IpAddr,
     pub allowed_ips: Vec<IpNet>,
     pub link_state: LinkState,
