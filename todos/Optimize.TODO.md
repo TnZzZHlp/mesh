@@ -55,19 +55,19 @@
 - 保持并发访问安全
 
 **实现内容**:
-- [ ] 评估使用 `iptrie` 替代线性扫描
-- [ ] 为路由索引增加并发保护（如 `RwLock<IpPrefixTrie<...>>` 或等价方案）
-- [ ] 保留 `peers` 的并发读写能力，不把热点路径全塞回单锁里
-- [ ] 在 `add_peer()` / `remove_peer()` 中同步维护 trie
-- [ ] 验证 IPv4/IPv6 与最长前缀匹配行为
+- [x] 评估使用 `iptrie` 替代线性扫描
+- [x] 为路由索引增加并发保护（使用 `ArcSwap<IpRTrieMap<...>>` + 稀有写路径串行化）
+- [x] 保留 `peers` 的并发读写能力，不把热点路径全塞回单锁里
+- [x] 在 `add_peer()` / `remove_peer()` 中同步维护 trie
+- [x] 验证 IPv4/IPv6 与最长前缀匹配行为
 
 **注意事项**:
 - 不直接把 `DashMap` 裸替换成非线程安全 trie
 - 重复前缀策略需先在“前置修复”阶段明确
 
 **测试计划**:
-- [ ] `test_route_longest_prefix_match`
-- [ ] `test_route_add_remove`
+- [x] `test_route_longest_prefix_match`
+- [x] `test_route_add_remove`
 - [ ] 将性能对比放入 benchmark 或 `#[ignore]` 压测，而非普通单元测试
 
 ---

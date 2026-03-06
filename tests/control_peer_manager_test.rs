@@ -169,6 +169,84 @@ fn test_peer_manager_overlapping_routes() {
 }
 
 #[test]
+fn test_route_longest_prefix_match() {
+    let manager = PeerManager::new();
+
+    let v4_wide_keypair = generate_test_keypair();
+    manager
+        .add_peer(PeerInfo {
+            public_key: v4_wide_keypair.public,
+            endpoint: Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 10, 1)),
+                30003,
+            )),
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)),
+            allowed_ips: vec![IpNet::from_str("10.1.0.0/16").unwrap()],
+            link_state: mesh::transport::LinkState::new(),
+        })
+        .unwrap();
+
+    let v4_narrow_keypair = generate_test_keypair();
+    manager
+        .add_peer(PeerInfo {
+            public_key: v4_narrow_keypair.public,
+            endpoint: Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 10, 2)),
+                30003,
+            )),
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)),
+            allowed_ips: vec![IpNet::from_str("10.1.1.0/24").unwrap()],
+            link_state: mesh::transport::LinkState::new(),
+        })
+        .unwrap();
+
+    let v6_wide_keypair = generate_test_keypair();
+    manager
+        .add_peer(PeerInfo {
+            public_key: v6_wide_keypair.public,
+            endpoint: Some(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1)),
+                30003,
+            )),
+            virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 1, 0, 0, 0, 0, 0, 1)),
+            allowed_ips: vec![IpNet::from_str("fd00:1::/32").unwrap()],
+            link_state: mesh::transport::LinkState::new(),
+        })
+        .unwrap();
+
+    let v6_narrow_keypair = generate_test_keypair();
+    manager
+        .add_peer(PeerInfo {
+            public_key: v6_narrow_keypair.public,
+            endpoint: Some(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 2)),
+                30003,
+            )),
+            virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 1, 1, 0, 0, 0, 0, 1)),
+            allowed_ips: vec![IpNet::from_str("fd00:1:1::/64").unwrap()],
+            link_state: mesh::transport::LinkState::new(),
+        })
+        .unwrap();
+
+    assert_eq!(
+        manager.lookup_route(IpAddr::V4(Ipv4Addr::new(10, 1, 1, 42))),
+        Some(v4_narrow_keypair.public)
+    );
+    assert_eq!(
+        manager.lookup_route(IpAddr::V4(Ipv4Addr::new(10, 1, 200, 42))),
+        Some(v4_wide_keypair.public)
+    );
+    assert_eq!(
+        manager.lookup_route(IpAddr::V6(Ipv6Addr::new(0xfd00, 1, 1, 0, 0, 0, 0, 42))),
+        Some(v6_narrow_keypair.public)
+    );
+    assert_eq!(
+        manager.lookup_route(IpAddr::V6(Ipv6Addr::new(0xfd00, 1, 2, 0, 0, 0, 0, 42))),
+        Some(v6_wide_keypair.public)
+    );
+}
+
+#[test]
 fn test_peer_manager_multiple_allowed_ips() {
     let manager = PeerManager::new();
     let keypair = generate_test_keypair();
@@ -337,6 +415,50 @@ fn test_peer_manager_reject_duplicate_route() {
     assert_eq!(
         manager.lookup_route(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 42))),
         Some(public_key1)
+    );
+}
+
+#[test]
+fn test_route_add_remove() {
+    let manager = PeerManager::new();
+    let keypair = generate_test_keypair();
+    let public_key = keypair.public;
+
+    manager
+        .add_peer(PeerInfo {
+            public_key,
+            endpoint: Some(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1)),
+                30003,
+            )),
+            virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 1)),
+            allowed_ips: vec![
+                IpNet::from_str("10.20.0.0/16").unwrap(),
+                IpNet::from_str("fd00:2::/48").unwrap(),
+            ],
+            link_state: mesh::transport::LinkState::new(),
+        })
+        .unwrap();
+
+    assert_eq!(
+        manager.lookup_route(IpAddr::V4(Ipv4Addr::new(10, 20, 1, 1))),
+        Some(public_key)
+    );
+    assert_eq!(
+        manager.lookup_route(IpAddr::V6(Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 99))),
+        Some(public_key)
+    );
+
+    manager.remove_peer(&public_key);
+
+    assert_eq!(manager.route_count(), 0);
+    assert_eq!(
+        manager.lookup_route(IpAddr::V4(Ipv4Addr::new(10, 20, 1, 1))),
+        None
+    );
+    assert_eq!(
+        manager.lookup_route(IpAddr::V6(Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 99))),
+        None
     );
 }
 

@@ -58,3 +58,4 @@ async-stream = "0.3.6"
 tokio-stream = "0.1.18"
 futures-util = "0.3.32"
 tokio-util = { version = "0.7.18", features = ["rt"] }
+arc-swap = "1.8.2"

@@ -1,9 +1,12 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
+use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use ed25519_dalek::VerifyingKey;
 use ipnet::IpNet;
+use iptrie::IpRTrieMap;
 
 use crate::transport::LinkState;
 
@@ -19,6 +22,8 @@ pub struct PeerInfo {
 pub struct PeerManager {
     peers: DashMap<VerifyingKey, PeerInfo>,
     routes: DashMap<IpNet, VerifyingKey>,
+    route_index: ArcSwap<IpRTrieMap<Option<VerifyingKey>>>,
+    route_update_lock: Mutex<()>,
 }
 
 impl PeerManager {
@@ -26,10 +31,24 @@ impl PeerManager {
         Self {
             peers: DashMap::new(),
             routes: DashMap::new(),
+            route_index: ArcSwap::from_pointee(Self::new_route_index()),
+            route_update_lock: Mutex::new(()),
         }
     }
 
+    fn new_route_index() -> IpRTrieMap<Option<VerifyingKey>> {
+        IpRTrieMap::with_roots(None, None)
+    }
+
+    fn publish_updated_route_index(&self, route_index: IpRTrieMap<Option<VerifyingKey>>) {
+        self.route_index.store(Arc::new(route_index));
+    }
+
     pub fn add_peer(&self, info: PeerInfo) -> Result<()> {
+        let _route_update_guard = self
+            .route_update_lock
+            .lock()
+            .expect("route update lock poisoned");
         let public_key = info.public_key;
         let allowed_ips = info.allowed_ips.clone();
 
@@ -48,12 +67,22 @@ impl PeerManager {
             self.routes.insert(network, public_key);
         }
 
+        let mut route_index = (*self.route_index.load_full()).clone();
+        for network in &info.allowed_ips {
+            route_index.insert(*network, Some(public_key));
+        }
+        self.publish_updated_route_index(route_index);
+
         self.peers.insert(public_key, info);
 
         Ok(())
     }
 
     pub fn remove_peer(&self, public_key: &VerifyingKey) {
+        let _route_update_guard = self
+            .route_update_lock
+            .lock()
+            .expect("route update lock poisoned");
         if let Some((_, info)) = self.peers.remove(public_key) {
             let networks_to_remove: Vec<IpNet> = info
                 .allowed_ips
@@ -67,8 +96,16 @@ impl PeerManager {
                 .cloned()
                 .collect();
 
-            for network in networks_to_remove {
-                self.routes.remove(&network);
+            for network in &networks_to_remove {
+                self.routes.remove(network);
+            }
+
+            if !networks_to_remove.is_empty() {
+                let mut route_index = (*self.route_index.load_full()).clone();
+                for network in &networks_to_remove {
+                    route_index.remove(network);
+                }
+                self.publish_updated_route_index(route_index);
             }
         }
     }
@@ -80,23 +117,13 @@ impl PeerManager {
     }
 
     pub fn lookup_route(&self, dst_ip: IpAddr) -> Option<VerifyingKey> {
-        let mut best_match: Option<(IpNet, VerifyingKey)> = None;
+        let route_index = self.route_index.load();
+        let lookup_key = match dst_ip {
+            IpAddr::V4(addr) => IpNet::from(addr_to_host_v4(addr)),
+            IpAddr::V6(addr) => IpNet::from(addr_to_host_v6(addr)),
+        };
 
-        for entry in self.routes.iter() {
-            let (network, key) = entry.pair();
-            if network.contains(&dst_ip) {
-                match &best_match {
-                    None => best_match = Some((*network, *key)),
-                    Some((best_net, _)) => {
-                        if network.prefix_len() > best_net.prefix_len() {
-                            best_match = Some((*network, *key));
-                        }
-                    }
-                }
-            }
-        }
-
-        best_match.map(|(_, key)| key)
+        route_index.lookup(&lookup_key).1.as_ref().copied()
     }
 
     pub fn update_link_state(&self, public_key: &VerifyingKey, state: LinkState) {
@@ -128,4 +155,12 @@ impl Default for PeerManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn addr_to_host_v4(addr: Ipv4Addr) -> ipnet::Ipv4Net {
+    ipnet::Ipv4Net::new(addr, 32).expect("ipv4 host prefix length should be valid")
+}
+
+fn addr_to_host_v6(addr: Ipv6Addr) -> ipnet::Ipv6Net {
+    ipnet::Ipv6Net::new(addr, 128).expect("ipv6 host prefix length should be valid")
 }
