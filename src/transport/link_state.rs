@@ -3,6 +3,7 @@ use std::time::Instant;
 const MAX_QUIC_TIMEOUTS: u32 = 3;
 const MAX_HEARTBEAT_TIMEOUTS: u32 = 3;
 
+#[derive(Clone)]
 pub struct LinkState {
     quic_ok: bool,
     quic_timeout_count: u32,

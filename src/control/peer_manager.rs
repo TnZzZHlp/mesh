@@ -6,6 +6,7 @@ use ipnet::IpNet;
 
 use crate::transport::LinkState;
 
+#[derive(Clone)]
 pub struct PeerInfo {
     pub public_key: VerifyingKey,
     pub endpoint: Option<SocketAddr>,
@@ -59,16 +60,9 @@ impl PeerManager {
     }
 
     pub fn get_peer(&self, public_key: &VerifyingKey) -> Option<PeerInfo> {
-        self.peers.get(public_key).map(|entry| {
-            let info = entry.value();
-            PeerInfo {
-                public_key: info.public_key,
-                endpoint: info.endpoint,
-                virtual_ip: info.virtual_ip,
-                allowed_ips: info.allowed_ips.clone(),
-                link_state: LinkState::new(),
-            }
-        })
+        self.peers
+            .get(public_key)
+            .map(|entry| entry.value().clone())
     }
 
     pub fn lookup_route(&self, dst_ip: IpAddr) -> Option<VerifyingKey> {
@@ -98,7 +92,9 @@ impl PeerManager {
     }
 
     pub fn get_link_state(&self, public_key: &VerifyingKey) -> Option<LinkState> {
-        self.peers.get(public_key).map(|_entry| LinkState::new())
+        self.peers
+            .get(public_key)
+            .map(|entry| entry.value().link_state.clone())
     }
 
     pub fn peer_count(&self) -> usize {

@@ -27,6 +27,14 @@ fn create_test_peer_info(id: u8) -> PeerInfo {
     }
 }
 
+fn create_unhealthy_link_state() -> mesh::transport::LinkState {
+    let mut state = mesh::transport::LinkState::new();
+    state.quic_timeout();
+    state.quic_timeout();
+    state.quic_timeout();
+    state
+}
+
 #[test]
 fn test_peer_manager_add_peer() {
     let manager = PeerManager::new();
@@ -67,6 +75,25 @@ fn test_peer_manager_get_peer() {
     let retrieved_info = retrieved.unwrap();
     assert_eq!(retrieved_info.public_key, public_key);
     assert_eq!(retrieved_info.endpoint, expected_endpoint);
+}
+
+#[test]
+fn test_peer_manager_get_peer_preserves_link_state() {
+    let manager = PeerManager::new();
+    let peer_info = create_test_peer_info(1);
+    let public_key = peer_info.public_key;
+
+    manager.add_peer(peer_info);
+
+    let new_state = create_unhealthy_link_state();
+    let expected_last_seen = new_state.last_seen();
+    manager.update_link_state(&public_key, new_state);
+
+    let retrieved = manager.get_peer(&public_key).unwrap();
+
+    assert!(retrieved.link_state.should_reconnect());
+    assert!(!retrieved.link_state.is_healthy());
+    assert_eq!(retrieved.link_state.last_seen(), expected_last_seen);
 }
 
 #[test]
@@ -213,6 +240,25 @@ fn test_peer_manager_update_link_state() {
     new_state.quic_timeout();
 
     manager.update_link_state(&public_key, new_state);
+}
+
+#[test]
+fn test_peer_manager_get_link_state_returns_actual_state() {
+    let manager = PeerManager::new();
+    let peer_info = create_test_peer_info(1);
+    let public_key = peer_info.public_key;
+
+    manager.add_peer(peer_info);
+
+    let new_state = create_unhealthy_link_state();
+    let expected_last_seen = new_state.last_seen();
+    manager.update_link_state(&public_key, new_state);
+
+    let retrieved = manager.get_link_state(&public_key).unwrap();
+
+    assert!(retrieved.should_reconnect());
+    assert!(!retrieved.is_healthy());
+    assert_eq!(retrieved.last_seen(), expected_last_seen);
 }
 
 #[test]
