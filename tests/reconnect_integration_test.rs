@@ -251,12 +251,12 @@ async fn test_reconnect_respects_shutdown() {
                 break;
             }
 
-            if let Some(backoff) = reconnect_mgr_clone.get_backoff(&peer_key) {
-                if !backoff.is_zero() {
-                    select! {
-                        _ = cancel_clone.cancelled() => break,
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
+            if let Some(backoff) = reconnect_mgr_clone.get_backoff(&peer_key)
+                && !backoff.is_zero()
+            {
+                select! {
+                    _ = cancel_clone.cancelled() => break,
+                    _ = tokio::time::sleep(backoff) => {}
                 }
             }
 

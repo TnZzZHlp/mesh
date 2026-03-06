@@ -15,6 +15,7 @@ impl TunDevice {
     pub fn create(name: Option<&str>) -> Result<Self> {
         let mut builder = DeviceBuilder::new();
 
+        #[cfg(not(target_os = "freebsd"))]
         if let Some(n) = name {
             builder = builder.name(n);
         }
@@ -22,6 +23,13 @@ impl TunDevice {
         let device = builder
             .build_async()
             .context("failed to create TUN device")?;
+
+        #[cfg(target_os = "freebsd")]
+        if let Some(n) = name {
+            device
+                .set_name(n)
+                .with_context(|| format!("failed to rename TUN device to {}", n))?;
+        }
 
         let name = device
             .name()

@@ -60,6 +60,7 @@ fn test_parse_ipv4_address() {
     let iface = InterfaceConfig {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
+        interface_name: "mesh0".to_string(),
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -76,6 +77,7 @@ fn test_parse_ipv6_address() {
     let iface = InterfaceConfig {
         private_key: "test".to_string(),
         address: "fd00::1/64".to_string(),
+        interface_name: "mesh0".to_string(),
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -159,6 +161,7 @@ fn test_address_missing_prefix() {
     let iface = InterfaceConfig {
         private_key: "test".to_string(),
         address: "10.0.0.1".to_string(),
+        interface_name: "mesh0".to_string(),
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -175,6 +178,7 @@ fn test_address_invalid_prefix() {
     let iface = InterfaceConfig {
         private_key: "test".to_string(),
         address: "10.0.0.1/33".to_string(),
+        interface_name: "mesh0".to_string(),
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -237,20 +241,14 @@ fn test_config_validate_zero_interval() {
     let iface = InterfaceConfig {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
+        interface_name: "mesh0".to_string(),
         listen_port: 30003,
-        reconnect_interval_ms: 0,
-        max_reconnect_attempts: 0,
+        reconnect_interval_ms: 5000,
+        max_reconnect_attempts: 10,
         reconnect_backoff_multiplier: 2.0,
         max_reconnect_interval_ms: 60000,
     };
-    let result = iface.validate();
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("reconnect_interval_ms must be greater than 0")
-    );
+    assert!(iface.validate().is_ok());
 }
 
 #[test]
@@ -258,6 +256,7 @@ fn test_config_validate_backoff_multiplier() {
     let iface = InterfaceConfig {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
+        interface_name: "mesh0".to_string(),
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -279,6 +278,7 @@ fn test_config_validate_interval_ordering() {
     let iface = InterfaceConfig {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
+        interface_name: "mesh0".to_string(),
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -300,11 +300,19 @@ fn test_config_validate_success() {
     let iface = InterfaceConfig {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
+        interface_name: "mesh0".to_string(),
         listen_port: 30003,
-        reconnect_interval_ms: 5000,
-        max_reconnect_attempts: 10,
+        reconnect_interval_ms: 0,
+        max_reconnect_attempts: 0,
         reconnect_backoff_multiplier: 2.0,
         max_reconnect_interval_ms: 60000,
     };
-    assert!(iface.validate().is_ok());
+    let result = iface.validate();
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("reconnect_interval_ms must be greater than 0")
+    );
 }

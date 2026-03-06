@@ -28,10 +28,16 @@ fn default_max_reconnect_interval_ms() -> u64 {
     60000
 }
 
+fn default_interface_name() -> String {
+    "mesh0".to_string()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct InterfaceConfig {
     pub private_key: String,
     pub address: String,
+    #[serde(default = "default_interface_name")]
+    pub interface_name: String,
     #[serde(default = "default_listen_port")]
     pub listen_port: u16,
     #[serde(default = "default_reconnect_interval_ms")]

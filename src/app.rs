@@ -41,7 +41,8 @@ impl App {
 
         let (ip, prefix) = config.interface.parse_address()?;
 
-        let tun = TunDevice::create(None).context("failed to create TUN device")?;
+        let tun = TunDevice::create(Some(&config.interface.interface_name))
+            .context("failed to create TUN device")?;
         tun.set_ip(ip, prefix)
             .context("failed to set TUN IP address")?;
 
