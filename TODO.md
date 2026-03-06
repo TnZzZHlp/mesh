@@ -259,30 +259,30 @@
 ### 3.1 TUN 设备 `src/tun/device.rs`
 
 **实现内容**:
-- [ ] 定义 TUN 设备结构
+- [x] 定义 TUN 设备结构
   ```rust
   struct TunDevice {
-      queue: AsyncQueue,
+      device: AsyncDevice,
       name: String,
   }
   ```
-- [ ] 实现 `TunDevice::create(name: Option<&str>) -> Result<TunDevice>`
+- [x] 实现 `TunDevice::create(name: Option<&str>) -> Result<TunDevice>`
   - 使用 tun-rs crate
   - 自动分配名称（如 mesh0）或指定名称
-- [ ] 实现 `TunDevice::set_ip(&self, addr: IpAddr, prefix: u8) -> Result<()>`
+- [x] 实现 `TunDevice::set_ip(&self, addr: IpAddr, prefix: u8) -> Result<()>`
   - 设置虚拟 IP 地址
   - 支持 IPv4 和 IPv6
-- [ ] 实现 `TunDevice::up(&self) -> Result<()>` - 启用接口
-- [ ] 实现 `TunDevice::recv(&self) -> impl Stream<Item=Result<Bytes>>` - 异步接收
-- [ ] 实现 `TunDevice::send(&self, packet: Bytes) -> Result<()>` - 异步发送
+- [x] ~~实现 `TunDevice::up(&self) -> Result<()>` - 启用接口~~ (跳过：TUN 设备创建后默认启用)
+- [x] 实现 `TunDevice::recv(&self) -> impl Stream<Item=Result<Bytes>>` - 异步接收
+- [x] 实现 `TunDevice::send(&self, packet: Bytes) -> Result<()>` - 异步发送
 
 **测试计划**:
-- [ ] `test_tun_create` - TUN 设备创建成功
-- [ ] `test_tun_set_ipv4` - IPv4 地址设置成功
-- [ ] `test_tun_set_ipv6` - IPv6 地址设置成功
-- [ ] `test_tun_name_assignment` - 接口名称正确
-- [ ] `test_tun_up_down` - 接口启用/禁用
-- [ ] `test_tun_send_recv_packet` - 数据包收发正确
+- [x] `test_tun_create` - TUN 设备创建成功
+- [x] `test_tun_set_ipv4` - IPv4 地址设置成功
+- [x] `test_tun_set_ipv6` - IPv6 地址设置成功
+- [x] `test_tun_name_assignment` - 接口名称正确
+- [x] ~~`test_tun_up_down` - 接口启用/禁用~~ (跳过：无 up 方法)
+- [x] `test_tun_send_recv_packet` - 数据包收发正确
   - 需要 root 权限，标记 `#[ignore]`
 
 **验收标准**:
@@ -294,26 +294,24 @@
 
 ---
 
-## Phase 4: 传输层
-
 ### 4.1 TLS 配置 `src/transport/crypto.rs`
 
 **实现内容**:
-- [ ] 实现 `make_server_config(keypair: &KeyPair) -> Result<ServerConfig>`
+- [x] 实现 `make_server_config(keypair: &KeyPair) -> Result<ServerConfig>`
   - 使用自签名证书
   - 配置证书验证回调：验证对端公钥
-- [ ] 实现 `make_client_config(keypair: &KeyPair, peer_public_keys: &[VerifyingKey]) -> Result<ClientConfig>`
+- [x] 实现 `make_client_config(keypair: &KeyPair, peer_public_keys: &[VerifyingKey]) -> Result<ClientConfig>`
   - 配置证书验证：只接受白名单公钥
-- [ ] 实现 `make_endpoint_config(keypair: &KeyPair) -> Result<Arc<ServerConfig>>`
+- [x] 实现 `make_endpoint_config(keypair: &KeyPair) -> Result<Arc<ServerConfig>>`
   - 通用 endpoint 配置（同时作为 client 和 server）
 
 **测试计划**:
-- [ ] `test_make_server_config` - 服务端配置生成成功
-- [ ] `test_make_client_config` - 客户端配置生成成功
-- [ ] `test_cert_verification_valid` - 有效证书验证通过
-- [ ] `test_cert_verification_unknown_key` - 未知公钥验证失败
-- [ ] `test_cert_verification_wrong_key` - 错误公钥验证失败
-- [ ] `test_mutual_tls_handshake` - 双向 TLS 握手成功
+- [x] `test_make_server_config` - 服务端配置生成成功
+- [x] `test_make_client_config` - 客户端配置生成成功
+- [x] `test_cert_verification_valid` - 有效证书验证通过
+- [x] `test_cert_verification_unknown_key` - 未知公钥验证失败
+- [x] `test_cert_verification_wrong_key` - 错误公钥验证失败
+- [x] `test_mutual_tls_handshake` - 双向 TLS 握手成功
   - 需要 integration test
 
 **验收标准**:

@@ -54,3 +54,5 @@ hex = "0.4.3"
 socket2 = "0.6.2"
 x509-parser = "0.18.1"
 pkcs8 = { version = "0.10.2", features = ["pem"] }
+async-stream = "0.3.6"
+tokio-stream = "0.1.18"
