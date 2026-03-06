@@ -323,7 +323,22 @@
 
 ### 4.2 QUIC Endpoint `src/transport/quic.rs`
 
+**设计决策**:
+- 小包 (< 1200 字节) 使用 **datagram**：不可靠、无重传、低延迟
+- 大包 (>= 1200 字节) 使用 **bidirectional stream**：可靠、流量控制、拥塞控制
+
+**文件结构**:
+```
+src/transport/
+├── mod.rs           # re-exports
+├── crypto.rs        # 已完成
+├── quic.rs          # QuicEndpoint
+└── packet_io.rs     # PacketIO (stream/datagram 抽象)
+```
+
 **实现内容**:
+
+`src/transport/quic.rs`:
 - [ ] 定义 QUIC Endpoint
   ```rust
   struct QuicEndpoint {
@@ -335,22 +350,46 @@
 - [ ] 实现 `QuicEndpoint::bind(addr: SocketAddr, keypair: KeyPair) -> Result<QuicEndpoint>`
 - [ ] 实现 `QuicEndpoint::connect(&self, peer_addr: SocketAddr) -> Result<Connection>`
 - [ ] 实现 `QuicEndpoint::accept(&self) -> impl Stream<Item=Result<Connection>>`
-- [ ] 实现 `send_datagram(conn: &Connection, data: Bytes) -> Result<()>` - 可靠 UDP 数据报
-- [ ] 实现 `recv_datagram(conn: &Connection) -> impl Stream<Item=Result<Bytes>>`
+
+`src/transport/packet_io.rs`:
+- [ ] 定义 PacketIO
+  ```rust
+  const DATAGRAM_THRESHOLD: usize = 1200;
+  
+  struct PacketIO {
+      connection: Connection,
+  }
+  ```
+- [ ] 实现 `PacketIO::new(connection: Connection) -> Self`
+- [ ] 实现 `PacketIO::send(&self, data: Bytes) -> Result<()>`
+  - 小包：`connection.send_datagram(data)`
+  - 大包：`connection.open_bi()` + `SendStream::write_chunk()`
+- [ ] 实现 `PacketIO::recv(&self) -> impl Stream<Item=Result<Bytes>>`
+  - 同时监听 `read_datagram()` 和 `accept_bi()`
+  - stream 消息格式：`[u32 BE length][payload]`
+- [ ] 实现 stream 消息编解码
+  - `encode_stream_message(data: &Bytes) -> Bytes` - 添加 4 字节长度前缀
+  - `decode_stream_message(recv: &mut RecvStream) -> Result<Bytes>`
 
 **测试计划**:
 - [ ] `test_quic_endpoint_bind` - Endpoint 绑定成功
 - [ ] `test_quic_connect_self` - 自连接成功（同一进程）
-- [ ] `test_quic_send_recv_datagram` - 数据报收发正确
-- [ ] `test_quic_connection_timeout` - 连接超时处理
+- [ ] `test_send_small_datagram` - < 1200 字节走 datagram
+- [ ] `test_send_large_stream` - >= 1200 字节走 bidirectional stream
+- [ ] `test_threshold_1199` - 1199 字节走 datagram
+- [ ] `test_threshold_1200` - 1200 字节走 stream
+- [ ] `test_recv_both_types` - 同时接收 datagram 和 stream
+- [ ] `test_stream_reliable` - stream 保证可靠送达
+- [ ] `test_concurrent_mixed` - 并发发送混合大小包
 - [ ] `test_quic_reject_unknown_peer` - 拒绝未知对端
-- [ ] `test_quic_concurrent_connections` - 并发连接处理
 
 **验收标准**:
 - 使用 quinn crate
 - 支持 IPv4 和 IPv6
 - 连接建立快速（<100ms）
-- 正确处理连接断开
+- 小包使用 datagram（不可靠）
+- 大包使用 bidirectional stream（可靠）
+- 阈值：1200 字节
 
 ---
 
