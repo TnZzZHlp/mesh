@@ -581,28 +581,33 @@ src/transport/
 ### 5.4 Gossip Worker `src/control/gossip_worker.rs`
 
 **实现内容**:
-- [ ] 定义 GossipWorker
+- [x] 定义 GossipWorker
   ```rust
   struct GossipWorker {
-      peer_manager: Arc<PeerManager>,
-      known_nodes: DashMap<VerifyingKey, NodeRecord>,
+      records: Arc<DashMap<[u8; 32], NodeRecord>>,
       gossip_interval: Duration,
+      command_tx: mpsc::Sender<GossipCommand>,
   }
   ```
-- [ ] 实现方法
-  - `run(&self)` - 主循环
-  - `handle_digest(&self, from: VerifyingKey, digest: GossipDigest) -> GossipPull`
-  - `handle_pull(&self, pull: GossipPull) -> GossipPush`
-  - `handle_push(&self, push: GossipPush)` - 更新本地记录
-  - `merge_record(&self, record: NodeRecord) -> bool` - 合并记录（仅当更新时）
+- [x] 实现方法
+  - `new()` - 创建 worker 和 handle
+  - `run()` - 主循环（async，处理命令和定时广播）
+  - `handle_digest()` - 处理 Digest 消息
+  - `handle_pull()` - 处理 Pull 请求
+  - `handle_push()` - 处理 Push 消息
+  - `merge_record()` - 合并记录（验证签名，仅当更新时）
 
 **测试计划**:
-- [ ] `test_gossip_worker_handle_digest` - Digest 处理正确
-- [ ] `test_gossip_worker_handle_pull` - Pull 处理正确
-- [ ] `test_gossip_worker_handle_push` - Push 处理正确
-- [ ] `test_gossip_merge_newer_record` - 新记录合并成功
-- [ ] `test_gossip_ignore_older_record` - 旧记录被忽略
-- [ ] `test_gossip_propagation` - Gossip 传播正确（集成测试）
+- [x] `test_gossip_worker_new` - Worker 创建成功
+- [x] `test_gossip_worker_insert_record` - 插入记录成功
+- [x] `test_gossip_worker_merge_record_newer` - 新记录合并成功
+- [x] `test_gossip_worker_merge_record_older` - 旧记录被忽略
+- [x] `test_gossip_handle_send_digest` - Handle 发送 Digest 正确
+- [x] `test_gossip_handle_send_pull` - Handle 发送 Pull 正确
+- [x] `test_gossip_handle_send_push` - Handle 发送 Push 正确
+- [x] `test_gossip_worker_run_shutdown` - run 循环关闭正确
+- [x] `test_gossip_worker_handle_push_integrates_records` - Push 集成测试
+- [x] `test_gossip_propagation` - Gossip 传播测试（#[ignore]）
 
 **验收标准**:
 - Gossip 状态机正确
