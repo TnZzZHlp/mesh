@@ -19,6 +19,7 @@ use crate::control::{
 };
 use crate::core::Router;
 use crate::crypto::KeyPair;
+use crate::proto::WireMessage;
 use crate::transport::QuicEndpoint;
 use crate::tun::TunDevice;
 
@@ -32,6 +33,12 @@ pub struct App {
     keypair: KeyPair,
     gossip_handle: GossipHandle,
     cancel_token: CancellationToken,
+}
+
+#[derive(Clone)]
+struct SessionDispatch {
+    session_tx: mpsc::Sender<Bytes>,
+    gossip_handle: GossipHandle,
 }
 
 impl App {
@@ -224,7 +231,10 @@ impl App {
         });
 
         let session_manager_clone = session_manager.clone();
-        let session_tx_clone = session_tx.clone();
+        let dispatch = SessionDispatch {
+            session_tx: session_tx.clone(),
+            gossip_handle: gossip_handle.clone(),
+        };
         let cancel_clone = cancel_token.clone();
         let quic_for_accept = quic.clone();
         let quic_accept_handle = tokio::spawn(async move {
@@ -243,18 +253,19 @@ impl App {
                                         old_session.close().await;
                                     }
 
-                                    let session_tx = session_tx_clone.clone();
+                                    let dispatch = dispatch.clone();
                                     let cancel_inner = cancel_clone.clone();
                                     let session_for_recv = session.clone();
                                     tokio::spawn(async move {
-                                        let mut recv_stream = std::pin::pin!(session_for_recv.recv());
+                                        let mut recv_stream = std::pin::pin!(session_for_recv.recv_messages());
                                         loop {
                                             select! {
                                                 _ = cancel_inner.cancelled() => break,
-                                                packet = recv_stream.next() => {
-                                                    match packet {
-                                                        Some(Ok(pkt)) => {
-                                                            if session_tx.send(pkt).await.is_err() {
+                                                message = recv_stream.next() => {
+                                                    match message {
+                                                        Some(Ok(message)) => {
+                                                            if let Err(e) = handle_session_message(public_key, &dispatch, message).await {
+                                                                warn!("failed to handle session message: {}", e);
                                                                 break;
                                                             }
                                                         }
@@ -297,7 +308,10 @@ impl App {
                     endpoint,
                     quic.clone(),
                     session_manager.clone(),
-                    session_tx.clone(),
+                    SessionDispatch {
+                        session_tx: session_tx.clone(),
+                        gossip_handle: gossip_handle.clone(),
+                    },
                     reconnect_manager.clone(),
                     cancel_token.clone(),
                 ));
@@ -356,7 +370,7 @@ async fn run_peer_connection(
     endpoint: SocketAddr,
     quic: QuicEndpoint,
     session_manager: Arc<SessionManager>,
-    session_tx: mpsc::Sender<Bytes>,
+    dispatch: SessionDispatch,
     reconnect_manager: Arc<ReconnectManager>,
     cancel_token: CancellationToken,
 ) {
@@ -406,18 +420,19 @@ async fn run_peer_connection(
 
                 let session_for_monitor = session.clone();
                 let session_for_recv = session.clone();
-                let session_tx_clone = session_tx.clone();
+                let dispatch_clone = dispatch.clone();
                 let cancel_clone = cancel_token.clone();
 
                 let recv_handle = tokio::spawn(async move {
-                    let mut recv_stream = std::pin::pin!(session_for_recv.recv());
+                    let mut recv_stream = std::pin::pin!(session_for_recv.recv_messages());
                     loop {
                         select! {
                             _ = cancel_clone.cancelled() => break,
-                            packet = recv_stream.next() => {
-                                match packet {
-                                    Some(Ok(pkt)) => {
-                                        if session_tx_clone.send(pkt).await.is_err() {
+                            message = recv_stream.next() => {
+                                match message {
+                                    Some(Ok(message)) => {
+                                        if let Err(e) = handle_session_message(peer_key, &dispatch_clone, message).await {
+                                            warn!("failed to handle session message: {}", e);
                                             break;
                                         }
                                     }
@@ -454,6 +469,47 @@ async fn run_peer_connection(
             }
         }
     }
+}
+
+async fn handle_session_message(
+    peer_key: VerifyingKey,
+    dispatch: &SessionDispatch,
+    message: WireMessage,
+) -> Result<()> {
+    match message {
+        WireMessage::Data(data) => {
+            dispatch
+                .session_tx
+                .send(data.payload)
+                .await
+                .context("failed to forward packet to TUN writer")?;
+        }
+        WireMessage::GossipDigest(digest) => {
+            dispatch
+                .gossip_handle
+                .send_digest(peer_key.to_bytes(), digest)
+                .await
+                .context("failed to enqueue gossip digest")?;
+        }
+        WireMessage::GossipPull(pull) => {
+            dispatch
+                .gossip_handle
+                .send_pull(peer_key.to_bytes(), pull)
+                .await
+                .context("failed to enqueue gossip pull")?;
+        }
+        WireMessage::GossipPush(push) => {
+            dispatch
+                .gossip_handle
+                .send_push(peer_key.to_bytes(), push)
+                .await
+                .context("failed to enqueue gossip push")?;
+        }
+        WireMessage::Heartbeat => {}
+        WireMessage::Handshake(_handshake) => {}
+    }
+
+    Ok(())
 }
 
 fn parse_public_key(s: &str) -> Result<VerifyingKey> {

@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{io, net::IpAddr};
 
 #[cfg(any(test, target_os = "freebsd"))]
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -10,12 +10,15 @@ use anyhow::{Context as _, Result};
 
 #[cfg(target_os = "freebsd")]
 use anyhow::bail;
-use async_stream::try_stream;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
 use tokio_stream::Stream;
 #[cfg(target_os = "freebsd")]
 use tracing::warn;
-use tun_rs::{AsyncDevice, DeviceBuilder};
+use tun_rs::{
+    AsyncDevice, DeviceBuilder,
+    async_framed::{BytesCodec, DeviceFramedRead},
+};
 
 #[cfg(any(test, target_os = "freebsd"))]
 fn freebsd_builder_name(name: Option<&str>) -> Option<&str> {
@@ -56,6 +59,12 @@ fn freebsd_destroy_ifconfig_args(name: &str) -> Vec<String> {
 pub struct TunDevice {
     device: Option<AsyncDevice>,
     name: String,
+}
+
+fn map_recv_packet(packet: io::Result<BytesMut>) -> Result<Bytes> {
+    packet.map(BytesMut::freeze).map_err(|error| {
+        anyhow::Error::new(error).context("failed to receive packet from TUN device")
+    })
 }
 
 impl TunDevice {
@@ -165,14 +174,7 @@ impl TunDevice {
             .as_ref()
             .expect("TUN device missing while receiving packets");
 
-        try_stream! {
-            let mut buf = vec![0u8; 65535];
-            loop {
-                let len = device.recv(&mut buf).await
-                    .context("failed to receive packet from TUN device")?;
-                yield Bytes::copy_from_slice(&buf[..len]);
-            }
-        }
+        DeviceFramedRead::new(device, BytesCodec::new()).map(map_recv_packet)
     }
 
     pub async fn send(&self, packet: Bytes) -> Result<()> {
@@ -251,12 +253,14 @@ fn run_freebsd_ifconfig(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Error, ErrorKind};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::{
         freebsd_builder_name, freebsd_destroy_ifconfig_args, freebsd_ipv4_ifconfig_args,
-        freebsd_ipv6_ifconfig_args,
+        freebsd_ipv6_ifconfig_args, map_recv_packet,
     };
+    use bytes::BytesMut;
 
     #[test]
     fn test_freebsd_builder_name_accepts_native_tun_name() {
@@ -298,5 +302,25 @@ mod tests {
     fn test_freebsd_destroy_ifconfig_args_use_final_name() {
         let args = freebsd_destroy_ifconfig_args("mesh0");
         assert_eq!(args, vec!["mesh0", "destroy"]);
+    }
+
+    #[test]
+    fn test_map_recv_packet_freezes_bytesmut() {
+        let packet = BytesMut::from(&b"mesh-packet"[..]);
+
+        let result = map_recv_packet(Ok(packet)).unwrap();
+
+        assert_eq!(result, &b"mesh-packet"[..]);
+    }
+
+    #[test]
+    fn test_map_recv_packet_adds_context() {
+        let error = map_recv_packet(Err(Error::new(ErrorKind::BrokenPipe, "boom"))).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed to receive packet from TUN device")
+        );
     }
 }

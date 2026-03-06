@@ -2,10 +2,16 @@ use std::net::IpAddr;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use rkyv::{Archive, Deserialize, Serialize};
+use rkyv::util::AlignedVec;
+use rkyv::{Archive, Archived, Deserialize, Serialize};
 
 use crate::proto::NodeRecord;
 use crate::proto::gossip::{GossipDigest, GossipPull, GossipPush};
+
+const WIRE_FRAME_ALIGNMENT: usize = 16;
+const WIRE_HEADER_LEN: usize = 16;
+const WIRE_MAGIC: [u8; 4] = *b"MSH2";
+const WIRE_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -70,11 +76,22 @@ pub fn encode_message(msg: &WireMessage) -> Result<Bytes> {
     let payload =
         rkyv::to_bytes::<rkyv::rancor::Error>(msg).context("failed to serialize WireMessage")?;
 
-    let mut buffer = Vec::with_capacity(1 + payload.len());
+    if payload.len() > u32::MAX as usize {
+        bail!("message payload too large: {} bytes", payload.len());
+    }
+
+    let mut buffer =
+        AlignedVec::<WIRE_FRAME_ALIGNMENT>::with_capacity(WIRE_HEADER_LEN + payload.len());
+    buffer.extend_from_slice(&WIRE_MAGIC);
+    buffer.push(WIRE_VERSION);
     buffer.push(msg_type as u8);
+    buffer.push(WIRE_HEADER_LEN as u8);
+    buffer.push(0);
+    buffer.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    buffer.extend_from_slice(&[0; 4]);
     buffer.extend_from_slice(&payload);
 
-    Ok(Bytes::from(buffer))
+    Ok(Bytes::from_owner(buffer))
 }
 
 pub fn decode_message(data: &[u8]) -> Result<WireMessage> {
@@ -82,20 +99,71 @@ pub fn decode_message(data: &[u8]) -> Result<WireMessage> {
         bail!("message is empty");
     }
 
-    let msg_type = MessageType::try_from(data[0]).context("failed to parse message type")?;
-
-    if data.len() < 2 {
-        bail!("message payload is empty");
+    if data.len() < WIRE_HEADER_LEN {
+        bail!("message too short for wire header: {} bytes", data.len());
     }
 
-    let payload = &data[1..];
+    if data[..4] != WIRE_MAGIC {
+        bail!("invalid wire magic");
+    }
 
-    let aligned_payload: Vec<u8> = payload.to_vec();
+    decode_v2_message(data)
+}
 
-    let archived =
-        rkyv::access::<rkyv::Archived<WireMessage>, rkyv::rancor::Error>(&aligned_payload)
-            .context("failed to access archived WireMessage")?;
+fn decode_v2_message(data: &[u8]) -> Result<WireMessage> {
+    if data.len() < WIRE_HEADER_LEN {
+        bail!("message too short for wire header: {} bytes", data.len());
+    }
 
+    let version = data[4];
+    if version != WIRE_VERSION {
+        bail!("unsupported wire version: {}", version);
+    }
+
+    let msg_type = MessageType::try_from(data[5]).context("failed to parse message type")?;
+    let header_len = data[6] as usize;
+    if header_len != WIRE_HEADER_LEN {
+        bail!("unsupported wire header length: {}", header_len);
+    }
+
+    let payload_len = u32::from_be_bytes(data[8..12].try_into().unwrap()) as usize;
+    let expected_len = header_len + payload_len;
+    if data.len() != expected_len {
+        bail!(
+            "wire payload length mismatch: header says {} bytes, frame has {} bytes",
+            payload_len,
+            data.len().saturating_sub(header_len)
+        );
+    }
+
+    let payload = &data[header_len..];
+    decode_payload(msg_type, payload)
+}
+
+fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<WireMessage> {
+    let archived = if is_aligned(payload.as_ptr(), WIRE_FRAME_ALIGNMENT) {
+        rkyv::access::<Archived<WireMessage>, rkyv::rancor::Error>(payload)
+            .context("failed to access archived WireMessage")?
+    } else {
+        let mut aligned_payload = AlignedVec::<WIRE_FRAME_ALIGNMENT>::with_capacity(payload.len());
+        aligned_payload.extend_from_slice(payload);
+        return decode_payload_from_archived(msg_type, &aligned_payload);
+    };
+
+    decode_archived_message(msg_type, archived)
+}
+
+fn decode_payload_from_archived(msg_type: MessageType, payload: &[u8]) -> Result<WireMessage> {
+    let archived = rkyv::access::<Archived<WireMessage>, rkyv::rancor::Error>(payload)
+        .context("failed to access archived WireMessage")?;
+
+    decode_archived_message(msg_type, archived)
+}
+
+fn decode_archived_message(
+    msg_type: MessageType,
+    archived: &Archived<WireMessage>,
+) -> Result<WireMessage> {
     let msg: WireMessage = rkyv::deserialize::<WireMessage, rkyv::rancor::Error>(archived)
         .context("failed to deserialize WireMessage")?;
 
@@ -117,4 +185,8 @@ pub fn decode_message(data: &[u8]) -> Result<WireMessage> {
     }
 
     Ok(msg)
+}
+
+fn is_aligned(ptr: *const u8, alignment: usize) -> bool {
+    (ptr as usize).is_multiple_of(alignment)
 }

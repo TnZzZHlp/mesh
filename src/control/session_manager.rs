@@ -1,13 +1,13 @@
-use std::net::IpAddr;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use bytes::Bytes;
 use dashmap::DashMap;
 use ed25519_dalek::VerifyingKey;
 
 use super::PeerManager;
 use crate::control::Session;
+use crate::core::Router;
 
 pub struct SessionManager {
     sessions: DashMap<VerifyingKey, Session>,
@@ -47,7 +47,7 @@ impl SessionManager {
     }
 
     pub async fn route_and_send(&self, packet: Bytes) -> Result<()> {
-        let dst_ip = extract_dst_ip(&packet)?;
+        let dst_ip = Router::extract_dst(&packet)?;
 
         let public_key = self
             .peer_manager
@@ -59,31 +59,5 @@ impl SessionManager {
             .ok_or_else(|| anyhow::anyhow!("no session for peer: {:?}", public_key))?;
 
         session.send(packet).await
-    }
-}
-
-fn extract_dst_ip(packet: &[u8]) -> Result<IpAddr> {
-    if packet.is_empty() {
-        bail!("packet is empty");
-    }
-
-    let version = packet[0] >> 4;
-
-    match version {
-        4 => {
-            if packet.len() < 20 {
-                bail!("IPv4 packet too short: {} bytes", packet.len());
-            }
-            let octets: [u8; 4] = packet[16..20].try_into()?;
-            Ok(IpAddr::from(octets))
-        }
-        6 => {
-            if packet.len() < 40 {
-                bail!("IPv6 packet too short: {} bytes", packet.len());
-            }
-            let octets: [u8; 16] = packet[24..40].try_into()?;
-            Ok(IpAddr::from(octets))
-        }
-        _ => bail!("unknown IP version: {}", version),
     }
 }

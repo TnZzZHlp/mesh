@@ -105,14 +105,14 @@
 - 收敛为单一实现，减少维护成本
 
 **实现内容**:
-- [ ] 将目标地址提取逻辑统一到单一函数（建议导出纯函数）
-- [ ] `SessionManager` 与 `Router` 共用同一实现
-- [ ] 保持 IPv4/IPv6/非法包错误语义一致
+- [x] 将目标地址提取逻辑统一到单一函数（`Router::extract_endpoints`）
+- [x] `SessionManager` 与 `Router` 共用同一实现
+- [x] 保持 IPv4/IPv6/非法包错误语义一致
 
 **测试计划**:
-- [ ] `test_extract_dst_ipv4`
-- [ ] `test_extract_dst_ipv6`
-- [ ] `test_extract_dst_invalid`
+- [x] `test_extract_dst_ipv4`（由 `test_router_extract_dst_ipv4` 覆盖）
+- [x] `test_extract_dst_ipv6`（由 `test_router_extract_dst_ipv6` 覆盖）
+- [x] `test_extract_dst_invalid`（由 `test_router_extract_dst_invalid` 覆盖）
 
 ---
 
@@ -318,17 +318,17 @@
 - 评估 archived view / borrowed API 的可行性与改造成本
 
 **实现内容**:
-- [ ] 调研 `rkyv` 对未对齐访问与 archived view 的支持方式
-- [ ] 评估 `decode_message()` 是否需要改为返回 borrowed/archived 视图
-- [ ] 明确兼容性、生命周期与调用方改造成本后再决定是否实施
+- [x] 调研 `rkyv` 对未对齐访问与 archived view 的支持方式（结论：旧版 1-byte 消息头会让 `payload` 天然处于潜在未对齐起点；仅靠旧帧布局无法为 `rkyv::access()` 提供稳定前提）
+- [x] 评估 `decode_message()` 是否需要改为返回 borrowed/archived 视图（结论：当前仓库与公开 API 均围绕 owned `WireMessage` 工作，因此保留 owned 返回类型，仅在内部做“对齐则直读、未对齐则回退复制”）
+- [x] 明确兼容性、生命周期与调用方改造成本后再决定是否实施（决定：已将 wire 编码升级为 16-byte 固定头的 `MSH2` 帧，编码端使用 `AlignedVec` + `Bytes::from_owner` 让 payload 在新帧中天然落到 16-byte 边界；解码端仅接受新帧格式，并在未对齐输入上安全回退复制）
 
 **注意事项**:
 - 这不是“删掉 `to_vec()` 一行代码”这么简单
-- 若继续返回 owned `WireMessage`，很多复制成本可能仍然存在
+- 由于接收侧缓冲区起始地址未必总是 16-byte 对齐，即使升级了新帧布局，也只能做到“对齐输入零拷贝、未对齐输入安全回退”
 
 **测试计划**:
-- [ ] `test_wire_message_roundtrip`
-- [ ] `test_decode_unaligned_access`（仅在确定方案后添加）
+- [x] `test_wire_message_roundtrip`
+- [x] `test_decode_unaligned_access`
 
 ---
 

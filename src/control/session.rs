@@ -1,13 +1,16 @@
+use anyhow::{Context, Result, anyhow};
+use async_stream::stream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use anyhow::Result;
 use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use quinn::Connection;
 use tokio::sync::Mutex;
 
+use crate::core::Router;
+use crate::proto::{DataMessage, WireMessage, decode_message, encode_message};
 use crate::transport::{LinkState, PacketIO};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,13 +49,52 @@ impl Session {
     }
 
     pub async fn send(&self, data: Bytes) -> Result<()> {
-        self.packet_io.send(data).await?;
+        let (src_ip, dst_ip) =
+            Router::extract_endpoints(&data).context("failed to extract packet endpoints")?;
+
+        self.send_message(WireMessage::Data(DataMessage {
+            src_ip,
+            dst_ip,
+            payload: data,
+        }))
+        .await?;
+
         self.link_state.lock().await.quic_ok();
         Ok(())
     }
 
+    pub async fn send_message(&self, message: WireMessage) -> Result<()> {
+        let encoded = encode_message(&message).context("failed to encode wire message")?;
+        self.packet_io.send(encoded).await
+    }
+
+    pub fn recv_messages(&self) -> impl Stream<Item = Result<WireMessage>> + '_ {
+        stream! {
+            let mut recv_stream = std::pin::pin!(self.packet_io.recv());
+
+            while let Some(packet) = recv_stream.next().await {
+                match packet {
+                    Ok(data) => yield decode_message(&data).context("failed to decode wire message"),
+                    Err(err) => yield Err(err),
+                }
+            }
+        }
+    }
+
     pub fn recv(&self) -> impl Stream<Item = Result<Bytes>> + '_ {
-        self.packet_io.recv()
+        stream! {
+            let mut recv_stream = std::pin::pin!(self.recv_messages());
+
+            while let Some(message) = recv_stream.next().await {
+                match message {
+                    Ok(WireMessage::Data(data)) => yield Ok(data.payload),
+                    Ok(other) => {
+                        yield Err(anyhow!("unexpected non-data wire message: {:?}", other));
+                    }
+                    Err(err) => yield Err(err),
+                }
+            }
+        }
     }
 
     pub async fn close(&self) {

@@ -5,6 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use mesh::crypto::KeyPair;
+use mesh::proto::WireMessage;
 use mesh::transport::QuicEndpoint;
 use mesh::{DisconnectReason, Session};
 
@@ -47,6 +48,14 @@ async fn create_session_pair() -> (Session, Session) {
     (session1, session2)
 }
 
+fn create_ipv4_packet(src_ip: Ipv4Addr, dst_ip: Ipv4Addr) -> Bytes {
+    let mut packet = vec![0u8; 20];
+    packet[0] = 0x45;
+    packet[12..16].copy_from_slice(&src_ip.octets());
+    packet[16..20].copy_from_slice(&dst_ip.octets());
+    Bytes::from(packet)
+}
+
 #[tokio::test]
 async fn test_session_create() {
     let (session1, session2) = create_session_pair().await;
@@ -59,7 +68,7 @@ async fn test_session_create() {
 async fn test_session_send_recv() {
     let (session1, session2) = create_session_pair().await;
 
-    let data = Bytes::from(vec![1u8, 2u8, 3u8, 4u8]);
+    let data = create_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
     session1.send(data.clone()).await.expect("send failed");
 
     let mut recv_stream = pin!(session2.recv());
@@ -70,6 +79,25 @@ async fn test_session_send_recv() {
         .expect("receive error");
 
     assert_eq!(received, data);
+}
+
+#[tokio::test]
+async fn test_session_send_recv_message() {
+    let (session1, session2) = create_session_pair().await;
+
+    session1
+        .send_message(WireMessage::Heartbeat)
+        .await
+        .expect("send failed");
+
+    let mut recv_stream = pin!(session2.recv_messages());
+    let received = tokio::time::timeout(Duration::from_secs(2), recv_stream.next())
+        .await
+        .expect("receive timeout")
+        .expect("no data")
+        .expect("receive error");
+
+    assert_eq!(received, WireMessage::Heartbeat);
 }
 
 #[tokio::test]
@@ -95,7 +123,7 @@ async fn test_session_connection_error() {
     session1.close().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let data = Bytes::from(vec![1u8, 2u8, 3u8]);
+    let data = create_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
     let result = session1.send(data).await;
     assert!(result.is_err());
 }

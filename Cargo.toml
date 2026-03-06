@@ -44,7 +44,7 @@ tracing-subscriber = { version = "0.3.22", features = [
     "fmt",
     "std",
 ] }
-tun-rs = { version = "2.8.2", features = ["async"] }
+tun-rs = { version = "2.8.2", features = ["async", "async_framed"] }
 rand = { version = "0.10.0", features = ["std"] }
 if-addrs = "0.15.0"
 ipnet = "2.12.0"
