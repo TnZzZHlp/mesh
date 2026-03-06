@@ -14,7 +14,7 @@ fn test_gossip_digest_creation() {
 
     let record1 = NodeRecord::new(&keypair1, ip1);
     let record2 = NodeRecord::new(&keypair2, ip2);
-    let records = vec![record1.clone(), record2.clone()];
+    let records = vec![record1, record2];
 
     let digest = GossipDigest::from_records(&records);
 
@@ -52,8 +52,8 @@ fn test_gossip_digest_diff_partial() {
     let record2 = NodeRecord::new(&keypair2, ip);
     let record3 = NodeRecord::new(&keypair3, ip);
 
-    let local = GossipDigest::from_records(&[record1.clone(), record2.clone()]);
-    let remote = GossipDigest::from_records(&[record2.clone(), record3.clone()]);
+    let local = GossipDigest::from_records(&[record1, record2]);
+    let remote = GossipDigest::from_records(&[record2, record3]);
 
     let diff = diff_digests(&local, &remote);
 
@@ -70,8 +70,8 @@ fn test_gossip_digest_diff_all_missing() {
     let record1 = NodeRecord::new(&keypair1, ip);
     let record2 = NodeRecord::new(&keypair2, ip);
 
-    let local = GossipDigest::from_records(&[record1.clone()]);
-    let remote = GossipDigest::from_records(&[record2.clone()]);
+    let local = GossipDigest::from_records(&[record1]);
+    let remote = GossipDigest::from_records(&[record2]);
 
     let diff = diff_digests(&local, &remote);
 
@@ -86,8 +86,8 @@ fn test_gossip_digest_diff_none() {
 
     let record = NodeRecord::new(&keypair, ip);
 
-    let local = GossipDigest::from_records(&[record.clone()]);
-    let remote = GossipDigest::from_records(&[record.clone()]);
+    let local = GossipDigest::from_records(&[record]);
+    let remote = GossipDigest::from_records(&[record]);
 
     let diff = diff_digests(&local, &remote);
 
@@ -122,7 +122,7 @@ fn test_gossip_push_encode_decode() {
     let record = NodeRecord::new(&keypair, ip);
 
     let msg = WireMessage::GossipPush(GossipPush {
-        records: vec![record.clone()],
+        records: vec![record],
     });
 
     let encoded = encode_message(&msg).unwrap();
@@ -146,8 +146,8 @@ fn test_gossip_digest_ordering() {
     let record1 = NodeRecord::new(&keypair1, ip);
     let record2 = NodeRecord::new(&keypair2, ip);
 
-    let local1 = GossipDigest::from_records(&[record1.clone(), record2.clone()]);
-    let local2 = GossipDigest::from_records(&[record2.clone(), record1.clone()]);
+    let local1 = GossipDigest::from_records(&[record1, record2]);
+    let local2 = GossipDigest::from_records(&[record2, record1]);
     let remote = GossipDigest::from_records(&[]);
 
     let diff1 = diff_digests(&local1, &remote);
@@ -195,7 +195,7 @@ fn test_gossip_digest_contains() {
     let ip: IpAddr = "10.0.0.1".parse().unwrap();
     let record = NodeRecord::new(&keypair, ip);
 
-    let digest = GossipDigest::from_records(&[record.clone()]);
+    let digest = GossipDigest::from_records(&[record]);
 
     assert!(digest.contains(&record.public_key_bytes));
 
@@ -210,7 +210,7 @@ fn test_gossip_digest_get() {
     let ip: IpAddr = "10.0.0.1".parse().unwrap();
     let record = NodeRecord::new(&keypair, ip);
 
-    let digest = GossipDigest::from_records(&[record.clone()]);
+    let digest = GossipDigest::from_records(&[record]);
 
     let entry = digest.get(&record.public_key_bytes);
     assert!(entry.is_some());
@@ -231,8 +231,8 @@ fn test_diff_digests_with_newer_record() {
     std::thread::sleep(std::time::Duration::from_millis(10));
     let new_record = NodeRecord::new(&keypair, ip);
 
-    let local = GossipDigest::from_records(&[new_record.clone()]);
-    let remote = GossipDigest::from_records(&[old_record.clone()]);
+    let local = GossipDigest::from_records(&[new_record]);
+    let remote = GossipDigest::from_records(&[old_record]);
 
     let diff = diff_digests(&local, &remote);
 

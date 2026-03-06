@@ -211,7 +211,7 @@ async fn test_gossip_worker_handle_push_integrates_records() {
     });
 
     let push = GossipPush {
-        records: vec![record1.clone(), record2.clone()],
+        records: vec![record1, record2],
     };
     handle_clone.send_push([0u8; 32], push).await.unwrap();
 

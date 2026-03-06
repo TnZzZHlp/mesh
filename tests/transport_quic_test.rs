@@ -31,7 +31,7 @@ async fn test_quic_connect_self() {
     let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
-    let mut endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
+    let endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
     let endpoint2 = QuicEndpoint::bind(addr2, keypair2, vec![pub1]).unwrap();
 
     endpoint1.add_peer_key(pub2);
@@ -345,7 +345,7 @@ async fn test_recv_both_types() {
         .expect("no data")
         .expect("receive error");
 
-    let sizes = vec![first.len(), second.len()];
+    let sizes = [first.len(), second.len()];
     assert!(sizes.contains(&100));
     assert!(sizes.contains(&2000));
 }

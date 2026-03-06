@@ -190,3 +190,122 @@ impl GossipHandle {
         self.command_tx.send(GossipCommand::Shutdown).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    use super::*;
+    use crate::crypto::KeyPair;
+
+    fn create_test_record(virtual_ip: &str) -> (KeyPair, NodeRecord) {
+        let keypair = KeyPair::generate();
+        let ip: IpAddr = virtual_ip.parse().unwrap();
+        let record = NodeRecord::new(&keypair, ip);
+        (keypair, record)
+    }
+
+    #[test]
+    fn test_merge_record_rejects_invalid_signature() {
+        let (worker, _handle, _rx) = GossipWorker::new(Duration::from_secs(30));
+        let (_, mut record) = create_test_record("10.0.0.1");
+
+        record.signature_bytes[0] ^= 0xFF;
+        worker.merge_record(record);
+
+        assert!(worker.records().is_empty());
+    }
+
+    #[test]
+    fn test_handle_digest_enqueues_pull_for_missing_local_records() {
+        let (worker, _handle, mut rx) = GossipWorker::new(Duration::from_secs(30));
+        let (_, record) = create_test_record("10.0.0.1");
+        worker.insert_record(record);
+
+        let remote_digest = GossipDigest { entries: vec![] };
+        worker.handle_digest([9u8; 32], remote_digest);
+
+        match rx.try_recv() {
+            Ok(GossipCommand::PullReceived { from, pull }) => {
+                assert_eq!(from, [9u8; 32]);
+                assert_eq!(pull.requested_keys, vec![record.public_key_bytes]);
+            }
+            Ok(_) => panic!("expected PullReceived command"),
+            Err(err) => panic!("expected queued pull request, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn test_handle_digest_skips_pull_when_remote_is_up_to_date() {
+        let (worker, _handle, mut rx) = GossipWorker::new(Duration::from_secs(30));
+        let (_, record) = create_test_record("10.0.0.1");
+        worker.insert_record(record);
+
+        let remote_digest = GossipDigest::from_records(&[record]);
+        worker.handle_digest([7u8; 32], remote_digest);
+
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn test_handle_pull_enqueues_push_for_requested_existing_records() {
+        let (worker, _handle, mut rx) = GossipWorker::new(Duration::from_secs(30));
+        let (_, record) = create_test_record("10.0.0.1");
+        worker.insert_record(record);
+
+        worker.handle_pull(
+            [5u8; 32],
+            GossipPull {
+                requested_keys: vec![record.public_key_bytes],
+            },
+        );
+
+        match rx.try_recv() {
+            Ok(GossipCommand::PushReceived { from, push }) => {
+                assert_eq!(from, [5u8; 32]);
+                assert_eq!(push.records, vec![record]);
+            }
+            Ok(_) => panic!("expected PushReceived command"),
+            Err(err) => panic!("expected queued push response, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn test_handle_pull_skips_push_when_no_requested_records_exist() {
+        let (worker, _handle, mut rx) = GossipWorker::new(Duration::from_secs(30));
+
+        worker.handle_pull(
+            [4u8; 32],
+            GossipPull {
+                requested_keys: vec![[1u8; 32]],
+            },
+        );
+
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn test_handle_push_merges_only_valid_records() {
+        let (worker, _handle, _rx) = GossipWorker::new(Duration::from_secs(30));
+        let (_, valid_record) = create_test_record("10.0.0.1");
+        let (_, mut invalid_record) = create_test_record("10.0.0.2");
+        invalid_record.signature_bytes[0] ^= 0xAA;
+
+        worker.handle_push(
+            [3u8; 32],
+            GossipPush {
+                records: vec![valid_record, invalid_record],
+            },
+        );
+
+        assert!(worker.get_record(&valid_record.public_key_bytes).is_some());
+        assert!(
+            worker
+                .get_record(&invalid_record.public_key_bytes)
+                .is_none()
+        );
+        assert_eq!(worker.records().len(), 1);
+    }
+}

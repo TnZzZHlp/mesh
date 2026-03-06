@@ -38,7 +38,7 @@ fn test_encode_decode_handshake_message() {
     let node_record = NodeRecord::new(&keypair, ip);
 
     let msg = WireMessage::Handshake(HandshakeMessage {
-        node_record: node_record.clone(),
+        node_record,
         supported_versions: vec![1, 2, 3],
     });
 
