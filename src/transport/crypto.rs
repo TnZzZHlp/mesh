@@ -17,7 +17,10 @@ use crate::crypto::{self, KeyPair};
 
 const ED25519_OID: &str = "1.3.101.112";
 
-pub fn make_server_config(keypair: &KeyPair) -> Result<quinn::ServerConfig> {
+pub fn make_server_config(
+    keypair: &KeyPair,
+    peer_public_keys: &[VerifyingKey],
+) -> Result<quinn::ServerConfig> {
     let (cert_der, key_der) = crypto::generate_self_signed_cert(keypair)
         .context("failed to generate self-signed certificate")?;
 
@@ -25,10 +28,12 @@ pub fn make_server_config(keypair: &KeyPair) -> Result<quinn::ServerConfig> {
     let key = PrivateKeyDer::try_from(key_der)
         .map_err(|e| anyhow::anyhow!("failed to parse private key: {}", e))?;
 
+    let verifier = Arc::new(PublicKeyClientCertVerifier::new(peer_public_keys));
+
     let server_config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()
         .context("failed to set protocol versions")?
-        .with_no_client_auth()
+        .with_client_cert_verifier(verifier)
         .with_single_cert(vec![cert], key)
         .context("failed to create server config")?;
 
@@ -65,8 +70,11 @@ pub fn make_client_config(
     Ok(quinn::ClientConfig::new(Arc::new(quic_config)))
 }
 
-pub fn make_endpoint_config(keypair: &KeyPair) -> Result<Arc<quinn::ServerConfig>> {
-    let config = make_server_config(keypair)?;
+pub fn make_endpoint_config(
+    keypair: &KeyPair,
+    peer_public_keys: &[VerifyingKey],
+) -> Result<Arc<quinn::ServerConfig>> {
+    let config = make_server_config(keypair, peer_public_keys)?;
     Ok(Arc::new(config))
 }
 

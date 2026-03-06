@@ -25,8 +25,8 @@ impl QuicEndpoint {
         keypair: KeyPair,
         peer_public_keys: Vec<VerifyingKey>,
     ) -> Result<Self> {
-        let server_config =
-            make_server_config(&keypair).context("failed to create server config")?;
+        let server_config = make_server_config(&keypair, &peer_public_keys)
+            .context("failed to create server config")?;
 
         let mut endpoint =
             Endpoint::server(server_config, addr).context("failed to bind QUIC endpoint")?;

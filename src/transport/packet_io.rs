@@ -4,6 +4,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
 use quinn::{Connection, ReadExactError, RecvStream};
 use tokio::select;
+use tracing::warn;
 
 const DATAGRAM_THRESHOLD: usize = 1000;
 
@@ -56,6 +57,7 @@ impl PacketIO {
                         match datagram {
                             Ok(data) => yield Ok(data),
                             Err(e) => {
+                                warn!("read_datagram error: {}", e);
                                 yield Err(e).context("failed to read datagram");
                                 break;
                             }
@@ -75,8 +77,9 @@ impl PacketIO {
                                 }
                             }
                             Err(e) => {
+                                warn!("accept_bi error: {}", e);
                                 yield Err(e).context("failed to accept bi stream");
-                                break;
+                                continue;
                             }
                         }
                     }

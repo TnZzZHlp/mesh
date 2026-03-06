@@ -310,7 +310,7 @@ impl App {
                                 });
                             }
                             Err(e) => {
-                                warn!("failed to connect to peer {}: {}", endpoint, e);
+                                warn!("failed to connect to peer {}: {:?}", endpoint, e);
                             }
                         }
                     });

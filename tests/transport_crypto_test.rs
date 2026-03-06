@@ -7,7 +7,8 @@ use mesh::transport::{make_client_config, make_endpoint_config, make_server_conf
 #[test]
 fn test_make_server_config() {
     let keypair = KeyPair::generate();
-    let result = make_server_config(&keypair);
+    let peer_public_keys: Vec<ed25519_dalek::VerifyingKey> = vec![];
+    let result = make_server_config(&keypair, &peer_public_keys);
     assert!(result.is_ok());
 }
 
@@ -24,7 +25,8 @@ fn test_make_client_config() {
 #[test]
 fn test_make_endpoint_config() {
     let keypair = KeyPair::generate();
-    let result = make_endpoint_config(&keypair);
+    let peer_public_keys: Vec<ed25519_dalek::VerifyingKey> = vec![];
+    let result = make_endpoint_config(&keypair, &peer_public_keys);
     assert!(result.is_ok());
 }
 
@@ -33,7 +35,7 @@ async fn test_cert_verification_valid() {
     let server_keypair = KeyPair::generate();
     let client_keypair = KeyPair::generate();
 
-    let server_config = make_server_config(&server_keypair).unwrap();
+    let server_config = make_server_config(&server_keypair, &[client_keypair.public]).unwrap();
     let client_config = make_client_config(&client_keypair, &[server_keypair.public]).unwrap();
 
     let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -67,7 +69,7 @@ async fn test_cert_verification_unknown_key() {
     let client_keypair = KeyPair::generate();
     let unknown_keypair = KeyPair::generate();
 
-    let server_config = make_server_config(&server_keypair).unwrap();
+    let server_config = make_server_config(&server_keypair, &[client_keypair.public]).unwrap();
     let client_config = make_client_config(&client_keypair, &[unknown_keypair.public]).unwrap();
 
     let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -96,7 +98,7 @@ async fn test_mutual_tls_handshake() {
     let server_keypair = KeyPair::generate();
     let client_keypair = KeyPair::generate();
 
-    let server_config = make_server_config(&server_keypair).unwrap();
+    let server_config = make_server_config(&server_keypair, &[client_keypair.public]).unwrap();
     let client_config = make_client_config(&client_keypair, &[server_keypair.public]).unwrap();
 
     let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
