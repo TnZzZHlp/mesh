@@ -1,5 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
+use anyhow::{Result, bail};
 use dashmap::DashMap;
 use ed25519_dalek::VerifyingKey;
 use ipnet::IpNet;
@@ -28,15 +29,28 @@ impl PeerManager {
         }
     }
 
-    pub fn add_peer(&self, info: PeerInfo) {
+    pub fn add_peer(&self, info: PeerInfo) -> Result<()> {
         let public_key = info.public_key;
         let allowed_ips = info.allowed_ips.clone();
+
+        for network in &allowed_ips {
+            if let Some(existing_key) = self.routes.get(network)
+                && *existing_key != public_key
+            {
+                bail!(
+                    "route prefix {} is already assigned to another peer",
+                    network
+                );
+            }
+        }
 
         for network in allowed_ips {
             self.routes.insert(network, public_key);
         }
 
         self.peers.insert(public_key, info);
+
+        Ok(())
     }
 
     pub fn remove_peer(&self, public_key: &VerifyingKey) {

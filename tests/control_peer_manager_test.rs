@@ -40,7 +40,7 @@ fn test_peer_manager_add_peer() {
     let manager = PeerManager::new();
     let peer_info = create_test_peer_info(1);
 
-    manager.add_peer(peer_info);
+    manager.add_peer(peer_info).unwrap();
 
     assert_eq!(manager.peer_count(), 1);
     assert_eq!(manager.route_count(), 1);
@@ -52,7 +52,7 @@ fn test_peer_manager_remove_peer() {
     let peer_info = create_test_peer_info(1);
     let public_key = peer_info.public_key;
 
-    manager.add_peer(peer_info);
+    manager.add_peer(peer_info).unwrap();
     assert_eq!(manager.peer_count(), 1);
 
     manager.remove_peer(&public_key);
@@ -67,7 +67,7 @@ fn test_peer_manager_get_peer() {
     let public_key = peer_info.public_key;
     let expected_endpoint = peer_info.endpoint;
 
-    manager.add_peer(peer_info);
+    manager.add_peer(peer_info).unwrap();
 
     let retrieved = manager.get_peer(&public_key);
     assert!(retrieved.is_some());
@@ -83,7 +83,7 @@ fn test_peer_manager_get_peer_preserves_link_state() {
     let peer_info = create_test_peer_info(1);
     let public_key = peer_info.public_key;
 
-    manager.add_peer(peer_info);
+    manager.add_peer(peer_info).unwrap();
 
     let new_state = create_unhealthy_link_state();
     let expected_last_seen = new_state.last_seen();
@@ -111,7 +111,7 @@ fn test_peer_manager_lookup_route() {
     let peer_info = create_test_peer_info(1);
     let public_key = peer_info.public_key;
 
-    manager.add_peer(peer_info);
+    manager.add_peer(peer_info).unwrap();
 
     let dst_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 100));
     let route = manager.lookup_route(dst_ip);
@@ -158,8 +158,8 @@ fn test_peer_manager_overlapping_routes() {
         link_state: mesh::transport::LinkState::new(),
     };
 
-    manager.add_peer(peer_info1);
-    manager.add_peer(peer_info2);
+    manager.add_peer(peer_info1).unwrap();
+    manager.add_peer(peer_info2).unwrap();
 
     let dst_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 50));
     let route = manager.lookup_route(dst_ip);
@@ -188,7 +188,7 @@ fn test_peer_manager_multiple_allowed_ips() {
         link_state: mesh::transport::LinkState::new(),
     };
 
-    manager.add_peer(peer_info);
+    manager.add_peer(peer_info).unwrap();
 
     assert_eq!(manager.route_count(), 3);
 
@@ -214,7 +214,7 @@ fn test_peer_manager_concurrent_access() {
         let manager_clone = Arc::clone(&manager);
         let handle = thread::spawn(move || {
             let peer_info = create_test_peer_info(i);
-            manager_clone.add_peer(peer_info);
+            manager_clone.add_peer(peer_info).unwrap();
         });
         handles.push(handle);
     }
@@ -232,7 +232,7 @@ fn test_peer_manager_update_link_state() {
     let peer_info = create_test_peer_info(1);
     let public_key = peer_info.public_key;
 
-    manager.add_peer(peer_info);
+    manager.add_peer(peer_info).unwrap();
 
     let mut new_state = mesh::transport::LinkState::new();
     new_state.quic_timeout();
@@ -248,7 +248,7 @@ fn test_peer_manager_get_link_state_returns_actual_state() {
     let peer_info = create_test_peer_info(1);
     let public_key = peer_info.public_key;
 
-    manager.add_peer(peer_info);
+    manager.add_peer(peer_info).unwrap();
 
     let new_state = create_unhealthy_link_state();
     let expected_last_seen = new_state.last_seen();
@@ -267,11 +267,11 @@ fn test_peer_manager_list_peers() {
 
     let peer1 = create_test_peer_info(1);
     let key1 = peer1.public_key;
-    manager.add_peer(peer1);
+    manager.add_peer(peer1).unwrap();
 
     let peer2 = create_test_peer_info(2);
     let key2 = peer2.public_key;
-    manager.add_peer(peer2);
+    manager.add_peer(peer2).unwrap();
 
     let peers = manager.list_peers();
     assert_eq!(peers.len(), 2);
@@ -295,13 +295,49 @@ fn test_peer_manager_ipv6_route() {
         link_state: mesh::transport::LinkState::new(),
     };
 
-    manager.add_peer(peer_info);
+    manager.add_peer(peer_info).unwrap();
 
     let dst_ip = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x100));
     let route = manager.lookup_route(dst_ip);
 
     assert!(route.is_some());
     assert_eq!(route.unwrap(), keypair.public);
+}
+
+#[test]
+fn test_peer_manager_reject_duplicate_route() {
+    let manager = PeerManager::new();
+
+    let peer_info1 = create_test_peer_info(1);
+    let public_key1 = peer_info1.public_key;
+
+    let keypair2 = generate_test_keypair();
+    let peer_info2 = PeerInfo {
+        public_key: keypair2.public,
+        endpoint: Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
+            30003,
+        )),
+        virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 9, 2)),
+        allowed_ips: vec![IpNet::from_str("10.0.1.0/24").unwrap()],
+        link_state: mesh::transport::LinkState::new(),
+    };
+
+    manager.add_peer(peer_info1).unwrap();
+
+    let error = manager.add_peer(peer_info2).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("route prefix 10.0.1.0/24 is already assigned to another peer")
+    );
+    assert_eq!(manager.peer_count(), 1);
+    assert_eq!(manager.route_count(), 1);
+    assert_eq!(
+        manager.lookup_route(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 42))),
+        Some(public_key1)
+    );
 }
 
 #[test]

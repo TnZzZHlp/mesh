@@ -86,7 +86,7 @@ fn test_router_route_found() {
         link_state: mesh::transport::LinkState::new(),
     };
 
-    peer_manager.add_peer(peer_info);
+    peer_manager.add_peer(peer_info).unwrap();
 
     let dst_ip = Ipv4Addr::new(192, 168, 1, 100);
     let packet = create_ipv4_packet(dst_ip);

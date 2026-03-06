@@ -109,7 +109,7 @@ async fn test_session_manager_route_packet() {
     let keypair1 = KeyPair::generate();
 
     let peer_info = create_test_peer_info(1, &keypair1);
-    peer_manager.add_peer(peer_info);
+    peer_manager.add_peer(peer_info).unwrap();
 
     let (session1, session2) = create_session_pair().await;
     session_manager.add_session(keypair1.public, session1);
@@ -149,7 +149,7 @@ async fn test_session_manager_route_no_session() {
 
     let keypair = KeyPair::generate();
     let peer_info = create_test_peer_info(1, &keypair);
-    peer_manager.add_peer(peer_info);
+    peer_manager.add_peer(peer_info).unwrap();
 
     let session_manager = SessionManager::new(peer_manager);
 
@@ -175,7 +175,7 @@ async fn test_session_manager_concurrent_sessions() {
         let handle = tokio::spawn(async move {
             let keypair = KeyPair::generate();
             let peer_info = create_test_peer_info(i, &keypair);
-            peer_manager_clone.add_peer(peer_info);
+            peer_manager_clone.add_peer(peer_info).unwrap();
 
             let (session, _) = create_session_pair().await;
             session_manager_clone.add_session(keypair.public, session);
@@ -282,11 +282,11 @@ async fn test_session_manager_multiple_routes() {
 
     let keypair1 = KeyPair::generate();
     let peer_info1 = create_test_peer_info(1, &keypair1);
-    peer_manager.add_peer(peer_info1);
+    peer_manager.add_peer(peer_info1).unwrap();
 
     let keypair2 = KeyPair::generate();
     let peer_info2 = create_test_peer_info(2, &keypair2);
-    peer_manager.add_peer(peer_info2);
+    peer_manager.add_peer(peer_info2).unwrap();
 
     let (session1a, session1b) = create_session_pair().await;
     let (session2a, session2b) = create_session_pair().await;

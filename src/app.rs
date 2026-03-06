@@ -65,7 +65,12 @@ impl App {
 
         for peer_cfg in &config.peers {
             if let Ok(peer_info) = Self::parse_peer_config(peer_cfg) {
-                peer_manager.add_peer(peer_info);
+                peer_manager.add_peer(peer_info).with_context(|| {
+                    format!(
+                        "failed to add peer {} due to route conflict",
+                        peer_cfg.public_key
+                    )
+                })?;
             }
         }
 

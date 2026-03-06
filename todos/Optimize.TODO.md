@@ -16,13 +16,13 @@
 - 避免后续所有性能优化建立在错误语义上
 
 **实现内容**:
-- [ ] 修复 `get_peer()`，返回真实 `link_state` 而不是新建状态
-- [ ] 修复 `get_link_state()`，返回当前实际状态
-- [ ] 评估 `get_peer()` 是否应改为返回只读引用/共享所有权，避免额外复制
+- [x] 修复 `get_peer()`，返回真实 `link_state` 而不是新建状态
+- [x] 修复 `get_link_state()`，返回当前实际状态
+- [x] 评估 `get_peer()` 是否应改为返回只读引用/共享所有权，避免额外复制
 
 **测试计划**:
-- [ ] `test_peer_manager_get_peer_preserves_link_state`
-- [ ] `test_peer_manager_get_link_state_returns_actual_state`
+- [x] `test_peer_manager_get_peer_preserves_link_state`
+- [x] `test_peer_manager_get_link_state_returns_actual_state`
 
 ### 0.2 明确重复路由前缀策略 `src/control/peer_manager.rs`
 
@@ -34,12 +34,12 @@
 - 在路由优化前明确重复前缀是否合法
 
 **实现内容**:
-- [ ] 决定“重复前缀视为配置错误”还是“允许多 peer 共享前缀”
-- [ ] 如果不允许，给 `add_peer()` 增加冲突校验
+- [x] 决定“重复前缀视为配置错误”还是“允许多 peer 共享前缀”
+- [x] 如果不允许，给 `add_peer()` 增加冲突校验
 - [ ] 如果允许，重新设计路由表存储结构
 
 **测试计划**:
-- [ ] `test_peer_manager_reject_duplicate_route` 或等价测试
+- [x] `test_peer_manager_reject_duplicate_route` 或等价测试
 
 ---
 
