@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -80,7 +81,7 @@ pub fn make_endpoint_config(
 
 #[derive(Debug)]
 pub struct PublicKeyServerCertVerifier {
-    allowed_keys: Vec<[u8; 32]>,
+    allowed_keys: HashSet<[u8; 32]>,
 }
 
 impl PublicKeyServerCertVerifier {
@@ -182,7 +183,7 @@ impl ServerCertVerifier for PublicKeyServerCertVerifier {
 
 #[derive(Debug)]
 pub struct PublicKeyClientCertVerifier {
-    allowed_keys: Vec<[u8; 32]>,
+    allowed_keys: HashSet<[u8; 32]>,
 }
 
 impl PublicKeyClientCertVerifier {

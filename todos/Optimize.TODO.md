@@ -82,16 +82,16 @@
 - 将公钥白名单查找从线性查找降低为哈希查找
 
 **实现内容**:
-- [ ] 将 `PublicKeyServerCertVerifier.allowed_keys` 从 `Vec<[u8; 32]>` 改为 `HashSet<[u8; 32]>`
-- [ ] 将 `PublicKeyClientCertVerifier.allowed_keys` 同步改为 `HashSet<[u8; 32]>`
-- [ ] 保持现有证书解析与错误语义不变
+- [x] 将 `PublicKeyServerCertVerifier.allowed_keys` 从 `Vec<[u8; 32]>` 改为 `HashSet<[u8; 32]>`
+- [x] 将 `PublicKeyClientCertVerifier.allowed_keys` 同步改为 `HashSet<[u8; 32]>`
+- [x] 保持现有证书解析与错误语义不变
 
 **注意事项**:
 - 先确认 `QuicEndpoint.peer_keys` 是否真的参与动态验证路径；若未接入，单独优化其锁意义有限
 
 **测试计划**:
-- [ ] `test_cert_verify_hashset`
-- [ ] `test_cert_verify_multiple_peers`
+- [x] `test_cert_verify_hashset`
+- [x] `test_cert_verify_multiple_peers`
 
 ---
 

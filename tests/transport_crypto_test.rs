@@ -225,6 +225,34 @@ fn test_server_cert_verifier_rejects_unknown_key() {
 }
 
 #[test]
+fn test_cert_verify_hashset() {
+    let allowed_keypair = KeyPair::generate();
+    let duplicate_keys = [allowed_keypair.public, allowed_keypair.public];
+    let server_verifier = PublicKeyServerCertVerifier::new(&duplicate_keys);
+    let client_verifier = PublicKeyClientCertVerifier::new(&duplicate_keys);
+    let server_name = ServerName::try_from("mesh.test").unwrap();
+    let cert = self_signed_cert_for(&allowed_keypair);
+
+    let server_result = ServerCertVerifier::verify_server_cert(
+        &server_verifier,
+        &cert,
+        &[],
+        &server_name,
+        &[],
+        UnixTime::since_unix_epoch(Duration::from_secs(0)),
+    );
+    let client_result = ClientCertVerifier::verify_client_cert(
+        &client_verifier,
+        &cert,
+        &[],
+        UnixTime::since_unix_epoch(Duration::from_secs(0)),
+    );
+
+    assert!(server_result.is_ok());
+    assert!(client_result.is_ok());
+}
+
+#[test]
 fn test_client_cert_verifier_rejects_invalid_der() {
     let allowed = KeyPair::generate();
     let verifier = PublicKeyClientCertVerifier::new(&[allowed.public]);
@@ -268,4 +296,42 @@ fn test_client_cert_verifier_rejects_unknown_key() {
     );
 
     assert_unknown_issuer(result.unwrap_err());
+}
+
+#[test]
+fn test_cert_verify_multiple_peers() {
+    let allowed_server_a = KeyPair::generate();
+    let allowed_server_b = KeyPair::generate();
+    let allowed_client_a = KeyPair::generate();
+    let allowed_client_b = KeyPair::generate();
+    let server_name = ServerName::try_from("mesh.test").unwrap();
+
+    let server_verifier =
+        PublicKeyServerCertVerifier::new(&[allowed_server_a.public, allowed_server_b.public]);
+    let client_verifier =
+        PublicKeyClientCertVerifier::new(&[allowed_client_a.public, allowed_client_b.public]);
+
+    for allowed_server in [&allowed_server_a, &allowed_server_b] {
+        let result = ServerCertVerifier::verify_server_cert(
+            &server_verifier,
+            &self_signed_cert_for(allowed_server),
+            &[],
+            &server_name,
+            &[],
+            UnixTime::since_unix_epoch(Duration::from_secs(0)),
+        );
+
+        assert!(result.is_ok());
+    }
+
+    for allowed_client in [&allowed_client_a, &allowed_client_b] {
+        let result = ClientCertVerifier::verify_client_cert(
+            &client_verifier,
+            &self_signed_cert_for(allowed_client),
+            &[],
+            UnixTime::since_unix_epoch(Duration::from_secs(0)),
+        );
+
+        assert!(result.is_ok());
+    }
 }
