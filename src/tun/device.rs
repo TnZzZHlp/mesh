@@ -60,7 +60,7 @@ pub struct TunDevice {
 
 impl TunDevice {
     pub fn create(name: Option<&str>) -> Result<Self> {
-        let mut builder = DeviceBuilder::new();
+        let mut builder = DeviceBuilder::new().multi_queue(true);
 
         #[cfg(not(target_os = "freebsd"))]
         if let Some(n) = name {
