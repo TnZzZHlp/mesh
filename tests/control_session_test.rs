@@ -1,0 +1,165 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::pin;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::StreamExt;
+use mesh::Session;
+use mesh::crypto::KeyPair;
+use mesh::transport::QuicEndpoint;
+
+async fn create_session_pair() -> (Session, Session) {
+    let keypair1 = KeyPair::generate();
+    let keypair2 = KeyPair::generate();
+
+    let pub1 = keypair1.public;
+    let pub2 = keypair2.public;
+
+    let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    let endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
+    let endpoint2 = QuicEndpoint::bind(addr2, keypair2, vec![pub1]).unwrap();
+
+    let server_addr = endpoint2.local_addr().unwrap();
+
+    let connect_future = async {
+        tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
+            .await
+            .expect("connection timeout")
+    };
+
+    let accept_future = async {
+        let mut stream = pin!(endpoint2.accept());
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("accept timeout")
+            .expect("no connection")
+    };
+
+    let (conn1, conn2_result) = tokio::join!(connect_future, accept_future);
+    let conn2 = conn2_result.expect("accept failed");
+    let conn1 = conn1.expect("connect failed");
+
+    let session1 = Session::new(conn1, pub2);
+    let session2 = Session::new(conn2, pub1);
+
+    (session1, session2)
+}
+
+#[tokio::test]
+async fn test_session_create() {
+    let (session1, session2) = create_session_pair().await;
+
+    assert!(session1.is_healthy().await);
+    assert!(session2.is_healthy().await);
+}
+
+#[tokio::test]
+async fn test_session_send_recv() {
+    let (session1, session2) = create_session_pair().await;
+
+    let data = Bytes::from(vec![1u8, 2u8, 3u8, 4u8]);
+    session1.send(data.clone()).await.expect("send failed");
+
+    let mut recv_stream = pin!(session2.recv());
+    let received = tokio::time::timeout(Duration::from_secs(2), recv_stream.next())
+        .await
+        .expect("receive timeout")
+        .expect("no data")
+        .expect("receive error");
+
+    assert_eq!(received, data);
+}
+
+#[tokio::test]
+async fn test_session_close() {
+    let (session1, session2) = create_session_pair().await;
+
+    session1.close().await;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut recv_stream = pin!(session2.recv());
+    let result = tokio::time::timeout(Duration::from_secs(2), recv_stream.next())
+        .await
+        .expect("receive timeout");
+
+    assert!(result.is_none() || result.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn test_session_connection_error() {
+    let (session1, _session2) = create_session_pair().await;
+
+    session1.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let data = Bytes::from(vec![1u8, 2u8, 3u8]);
+    let result = session1.send(data).await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn test_session_peer_public_key() {
+    let keypair1 = KeyPair::generate();
+    let keypair2 = KeyPair::generate();
+
+    let pub1 = keypair1.public;
+    let pub2 = keypair2.public;
+
+    let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    let endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
+    let endpoint2 = QuicEndpoint::bind(addr2, keypair2, vec![pub1]).unwrap();
+
+    let server_addr = endpoint2.local_addr().unwrap();
+
+    let connect_future = async {
+        tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
+            .await
+            .expect("connection timeout")
+    };
+
+    let accept_future = async {
+        let mut stream = pin!(endpoint2.accept());
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("accept timeout")
+            .expect("no connection")
+    };
+
+    let (conn1, conn2_result) = tokio::join!(connect_future, accept_future);
+    let conn2 = conn2_result.expect("accept failed");
+    let conn1 = conn1.expect("connect failed");
+
+    let session1 = Session::new(conn1, pub2);
+    let session2 = Session::new(conn2, pub1);
+
+    assert_eq!(session1.peer_public_key(), pub2);
+    assert_eq!(session2.peer_public_key(), pub1);
+}
+
+#[tokio::test]
+async fn test_session_clone() {
+    let (session1, _session2) = create_session_pair().await;
+
+    let session1_clone = session1.clone();
+
+    assert!(session1_clone.is_healthy().await);
+}
+
+#[tokio::test]
+async fn test_session_link_state() {
+    let (session1, _session2) = create_session_pair().await;
+
+    assert!(session1.is_healthy().await);
+
+    session1.quic_timeout().await;
+    assert!(session1.is_healthy().await);
+
+    session1.quic_timeout().await;
+    session1.quic_timeout().await;
+    assert!(!session1.is_healthy().await);
+}

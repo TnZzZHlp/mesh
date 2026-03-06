@@ -478,7 +478,7 @@ src/transport/
 ### 5.1 Peer Manager `src/control/peer_manager.rs`
 
 **实现内容**:
-- [ ] 定义 Peer 状态
+- [x] 定义 Peer 状态
   ```rust
   struct PeerInfo {
       public_key: VerifyingKey,
@@ -488,14 +488,14 @@ src/transport/
       link_state: LinkState,
   }
   ```
-- [ ] 实现 PeerManager
+- [x] 实现 PeerManager
   ```rust
   struct PeerManager {
       peers: DashMap<VerifyingKey, PeerInfo>,
       route_table: DashMap<IpNet, VerifyingKey>,
   }
   ```
-- [ ] 实现方法
+- [x] 实现方法
   - `add_peer(&self, info: PeerInfo)` - 添加 peer
   - `remove_peer(&self, public_key: &VerifyingKey)` - 移除 peer
   - `get_peer(&self, public_key: &VerifyingKey) -> Option<PeerInfo>`
@@ -503,12 +503,12 @@ src/transport/
   - `update_link_state(&self, public_key: &VerifyingKey, state: LinkState)` - 更新链路状态
 
 **测试计划**:
-- [ ] `test_peer_manager_add_peer` - 添加 peer 成功
-- [ ] `test_peer_manager_remove_peer` - 移除 peer 成功
-- [ ] `test_peer_manager_lookup_route` - 路由查找正确
-- [ ] `test_peer_manager_overlapping_routes` - 重叠路由匹配最长前缀
-- [ ] `test_peer_manager_concurrent_access` - 并发访问安全
-- [ ] `test_peer_manager_update_link_state` - 链路状态更新正确
+- [x] `test_peer_manager_add_peer` - 添加 peer 成功
+- [x] `test_peer_manager_remove_peer` - 移除 peer 成功
+- [x] `test_peer_manager_lookup_route` - 路由查找正确
+- [x] `test_peer_manager_overlapping_routes` - 重叠路由匹配最长前缀
+- [x] `test_peer_manager_concurrent_access` - 并发访问安全
+- [x] `test_peer_manager_update_link_state` - 链路状态更新正确
 
 **验收标准**:
 - 线程安全（DashMap）
@@ -520,7 +520,7 @@ src/transport/
 ### 5.2 Session `src/control/session.rs`
 
 **实现内容**:
-- [ ] 定义 Session 结构
+- [x] 定义 Session 结构
   ```rust
   struct Session {
       peer_public_key: VerifyingKey,
@@ -529,17 +529,17 @@ src/transport/
       outbound_tx: mpsc::Sender<Bytes>,
   }
   ```
-- [ ] 实现 Session 方法
+- [x] 实现 Session 方法
   - `new(connection: Connection, peer_public_key: VerifyingKey) -> Session`
   - `send(&self, data: Bytes) -> Result<()>` - 发送数据
   - `recv(&self) -> impl Stream<Item=Result<Bytes>>` - 接收数据流
   - `close(&self)` - 关闭会话
 
 **测试计划**:
-- [ ] `test_session_create` - Session 创建成功
-- [ ] `test_session_send_recv` - 数据收发正确
-- [ ] `test_session_close` - 关闭会话正确
-- [ ] `test_session_connection_error` - 连接错误处理
+- [x] `test_session_create` - Session 创建成功
+- [x] `test_session_send_recv` - 数据收发正确
+- [x] `test_session_close` - 关闭会话正确
+- [x] `test_session_connection_error` - 连接错误处理
 
 **验收标准**:
 - 封装 QUIC 连接

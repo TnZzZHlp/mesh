@@ -7,6 +7,7 @@ use tokio::select;
 
 const DATAGRAM_THRESHOLD: usize = 1000;
 
+#[derive(Clone)]
 pub struct PacketIO {
     connection: Connection,
 }
