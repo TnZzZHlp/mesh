@@ -20,7 +20,7 @@ fn create_test_peer_info(id: u8) -> PeerInfo {
 
     PeerInfo {
         public_key,
-        endpoint: Some(endpoint),
+        endpoints: vec![endpoint],
         virtual_ip,
         allowed_ips,
         link_state: mesh::transport::SharedLinkState::new(),
@@ -65,7 +65,7 @@ fn test_peer_manager_get_peer() {
     let manager = PeerManager::new();
     let peer_info = create_test_peer_info(1);
     let public_key = peer_info.public_key;
-    let expected_endpoint = peer_info.endpoint;
+    let expected_endpoints = peer_info.endpoints.clone();
 
     manager.add_peer(peer_info).unwrap();
 
@@ -74,7 +74,7 @@ fn test_peer_manager_get_peer() {
 
     let retrieved_info = retrieved.unwrap();
     assert_eq!(retrieved_info.public_key, public_key);
-    assert_eq!(retrieved_info.endpoint, expected_endpoint);
+    assert_eq!(retrieved_info.endpoints, expected_endpoints);
 }
 
 #[test]
@@ -137,10 +137,10 @@ fn test_peer_manager_overlapping_routes() {
     let keypair1 = generate_test_keypair();
     let peer_info1 = PeerInfo {
         public_key: keypair1.public,
-        endpoint: Some(SocketAddr::new(
+        endpoints: vec![SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
             30003,
-        )),
+        )],
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         allowed_ips: vec![IpNet::from_str("10.0.0.0/16").unwrap()],
         link_state: mesh::transport::SharedLinkState::new(),
@@ -149,10 +149,10 @@ fn test_peer_manager_overlapping_routes() {
     let keypair2 = generate_test_keypair();
     let peer_info2 = PeerInfo {
         public_key: keypair2.public,
-        endpoint: Some(SocketAddr::new(
+        endpoints: vec![SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
             30003,
-        )),
+        )],
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
         allowed_ips: vec![IpNet::from_str("10.0.1.0/24").unwrap()],
         link_state: mesh::transport::SharedLinkState::new(),
@@ -176,10 +176,10 @@ fn test_route_longest_prefix_match() {
     manager
         .add_peer(PeerInfo {
             public_key: v4_wide_keypair.public,
-            endpoint: Some(SocketAddr::new(
+            endpoints: vec![SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::new(192, 168, 10, 1)),
                 30003,
-            )),
+            )],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)),
             allowed_ips: vec![IpNet::from_str("10.1.0.0/16").unwrap()],
             link_state: mesh::transport::SharedLinkState::new(),
@@ -190,10 +190,10 @@ fn test_route_longest_prefix_match() {
     manager
         .add_peer(PeerInfo {
             public_key: v4_narrow_keypair.public,
-            endpoint: Some(SocketAddr::new(
+            endpoints: vec![SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::new(192, 168, 10, 2)),
                 30003,
-            )),
+            )],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)),
             allowed_ips: vec![IpNet::from_str("10.1.1.0/24").unwrap()],
             link_state: mesh::transport::SharedLinkState::new(),
@@ -204,10 +204,10 @@ fn test_route_longest_prefix_match() {
     manager
         .add_peer(PeerInfo {
             public_key: v6_wide_keypair.public,
-            endpoint: Some(SocketAddr::new(
+            endpoints: vec![SocketAddr::new(
                 IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1)),
                 30003,
-            )),
+            )],
             virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 1, 0, 0, 0, 0, 0, 1)),
             allowed_ips: vec![IpNet::from_str("fd00:1::/32").unwrap()],
             link_state: mesh::transport::SharedLinkState::new(),
@@ -218,10 +218,10 @@ fn test_route_longest_prefix_match() {
     manager
         .add_peer(PeerInfo {
             public_key: v6_narrow_keypair.public,
-            endpoint: Some(SocketAddr::new(
+            endpoints: vec![SocketAddr::new(
                 IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 2)),
                 30003,
-            )),
+            )],
             virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 1, 1, 0, 0, 0, 0, 1)),
             allowed_ips: vec![IpNet::from_str("fd00:1:1::/64").unwrap()],
             link_state: mesh::transport::SharedLinkState::new(),
@@ -253,10 +253,10 @@ fn test_peer_manager_multiple_allowed_ips() {
 
     let peer_info = PeerInfo {
         public_key: keypair.public,
-        endpoint: Some(SocketAddr::new(
+        endpoints: vec![SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
             30003,
-        )),
+        )],
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         allowed_ips: vec![
             IpNet::from_str("10.0.1.0/24").unwrap(),
@@ -364,10 +364,10 @@ fn test_peer_manager_ipv6_route() {
 
     let peer_info = PeerInfo {
         public_key: keypair.public,
-        endpoint: Some(SocketAddr::new(
+        endpoints: vec![SocketAddr::new(
             IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
             30003,
-        )),
+        )],
         virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
         allowed_ips: vec![IpNet::from_str("fd00::/48").unwrap()],
         link_state: mesh::transport::SharedLinkState::new(),
@@ -392,10 +392,10 @@ fn test_peer_manager_reject_duplicate_route() {
     let keypair2 = generate_test_keypair();
     let peer_info2 = PeerInfo {
         public_key: keypair2.public,
-        endpoint: Some(SocketAddr::new(
+        endpoints: vec![SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
             30003,
-        )),
+        )],
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 9, 2)),
         allowed_ips: vec![IpNet::from_str("10.0.1.0/24").unwrap()],
         link_state: mesh::transport::SharedLinkState::new(),
@@ -427,10 +427,10 @@ fn test_route_add_remove() {
     manager
         .add_peer(PeerInfo {
             public_key,
-            endpoint: Some(SocketAddr::new(
+            endpoints: vec![SocketAddr::new(
                 IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1)),
                 30003,
-            )),
+            )],
             virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 1)),
             allowed_ips: vec![
                 IpNet::from_str("10.20.0.0/16").unwrap(),

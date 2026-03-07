@@ -20,7 +20,7 @@ fn create_test_peer_info(id: u8, keypair: &KeyPair) -> PeerInfo {
 
     PeerInfo {
         public_key,
-        endpoint: Some(endpoint),
+        endpoints: vec![endpoint],
         virtual_ip,
         allowed_ips,
         link_state: SharedLinkState::new(),

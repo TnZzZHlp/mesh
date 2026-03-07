@@ -23,7 +23,7 @@ pub struct InterfaceStatus {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PeerStatus {
     pub public_key: String,
-    pub endpoint: Option<SocketAddr>,
+    pub endpoints: Vec<SocketAddr>,
     pub allowed_ips: Vec<String>,
     pub latest_handshake_age_secs: Option<u64>,
 }

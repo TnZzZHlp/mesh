@@ -87,8 +87,14 @@ fn print_peers_response(response: &PeersResponse) {
         println!();
         println!("peer: {}", peer.public_key);
 
-        if let Some(endpoint) = peer.endpoint {
-            println!("  endpoint: {}", endpoint);
+        if !peer.endpoints.is_empty() {
+            let endpoints = peer
+                .endpoints
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  endpoints: {}", endpoints);
         }
 
         if !peer.allowed_ips.is_empty() {

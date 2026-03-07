@@ -13,7 +13,7 @@ use crate::transport::{LinkState, SharedLinkState};
 #[derive(Clone)]
 pub struct PeerInfo {
     pub public_key: VerifyingKey,
-    pub endpoint: Option<SocketAddr>,
+    pub endpoints: Vec<SocketAddr>,
     pub virtual_ip: IpAddr,
     pub allowed_ips: Vec<IpNet>,
     pub link_state: SharedLinkState,

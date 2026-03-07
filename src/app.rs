@@ -52,6 +52,24 @@ pub struct App {
 }
 
 impl App {
+    fn parse_peer_endpoints(endpoint: Option<&str>) -> Result<Vec<SocketAddr>> {
+        endpoint
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(|entry| {
+                        entry
+                            .parse::<SocketAddr>()
+                            .with_context(|| format!("failed to parse endpoint: {}", entry))
+                    })
+                    .collect()
+            })
+            .transpose()
+            .map(|endpoints| endpoints.unwrap_or_default())
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         let keypair = KeyPair::from_base64(&config.interface.private_key)
             .context("failed to parse private key")?;
@@ -139,14 +157,7 @@ impl App {
         let public_key = parse_public_key(&peer_cfg.public_key)
             .with_context(|| format!("failed to parse public key: {}", peer_cfg.public_key))?;
 
-        let endpoint = peer_cfg
-            .endpoint
-            .as_ref()
-            .map(|e| {
-                e.parse::<SocketAddr>()
-                    .with_context(|| format!("failed to parse endpoint: {}", e))
-            })
-            .transpose()?;
+        let endpoints = Self::parse_peer_endpoints(peer_cfg.endpoint.as_deref())?;
 
         let virtual_ip = peer_cfg
             .virtual_ip
@@ -159,7 +170,7 @@ impl App {
 
         Ok(PeerInfo {
             public_key,
-            endpoint,
+            endpoints,
             virtual_ip,
             allowed_ips,
             link_state: SharedLinkState::new(),
@@ -205,7 +216,7 @@ impl App {
 
                 Some(PeerStatus {
                     public_key: peer_cfg.public_key.clone(),
-                    endpoint: peer_info.endpoint,
+                    endpoints: peer_info.endpoints.clone(),
                     allowed_ips: peer_info
                         .allowed_ips
                         .iter()
@@ -490,14 +501,13 @@ impl App {
 
         for peer_key in peer_manager.list_peers() {
             if let Some(peer_info) = peer_manager.get_peer(&peer_key) {
-                let endpoint = match peer_info.endpoint {
-                    Some(ep) => ep,
-                    None => continue,
-                };
+                if peer_info.endpoints.is_empty() {
+                    continue;
+                }
 
                 let handle = tokio::spawn(run_peer_connection(
                     peer_key,
-                    endpoint,
+                    peer_info.endpoints.clone(),
                     PeerConnectionContext {
                         quic: quic.clone(),
                         session_manager: session_manager.clone(),
@@ -649,7 +659,7 @@ mod tests {
 
         assert!(result.is_ok());
         let peer_info = result.unwrap();
-        assert!(peer_info.endpoint.is_some());
+        assert_eq!(peer_info.endpoints.len(), 1);
         assert_eq!(peer_info.virtual_ip.to_string(), "10.0.0.2");
         assert_eq!(peer_info.allowed_ips.len(), 2);
     }
@@ -669,7 +679,7 @@ mod tests {
 
         assert!(result.is_ok());
         let peer_info = result.unwrap();
-        assert!(peer_info.endpoint.is_none());
+        assert!(peer_info.endpoints.is_empty());
     }
 
     #[test]
@@ -761,9 +771,36 @@ mod tests {
 
         assert!(result.is_ok());
         let peer_info = result.unwrap();
-        assert!(peer_info.endpoint.is_some());
-        let endpoint = peer_info.endpoint.unwrap();
+        assert_eq!(peer_info.endpoints.len(), 1);
+        let endpoint = peer_info.endpoints[0];
         assert!(endpoint.ip().is_ipv6());
+    }
+
+    #[test]
+    fn test_parse_peer_config_multiple_endpoints() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003, [::1]:30004".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_ok());
+        let peer_info = result.unwrap();
+        assert_eq!(peer_info.endpoints.len(), 2);
+        assert!(peer_info.endpoints[1].ip().is_ipv6());
+    }
+
+    #[test]
+    fn test_parse_peer_config_trims_multiple_endpoints() {
+        let parsed = App::parse_peer_endpoints(Some(" 192.168.1.2:30003 , 192.168.1.3:30003 "));
+
+        assert!(parsed.is_ok());
+        assert_eq!(parsed.unwrap().len(), 2);
     }
 
     #[test]

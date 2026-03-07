@@ -29,7 +29,7 @@ pub struct PeerConnectionContext {
 
 pub async fn run_peer_connection(
     peer_key: VerifyingKey,
-    endpoint: SocketAddr,
+    endpoints: Vec<SocketAddr>,
     context: PeerConnectionContext,
 ) {
     let PeerConnectionContext {
@@ -42,7 +42,7 @@ pub async fn run_peer_connection(
         cancel_token,
     } = context;
 
-    loop {
+    'reconnect: loop {
         if !reconnect_manager.should_attempt(&peer_key) {
             warn!(
                 "max reconnection attempts reached for {}, stopping",
@@ -65,92 +65,121 @@ pub async fn run_peer_connection(
             break;
         }
 
-        info!("attempting to connect to peer at {}", endpoint);
-        match quic.connect(endpoint).await {
-            Ok(connection) => {
-                info!(
-                    "successfully connected to {} at {}",
-                    format_peer_id(&peer_key),
-                    endpoint
-                );
-                reconnect_manager.record_success(&peer_key);
+        for (index, endpoint) in endpoints.iter().copied().enumerate() {
+            if cancel_token.is_cancelled() {
+                break 'reconnect;
+            }
 
-                let session = match build_session(&peer_manager, connection.clone(), peer_key) {
-                    Ok(session) => session,
-                    Err(err) => {
-                        warn!("failed to build outbound session: {}", err);
-                        reconnect_manager.record_failure(&peer_key);
+            info!(
+                "attempting to connect to peer {} at {} ({}/{})",
+                format_peer_id(&peer_key),
+                endpoint,
+                index + 1,
+                endpoints.len()
+            );
+
+            match quic.connect(endpoint).await {
+                Ok(connection) => {
+                    let session = match build_session(&peer_manager, connection.clone(), peer_key) {
+                        Ok(session) => session,
+                        Err(err) => {
+                            warn!("failed to build outbound session via {}: {}", endpoint, err);
+                            continue;
+                        }
+                    };
+                    if let Some(old_session) =
+                        session_manager.replace_session(peer_key, session.clone())
+                    {
+                        info!(
+                            "closed previous session for {} on reconnect",
+                            format_peer_id(&peer_key)
+                        );
+                        old_session.close().await;
+                    }
+
+                    if let Err(err) = initialize_session(&session, &initial_handshake).await {
+                        warn!(
+                            "failed to initialize outbound session via {}: {}",
+                            endpoint, err
+                        );
+                        session.close().await;
                         continue;
                     }
-                };
-                if let Some(old_session) =
-                    session_manager.replace_session(peer_key, session.clone())
-                {
+
                     info!(
-                        "closed previous session for {} on reconnect",
-                        format_peer_id(&peer_key)
+                        "successfully connected to {} at {}",
+                        format_peer_id(&peer_key),
+                        endpoint
                     );
-                    old_session.close().await;
-                }
+                    reconnect_manager.record_success(&peer_key);
 
-                if let Err(err) = initialize_session(&session, &initial_handshake).await {
-                    warn!("failed to initialize outbound session: {}", err);
-                    session.close().await;
-                    reconnect_manager.record_failure(&peer_key);
-                    continue;
-                }
+                    spawn_heartbeat_loop(session.clone(), cancel_token.clone());
 
-                spawn_heartbeat_loop(session.clone(), cancel_token.clone());
-
-                let session_for_monitor = session.clone();
-                let session_for_recv = session.clone();
-                let dispatch_clone = dispatch.clone();
-                let cancel_clone = cancel_token.clone();
-                let recv_handle = tokio::spawn(async move {
-                    let mut recv_stream = std::pin::pin!(session_for_recv.recv_messages());
-                    loop {
-                        select! {
-                            _ = cancel_clone.cancelled() => break,
-                            message = recv_stream.next() => {
-                                match message {
-                                    Some(Ok(message)) => {
-                                        if let Err(e) = handle_session_message(peer_key, &session_for_recv, &dispatch_clone, message).await {
-                                            warn!("failed to handle session message: {}", e);
+                    let session_for_monitor = session.clone();
+                    let session_for_recv = session.clone();
+                    let dispatch_clone = dispatch.clone();
+                    let cancel_clone = cancel_token.clone();
+                    let recv_handle = tokio::spawn(async move {
+                        let mut recv_stream = std::pin::pin!(session_for_recv.recv_messages());
+                        loop {
+                            select! {
+                                _ = cancel_clone.cancelled() => break,
+                                message = recv_stream.next() => {
+                                    match message {
+                                        Some(Ok(message)) => {
+                                            if let Err(e) = handle_session_message(peer_key, &session_for_recv, &dispatch_clone, message).await {
+                                                warn!("failed to handle session message: {}", e);
+                                                break;
+                                            }
+                                        }
+                                        Some(Err(e)) => {
+                                            warn!("session recv error: {}", e);
                                             break;
                                         }
+                                        None => break,
                                     }
-                                    Some(Err(e)) => {
-                                        warn!("session recv error: {}", e);
-                                        break;
-                                    }
-                                    None => break,
                                 }
                             }
                         }
-                    }
-                });
+                    });
 
-                let cancel_clone = cancel_token.clone();
-                select! {
-                    _ = cancel_clone.cancelled() => {
-                        recv_handle.abort();
-                        break;
-                    }
-                    reason = session_for_monitor.wait_for_disconnect() => {
-                        info!("{} disconnected: {:?}", format_peer_id(&peer_key), reason);
-                        recv_handle.abort();
-                        if reason == DisconnectReason::LocalShutdown {
-                            break;
+                    let cancel_clone = cancel_token.clone();
+                    select! {
+                        _ = cancel_clone.cancelled() => {
+                            recv_handle.abort();
+                            break 'reconnect;
                         }
-                        reconnect_manager.record_failure(&peer_key);
+                        reason = session_for_monitor.wait_for_disconnect() => {
+                            info!("{} disconnected: {:?}", format_peer_id(&peer_key), reason);
+                            recv_handle.abort();
+                            if reason == DisconnectReason::LocalShutdown {
+                                break 'reconnect;
+                            }
+                            reconnect_manager.record_failure(&peer_key);
+                            continue 'reconnect;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                warn!("failed to connect to peer {}: {:?}", endpoint, e);
-                reconnect_manager.record_failure(&peer_key);
+                Err(e) => {
+                    warn!(
+                        "failed to connect to peer {} via {}: {:?}",
+                        format_peer_id(&peer_key),
+                        endpoint,
+                        e
+                    );
+                }
             }
         }
+
+        if cancel_token.is_cancelled() {
+            break;
+        }
+
+        warn!(
+            "all configured endpoints failed for {}",
+            format_peer_id(&peer_key)
+        );
+        reconnect_manager.record_failure(&peer_key);
     }
 }
 

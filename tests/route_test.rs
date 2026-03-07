@@ -18,7 +18,7 @@ fn create_test_key(seed: u8) -> VerifyingKey {
 fn create_peer_info(public_key: VerifyingKey, allowed_ips: Vec<IpNet>) -> PeerInfo {
     PeerInfo {
         public_key,
-        endpoint: Some(SocketAddr::from(([127, 0, 0, 1], 30003))),
+        endpoints: vec![SocketAddr::from(([127, 0, 0, 1], 30003))],
         virtual_ip: IpAddr::from(Ipv4Addr::new(10, 0, 0, 1)),
         allowed_ips,
         link_state: SharedLinkState::new(),

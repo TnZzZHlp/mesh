@@ -7,7 +7,7 @@
     "peers": [
         {
             "public_key": "BASE64_ENCODED_ED25519_PUBLIC_KEY",
-            "endpoint": "192.168.1.100:30003",
+            "endpoint": "192.168.1.100:30003,192.168.1.101:30003",
             "virtual_ip": "10.0.0.2",
             "allowed_ips": ["10.0.0.2/32", "192.168.2.0/24"]
         }

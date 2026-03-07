@@ -135,7 +135,7 @@ fn create_peer_manager(
     peer_manager
         .add_peer(PeerInfo {
             public_key,
-            endpoint: None,
+            endpoints: vec![],
             virtual_ip,
             allowed_ips: vec![
                 IpNet::new(virtual_ip, if virtual_ip.is_ipv4() { 32 } else { 128 }).unwrap(),
@@ -153,7 +153,7 @@ fn test_collect_system_routes_flattens_all_allowed_ips() {
     let peers = vec![
         PeerInfo {
             public_key: keypair1.public,
-            endpoint: None,
+            endpoints: vec![],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             allowed_ips: vec![
                 IpNet::from_str("10.0.0.2/32").unwrap(),
@@ -163,7 +163,7 @@ fn test_collect_system_routes_flattens_all_allowed_ips() {
         },
         PeerInfo {
             public_key: keypair2.public,
-            endpoint: None,
+            endpoints: vec![],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
             allowed_ips: vec![IpNet::from_str("fd00::/64").unwrap()],
             link_state: SharedLinkState::new(),
@@ -526,7 +526,7 @@ async fn test_build_session_succeeds_with_peer_config() {
     peer_manager
         .add_peer(PeerInfo {
             public_key: keypair2.public,
-            endpoint: None,
+            endpoints: vec![],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             allowed_ips: vec![IpNet::from_str("10.0.0.2/32").unwrap()],
             link_state: link_state.clone(),

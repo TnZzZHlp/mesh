@@ -21,7 +21,7 @@ use mesh::transport::{QuicEndpoint, SharedLinkState};
 fn create_test_peer_info(keypair: &KeyPair, virtual_ip: IpAddr) -> PeerInfo {
     PeerInfo {
         public_key: keypair.public,
-        endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30003)),
+        endpoints: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30003)],
         virtual_ip,
         allowed_ips: vec![IpNet::from_str(&format!("{}/32", virtual_ip)).unwrap()],
         link_state: SharedLinkState::new(),
@@ -228,7 +228,7 @@ async fn test_run_peer_connection_successful_handshake() {
     });
 
     let client_handle = tokio::spawn(async move {
-        run_peer_connection(keypair_server.public, actual_server_addr, context).await;
+        run_peer_connection(keypair_server.public, vec![actual_server_addr], context).await;
     });
 
     tokio::time::timeout(Duration::from_secs(3), server_handle)
@@ -293,7 +293,7 @@ async fn test_run_peer_connection_cancel_before_connect() {
     cancel_token.cancel();
 
     let handle = tokio::spawn(async move {
-        run_peer_connection(keypair_server.public, server_endpoint, context).await;
+        run_peer_connection(keypair_server.public, vec![server_endpoint], context).await;
     });
 
     let result = tokio::time::timeout(Duration::from_millis(500), handle).await;
@@ -358,7 +358,7 @@ async fn test_run_peer_connection_cancel_during_backoff() {
     };
 
     let handle = tokio::spawn(async move {
-        run_peer_connection(keypair_server.public, unreachable_endpoint, context).await;
+        run_peer_connection(keypair_server.public, vec![unreachable_endpoint], context).await;
     });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -482,7 +482,7 @@ async fn test_run_peer_connection_reconnect_after_disconnect() {
     });
 
     let client_handle = tokio::spawn(async move {
-        run_peer_connection(server_public, actual_server_addr, context).await;
+        run_peer_connection(server_public, vec![actual_server_addr], context).await;
     });
 
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -613,7 +613,7 @@ async fn test_reconnect_manager_reset_after_success() {
     });
 
     let client_handle = tokio::spawn(async move {
-        run_peer_connection(keypair_server.public, actual_server_addr, context).await;
+        run_peer_connection(keypair_server.public, vec![actual_server_addr], context).await;
     });
 
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -722,7 +722,7 @@ async fn test_session_replaced_on_reconnect() {
     });
 
     let client_handle = tokio::spawn(async move {
-        run_peer_connection(keypair_server.public, actual_server_addr, context).await;
+        run_peer_connection(keypair_server.public, vec![actual_server_addr], context).await;
     });
 
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -834,7 +834,7 @@ async fn test_heartbeat_loop_spawned() {
     });
 
     let client_handle = tokio::spawn(async move {
-        run_peer_connection(keypair_server.public, actual_server_addr, context).await;
+        run_peer_connection(keypair_server.public, vec![actual_server_addr], context).await;
     });
 
     let result = tokio::time::timeout(Duration::from_secs(15), server_handle).await;
@@ -946,7 +946,7 @@ async fn test_local_shutdown_stops_reconnect() {
     });
 
     let client_handle = tokio::spawn(async move {
-        run_peer_connection(keypair_server.public, actual_server_addr, context).await;
+        run_peer_connection(keypair_server.public, vec![actual_server_addr], context).await;
     });
 
     let _ = tokio::time::timeout(Duration::from_secs(3), server_handle).await;

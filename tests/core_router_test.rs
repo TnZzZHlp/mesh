@@ -80,7 +80,7 @@ fn test_router_route_found() {
 
     let peer_info = PeerInfo {
         public_key,
-        endpoint: Some(SocketAddr::from(([127, 0, 0, 1], 30003))),
+        endpoints: vec![SocketAddr::from(([127, 0, 0, 1], 30003))],
         virtual_ip: peer_ip,
         allowed_ips: vec![allowed_ip],
         link_state: mesh::transport::SharedLinkState::new(),

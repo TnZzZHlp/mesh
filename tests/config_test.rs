@@ -150,6 +150,31 @@ fn test_multiple_peers() {
 }
 
 #[test]
+fn test_config_preserves_comma_separated_endpoints_string() {
+    let json = r#"{
+        "interface": {
+            "private_key": "abc123",
+            "address": "10.0.0.1/24"
+        },
+        "peers": [
+            {
+                "public_key": "peer1",
+                "endpoint": "192.168.1.2:9000, [::1]:9001",
+                "virtual_ip": "10.0.0.2",
+                "allowed_ips": ["10.0.0.2/32"]
+            }
+        ]
+    }"#;
+
+    let config = Config::parse(json).unwrap();
+
+    assert_eq!(
+        config.peers[0].endpoint,
+        Some("192.168.1.2:9000, [::1]:9001".to_string())
+    );
+}
+
+#[test]
 fn test_default_listen_port() {
     let json = r#"{
         "interface": {
