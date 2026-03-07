@@ -26,3 +26,7 @@ pub fn format_peer_id(peer_key: &VerifyingKey) -> String {
     let end = encoded.len().min(8);
     format!("peer[{}]", &encoded[..end])
 }
+
+pub fn encode_public_key(peer_key: &VerifyingKey) -> String {
+    STANDARD.encode(peer_key.as_bytes())
+}

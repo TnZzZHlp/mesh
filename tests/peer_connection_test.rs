@@ -231,7 +231,7 @@ async fn test_run_peer_connection_successful_handshake() {
         run_peer_connection(keypair_server.public, actual_server_addr, context).await;
     });
 
-    let _ = tokio::time::timeout(Duration::from_secs(3), server_handle)
+    tokio::time::timeout(Duration::from_secs(3), server_handle)
         .await
         .expect("server timeout")
         .expect("server task failed");

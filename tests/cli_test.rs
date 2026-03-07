@@ -17,6 +17,12 @@ enum Commands {
         #[arg(short, long, default_value = "info")]
         log_level: String,
     },
+    Peers {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     Keygen,
 }
 
@@ -59,4 +65,28 @@ fn test_keygen_keys_valid() {
 
     assert_eq!(private_key, recovered_private);
     assert_eq!(keypair.public.to_bytes(), recovered.public.to_bytes());
+}
+
+#[test]
+fn test_cli_parse_peers_config_arg() {
+    let cli = Cli::try_parse_from(["mesh", "peers", "-c", "/etc/mesh/config.json"]);
+    assert!(cli.is_ok());
+    if let Commands::Peers { config, socket } = cli.unwrap().command {
+        assert_eq!(config, Some(PathBuf::from("/etc/mesh/config.json")));
+        assert_eq!(socket, None);
+    } else {
+        panic!("Expected Peers command");
+    }
+}
+
+#[test]
+fn test_cli_parse_peers_socket_arg() {
+    let cli = Cli::try_parse_from(["mesh", "peers", "--socket", "/tmp/custom-mesh.sock"]);
+    assert!(cli.is_ok());
+    if let Commands::Peers { config, socket } = cli.unwrap().command {
+        assert_eq!(config, None);
+        assert_eq!(socket, Some(PathBuf::from("/tmp/custom-mesh.sock")));
+    } else {
+        panic!("Expected Peers command");
+    }
 }

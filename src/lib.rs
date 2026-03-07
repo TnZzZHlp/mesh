@@ -3,6 +3,7 @@ pub mod config;
 pub mod control;
 pub mod core;
 pub mod crypto;
+pub mod ipc;
 pub mod peer_connection;
 pub mod proto;
 pub mod route;
@@ -19,5 +20,6 @@ pub use control::{
 };
 pub use core::Router;
 pub use crypto::KeyPair;
+pub use ipc::{InterfaceStatus, PeerStatus, PeersResponse};
 pub use proto::NodeRecord;
 pub use tun::TunDevice;

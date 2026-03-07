@@ -46,6 +46,13 @@ impl SessionManager {
         self.sessions.len()
     }
 
+    pub fn list_sessions(&self) -> Vec<(VerifyingKey, Session)> {
+        self.sessions
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect()
+    }
+
     pub async fn route_and_send(&self, packet: Bytes) -> Result<()> {
         let dst_ip = Router::extract_dst(&packet)?;
 

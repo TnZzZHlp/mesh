@@ -1,7 +1,11 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use mesh::ipc::{
+    IpcRequest, PeersResponse, connect, format_duration_ago, read_json_line, write_json_line,
+};
 use mesh::{App, Config, KeyPair};
 use tracing_subscriber::EnvFilter;
 
@@ -20,6 +24,12 @@ enum Commands {
         config: PathBuf,
         #[arg(short, long, default_value = "info")]
         log_level: String,
+    },
+    Peers {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     Keygen,
 }
@@ -41,6 +51,63 @@ fn run_keygen() -> Result<()> {
     Ok(())
 }
 
+async fn run_peers(config: Option<PathBuf>, socket: Option<PathBuf>) -> Result<()> {
+    let socket_path = match socket {
+        Some(path) => path,
+        None => match config {
+            Some(config_path) => Config::from_file(&config_path)
+                .with_context(|| {
+                    format!(
+                        "failed to read config for peers command: {}",
+                        config_path.display()
+                    )
+                })?
+                .interface
+                .ipc_socket_path
+                .into(),
+            None => PathBuf::from("/tmp/mesh.sock"),
+        },
+    };
+
+    let mut stream = connect(&socket_path).await?;
+    write_json_line(&mut stream, &IpcRequest::GetPeers).await?;
+    let response: PeersResponse = read_json_line(&mut stream).await?;
+
+    print_peers_response(&response);
+    Ok(())
+}
+
+fn print_peers_response(response: &PeersResponse) {
+    println!("interface: {}", response.interface.name);
+    println!("  public key: {}", response.interface.public_key);
+    println!("  private key: (hidden)");
+    println!("  listening port: {}", response.interface.listen_port);
+
+    for peer in &response.peers {
+        println!();
+        println!("peer: {}", peer.public_key);
+
+        if let Some(endpoint) = peer.endpoint {
+            println!("  endpoint: {}", endpoint);
+        }
+
+        if !peer.allowed_ips.is_empty() {
+            println!("  allowed ips: {}", peer.allowed_ips.join(", "));
+        }
+
+        if let Some(age_secs) = peer.latest_handshake_age_secs {
+            println!(
+                "  latest handshake: {}",
+                format_duration_ago(Duration::from_secs(age_secs))
+            );
+        }
+
+        if let Some(keepalive_secs) = peer.persistent_keepalive_secs {
+            println!("  persistent keepalive: every {} seconds", keepalive_secs);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -51,6 +118,7 @@ async fn main() -> Result<()> {
             let app = App::new(cfg)?;
             app.run().await?;
         }
+        Commands::Peers { config, socket } => run_peers(config, socket).await?,
         Commands::Keygen => run_keygen()?,
     }
     Ok(())

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
 use futures_util::StreamExt;
 use ipnet::IpNet;
+use tokio::net::UnixListener;
 use tokio::select;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +21,10 @@ use crate::control::{
 };
 use crate::core::Router;
 use crate::crypto::KeyPair;
+use crate::ipc::{
+    InterfaceStatus, IpcRequest, PeerStatus, PeersResponse, bind_listener, read_json_line,
+    write_json_line,
+};
 use crate::peer_connection::{PeerConnectionContext, extract_peer_key, run_peer_connection};
 use crate::proto::{CURRENT_WIRE_PROTOCOL_VERSION, HandshakeMessage, NodeRecord};
 use crate::route;
@@ -28,7 +34,7 @@ use crate::session_handler::{
 };
 use crate::transport::{QuicEndpoint, SharedLinkState};
 use crate::tun::TunDevice;
-use crate::utils::{format_peer_id, parse_public_key};
+use crate::utils::{encode_public_key, format_peer_id, parse_public_key};
 
 pub struct App {
     config: Config,
@@ -40,6 +46,7 @@ pub struct App {
     keypair: KeyPair,
     gossip_handle: GossipHandle,
     cancel_token: CancellationToken,
+    ipc_socket_path: PathBuf,
     system_routes: Vec<IpNet>,
 }
 
@@ -107,6 +114,7 @@ impl App {
         };
 
         Ok(Self {
+            ipc_socket_path: PathBuf::from(&config.interface.ipc_socket_path),
             config,
             tun,
             quic,
@@ -160,6 +168,113 @@ impl App {
         }
     }
 
+    fn interface_status(config: &Config, keypair: &KeyPair) -> InterfaceStatus {
+        InterfaceStatus {
+            name: config.interface.interface_name.clone(),
+            public_key: encode_public_key(&keypair.public),
+            listen_port: config.interface.listen_port,
+        }
+    }
+
+    fn peers_status(
+        config: &Config,
+        peer_manager: &PeerManager,
+        session_manager: &SessionManager,
+    ) -> Vec<PeerStatus> {
+        let sessions = session_manager.list_sessions();
+
+        let mut peers: Vec<PeerStatus> = config
+            .peers
+            .iter()
+            .filter_map(|peer_cfg| {
+                let public_key = parse_public_key(&peer_cfg.public_key).ok()?;
+                let peer_info = peer_manager.get_peer(&public_key)?;
+                let latest_handshake_age_secs = sessions
+                    .iter()
+                    .find(|(session_key, session)| {
+                        *session_key == public_key && session.handshake_complete()
+                    })
+                    .map(|(_, session)| session.last_seen().elapsed().as_secs());
+
+                Some(PeerStatus {
+                    public_key: peer_cfg.public_key.clone(),
+                    endpoint: peer_info.endpoint,
+                    allowed_ips: peer_info
+                        .allowed_ips
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                    latest_handshake_age_secs,
+                    persistent_keepalive_secs: Some(15),
+                })
+            })
+            .collect();
+
+        peers.sort_by(|left, right| left.public_key.cmp(&right.public_key));
+        peers
+    }
+
+    fn peers_response(
+        config: &Config,
+        keypair: &KeyPair,
+        peer_manager: &PeerManager,
+        session_manager: &SessionManager,
+    ) -> PeersResponse {
+        PeersResponse {
+            interface: Self::interface_status(config, keypair),
+            peers: Self::peers_status(config, peer_manager, session_manager),
+        }
+    }
+
+    async fn handle_ipc_request(
+        config: &Config,
+        keypair: &KeyPair,
+        peer_manager: &PeerManager,
+        session_manager: &SessionManager,
+        mut stream: tokio::net::UnixStream,
+    ) -> Result<()> {
+        let request: IpcRequest = read_json_line(&mut stream).await?;
+        match request {
+            IpcRequest::GetPeers => {
+                let response = Self::peers_response(config, keypair, peer_manager, session_manager);
+                write_json_line(&mut stream, &response).await
+            }
+        }
+    }
+
+    async fn run_ipc_server(
+        listener: UnixListener,
+        config: Arc<Config>,
+        keypair: KeyPair,
+        peer_manager: Arc<PeerManager>,
+        session_manager: Arc<SessionManager>,
+        cancel_token: CancellationToken,
+    ) {
+        loop {
+            select! {
+                _ = cancel_token.cancelled() => break,
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            if let Err(err) = Self::handle_ipc_request(
+                                config.as_ref(),
+                                &keypair,
+                                peer_manager.as_ref(),
+                                session_manager.as_ref(),
+                                stream,
+                            ).await {
+                                warn!("failed to serve IPC request: {}", err);
+                            }
+                        }
+                        Err(err) => {
+                            warn!("IPC accept error: {}", err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn run(self) -> Result<()> {
         let Self {
             tun,
@@ -170,9 +285,12 @@ impl App {
             keypair,
             gossip_handle,
             cancel_token,
+            ipc_socket_path,
             config,
             system_routes,
         } = self;
+
+        let ipc_listener = bind_listener(&ipc_socket_path).await?;
 
         let local_virtual_ip = config.interface.parse_address()?.0;
         let initial_handshake = HandshakeMessage {
@@ -338,6 +456,17 @@ impl App {
         let reconnect_config = Self::build_reconnect_config(&config.interface);
         let reconnect_manager = Arc::new(ReconnectManager::new(reconnect_config));
 
+        let config = Arc::new(config);
+
+        let ipc_handle = tokio::spawn(Self::run_ipc_server(
+            ipc_listener,
+            config.clone(),
+            keypair.clone(),
+            peer_manager.clone(),
+            session_manager.clone(),
+            cancel_token.clone(),
+        ));
+
         let mut connection_handles = Vec::new();
         let peer_manager_for_connect = peer_manager.clone();
 
@@ -402,6 +531,16 @@ impl App {
             route::remove_system_routes(tun.as_ref(), &system_routes);
         }
 
+        match std::fs::remove_file(&ipc_socket_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => warn!(
+                "failed to remove IPC socket {}: {}",
+                ipc_socket_path.display(),
+                err
+            ),
+        }
+
         let _ = gossip_handle.shutdown().await;
         let _ = tun_handle.await;
         let _ = router_handle.await;
@@ -410,6 +549,7 @@ impl App {
         for handle in connection_handles {
             let _ = handle.await;
         }
+        let _ = ipc_handle.await;
         let _ = signal_handle.await;
 
         info!("shutdown complete");
@@ -444,6 +584,7 @@ mod tests {
             private_key: "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_string(),
             address: "10.0.0.1/24".to_string(),
             interface_name: "mesh0".to_string(),
+            ipc_socket_path: "/tmp/mesh.sock".to_string(),
             auto_add_routes: true,
             listen_port: 30003,
             reconnect_interval_ms: 2000,
@@ -466,6 +607,7 @@ mod tests {
             private_key: "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_string(),
             address: "10.0.0.1/24".to_string(),
             interface_name: "mesh0".to_string(),
+            ipc_socket_path: "/tmp/mesh.sock".to_string(),
             auto_add_routes: true,
             listen_port: 30003,
             reconnect_interval_ms: 5000,
@@ -666,7 +808,7 @@ mod tests {
 
     #[test]
     fn test_parse_peer_config_public_key_wrong_length() {
-        let short_key = base64::engine::general_purpose::STANDARD.encode(&[0u8; 16]);
+        let short_key = base64::engine::general_purpose::STANDARD.encode([0u8; 16]);
         let peer_cfg = PeerConfig {
             public_key: short_key,
             endpoint: Some("192.168.1.2:30003".to_string()),
@@ -712,6 +854,7 @@ mod tests {
             private_key: "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_string(),
             address: "10.0.0.1/24".to_string(),
             interface_name: "mesh0".to_string(),
+            ipc_socket_path: "/tmp/mesh.sock".to_string(),
             auto_add_routes: true,
             listen_port: 30003,
             reconnect_interval_ms: 1000,
@@ -731,6 +874,7 @@ mod tests {
             private_key: "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_string(),
             address: "10.0.0.1/24".to_string(),
             interface_name: "mesh0".to_string(),
+            ipc_socket_path: "/tmp/mesh.sock".to_string(),
             auto_add_routes: true,
             listen_port: 30003,
             reconnect_interval_ms: 1000,

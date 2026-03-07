@@ -36,12 +36,18 @@ fn default_interface_name() -> String {
     "mesh0".to_string()
 }
 
+fn default_ipc_socket_path() -> String {
+    "/tmp/mesh.sock".to_string()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct InterfaceConfig {
     pub private_key: String,
     pub address: String,
     #[serde(default = "default_interface_name")]
     pub interface_name: String,
+    #[serde(default = "default_ipc_socket_path")]
+    pub ipc_socket_path: String,
     #[serde(default = "default_auto_add_routes")]
     pub auto_add_routes: bool,
     #[serde(default = "default_listen_port")]
