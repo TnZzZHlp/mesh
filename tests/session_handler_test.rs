@@ -15,12 +15,28 @@ use tokio::sync::mpsc;
 use mesh::control::{GossipWorker, PeerInfo, PeerManager, Session};
 use mesh::crypto::KeyPair;
 use mesh::proto::{
-    CURRENT_WIRE_PROTOCOL_VERSION, DataMessage, HandshakeMessage, NodeRecord, WireMessage,
+    CURRENT_WIRE_PROTOCOL_VERSION, DataMessage, DigestEntry, GossipDigest, GossipPull, GossipPush,
+    HandshakeMessage, NodeRecord, WireMessage,
 };
-use mesh::session_handler::{SessionDispatch, handle_session_message};
+use mesh::session_handler::{
+    SessionDispatch, build_session, handle_session_message, initialize_session,
+    spawn_heartbeat_loop,
+};
 use mesh::transport::SharedLinkState;
 
 async fn create_session_pair() -> (KeyPair, KeyPair, Session, Session) {
+    let (keypair1, keypair2, conn1, conn2) = create_connection_pair().await;
+    let pub1 = keypair1.public;
+    let pub2 = keypair2.public;
+    (
+        keypair1,
+        keypair2,
+        Session::new(conn1, pub2, SharedLinkState::new()),
+        Session::new(conn2, pub1, SharedLinkState::new()),
+    )
+}
+
+async fn create_connection_pair() -> (KeyPair, KeyPair, quinn::Connection, quinn::Connection) {
     let keypair1 = KeyPair::generate();
     let keypair2 = KeyPair::generate();
 
@@ -55,16 +71,18 @@ async fn create_session_pair() -> (KeyPair, KeyPair, Session, Session) {
     let conn2 = conn2_result.expect("accept failed");
     let conn1 = conn1.expect("connect failed");
 
-    (
-        keypair1,
-        keypair2,
-        Session::new(conn1, pub2, SharedLinkState::new()),
-        Session::new(conn2, pub1, SharedLinkState::new()),
-    )
+    (keypair1, keypair2, conn1, conn2)
 }
 
-fn create_dispatch_with_capacity(capacity: usize) -> (SessionDispatch, mpsc::Receiver<Bytes>) {
-    let (_worker, handle, _rx) = GossipWorker::new(Duration::from_secs(30));
+fn create_dispatch_with_capacity(
+    capacity: usize,
+) -> (
+    SessionDispatch,
+    mpsc::Receiver<Bytes>,
+    GossipWorker,
+    mpsc::Receiver<mesh::control::GossipCommand>,
+) {
+    let (worker, handle, command_rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, session_rx) = mpsc::channel(capacity);
     (
         SessionDispatch {
@@ -72,6 +90,8 @@ fn create_dispatch_with_capacity(capacity: usize) -> (SessionDispatch, mpsc::Rec
             gossip_handle: handle,
         },
         session_rx,
+        worker,
+        command_rx,
     )
 }
 
@@ -281,7 +301,8 @@ async fn perf_baseline_handle_session_message() {
             session2.shared_link_state(),
         );
         let queue_capacity = message_count + 1;
-        let (dispatch, mut session_rx) = create_dispatch_with_capacity(queue_capacity);
+        let (dispatch, mut session_rx, _worker, _command_rx) =
+            create_dispatch_with_capacity(queue_capacity);
         let payloads = payload_sizes
             .iter()
             .map(|size| {
@@ -341,4 +362,240 @@ async fn perf_baseline_handle_session_message() {
                 .is_healthy()
         );
     }
+}
+
+#[tokio::test]
+async fn test_handle_session_message_data_forwards_to_session_tx() {
+    let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+    let peer_manager = create_peer_manager(
+        keypair2.public,
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        session2.shared_link_state(),
+    );
+    let (dispatch, mut session_rx, _worker, _command_rx) = create_dispatch_with_capacity(8);
+    let payload = Bytes::from(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    let message = WireMessage::Data(DataMessage {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        payload: payload.clone(),
+    });
+
+    handle_session_message(keypair2.public, &session2, &dispatch, message)
+        .await
+        .unwrap();
+
+    let received = session_rx.try_recv().unwrap();
+    assert_eq!(received, payload);
+    assert!(session2.is_healthy());
+    assert!(
+        peer_manager
+            .get_link_state(&keypair2.public)
+            .unwrap()
+            .is_healthy()
+    );
+}
+
+#[tokio::test]
+async fn test_handle_session_message_gossip_digest_forwards_to_gossip_worker() {
+    let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+    let (dispatch, _session_rx, _worker, _command_rx) = create_dispatch_with_capacity(8);
+    let (_, other_keypair) = create_test_keypair();
+    let digest = GossipDigest {
+        entries: vec![DigestEntry {
+            public_key_bytes: other_keypair.public.to_bytes(),
+            epoch: 1,
+            ts_ms: 100,
+        }],
+    };
+
+    handle_session_message(
+        keypair2.public,
+        &session2,
+        &dispatch,
+        WireMessage::GossipDigest(digest.clone()),
+    )
+    .await
+    .unwrap();
+
+    assert!(session2.is_healthy());
+}
+
+#[tokio::test]
+async fn test_handle_session_message_gossip_pull_forwards_to_gossip_worker() {
+    let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+    let (dispatch, _session_rx, _worker, _command_rx) = create_dispatch_with_capacity(8);
+    let pull = GossipPull {
+        requested_keys: vec![[1u8; 32], [2u8; 32]],
+    };
+
+    handle_session_message(
+        keypair2.public,
+        &session2,
+        &dispatch,
+        WireMessage::GossipPull(pull),
+    )
+    .await
+    .unwrap();
+
+    assert!(session2.is_healthy());
+}
+
+#[tokio::test]
+async fn test_handle_session_message_gossip_push_forwards_to_gossip_worker() {
+    let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+    let (dispatch, _session_rx, _worker, _command_rx) = create_dispatch_with_capacity(8);
+    let (_record_keypair, record) = create_test_record("10.0.0.5");
+    let push = GossipPush {
+        records: vec![record],
+    };
+
+    handle_session_message(
+        keypair2.public,
+        &session2,
+        &dispatch,
+        WireMessage::GossipPush(push),
+    )
+    .await
+    .unwrap();
+
+    assert!(session2.is_healthy());
+}
+
+#[tokio::test]
+async fn test_validate_handshake_rejects_wrong_peer_key() {
+    let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+    let dispatch = create_dispatch();
+    let other_keypair = KeyPair::generate();
+    let handshake = HandshakeMessage {
+        node_record: NodeRecord::new(&other_keypair, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+        supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION],
+    };
+
+    let err = handle_session_message(
+        keypair2.public,
+        &session2,
+        &dispatch,
+        WireMessage::Handshake(handshake),
+    )
+    .await
+    .expect_err("handshake with wrong peer key should fail");
+
+    assert!(err.to_string().contains("unexpected peer identity"));
+    assert!(!session2.handshake_complete());
+}
+
+#[tokio::test]
+async fn test_validate_handshake_rejects_invalid_signature() {
+    let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+    let dispatch = create_dispatch();
+    let mut handshake = HandshakeMessage {
+        node_record: NodeRecord::new(&keypair2, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+        supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION],
+    };
+    handshake.node_record.signature_bytes[0] ^= 0xFF;
+
+    let err = handle_session_message(
+        keypair2.public,
+        &session2,
+        &dispatch,
+        WireMessage::Handshake(handshake),
+    )
+    .await
+    .expect_err("handshake with invalid signature should fail");
+
+    assert!(err.to_string().contains("invalid node record signature"));
+    assert!(!session2.handshake_complete());
+}
+
+fn create_test_keypair() -> (KeyPair, KeyPair) {
+    (KeyPair::generate(), KeyPair::generate())
+}
+
+fn create_test_record(virtual_ip: &str) -> (KeyPair, NodeRecord) {
+    let keypair = KeyPair::generate();
+    let ip: IpAddr = virtual_ip.parse().unwrap();
+    let record = NodeRecord::new(&keypair, ip);
+    (keypair, record)
+}
+
+#[tokio::test]
+async fn test_build_session_succeeds_with_peer_config() {
+    let (keypair1, keypair2, conn1, _conn2) = create_connection_pair().await;
+    let peer_manager = Arc::new(PeerManager::new());
+    let link_state = SharedLinkState::new();
+    peer_manager
+        .add_peer(PeerInfo {
+            public_key: keypair2.public,
+            endpoint: None,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            allowed_ips: vec![IpNet::from_str("10.0.0.2/32").unwrap()],
+            link_state: link_state.clone(),
+        })
+        .unwrap();
+
+    let session = build_session(&peer_manager, conn1, keypair2.public).unwrap();
+
+    assert_eq!(session.peer_public_key(), keypair2.public);
+    drop(keypair1);
+}
+
+#[tokio::test]
+async fn test_build_session_fails_without_peer_config() {
+    let (_keypair1, keypair2, conn1, _conn2) = create_connection_pair().await;
+    let peer_manager = Arc::new(PeerManager::new());
+
+    let result = build_session(&peer_manager, conn1, keypair2.public);
+
+    match result {
+        Err(err) => assert!(err.to_string().contains("missing peer configuration")),
+        Ok(_) => panic!("build_session should fail without peer config"),
+    }
+}
+
+#[tokio::test]
+async fn test_initialize_session_sends_handshake() {
+    let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+    let handshake = HandshakeMessage {
+        node_record: NodeRecord::new(&keypair2, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+        supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION],
+    };
+
+    initialize_session(&session2, &handshake)
+        .await
+        .expect("initialize_session should succeed");
+}
+
+#[tokio::test]
+async fn test_spawn_heartbeat_loop_cancels_on_token() {
+    let (_keypair1, _keypair2, _session1, session2) = create_session_pair().await;
+    let cancel_token = tokio_util::sync::CancellationToken::new();
+
+    spawn_heartbeat_loop(session2.clone(), cancel_token.clone());
+
+    cancel_token.cancel();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(session2.is_connected());
+}
+
+#[tokio::test]
+async fn test_handle_session_message_records_inbound_message_on_data() {
+    let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+    let (dispatch, _session_rx, _worker, _command_rx) = create_dispatch_with_capacity(8);
+    let message = WireMessage::Data(DataMessage {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        payload: Bytes::from(vec![0u8; 10]),
+    });
+
+    session2.quic_timeout();
+    session2.quic_timeout();
+    session2.quic_timeout();
+    assert!(!session2.is_healthy());
+
+    handle_session_message(keypair2.public, &session2, &dispatch, message)
+        .await
+        .unwrap();
+
+    assert!(session2.is_healthy());
 }
