@@ -423,8 +423,20 @@ mod tests {
     use std::time::Duration;
 
     use crate::config::InterfaceConfig;
+    use base64::Engine;
 
     use super::*;
+
+    fn create_valid_peer_config() -> PeerConfig {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string(), "192.168.0.0/16".to_string()],
+        }
+    }
 
     #[test]
     fn test_build_reconnect_config_uses_interface_values() {
@@ -446,5 +458,289 @@ mod tests {
         assert_eq!(config.max_interval, Duration::from_millis(60000));
         assert_eq!(config.backoff_multiplier, 1.5);
         assert_eq!(config.max_attempts, 10);
+    }
+
+    #[test]
+    fn test_build_reconnect_config_default_values() {
+        let interface = InterfaceConfig {
+            private_key: "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_string(),
+            address: "10.0.0.1/24".to_string(),
+            interface_name: "mesh0".to_string(),
+            auto_add_routes: true,
+            listen_port: 30003,
+            reconnect_interval_ms: 5000,
+            max_reconnect_interval_ms: 60000,
+            reconnect_backoff_multiplier: 2.0,
+            max_reconnect_attempts: 0,
+        };
+
+        let config = App::build_reconnect_config(&interface);
+
+        assert_eq!(config.initial_interval, Duration::from_millis(5000));
+        assert_eq!(config.max_interval, Duration::from_millis(60000));
+        assert_eq!(config.backoff_multiplier, 2.0);
+        assert_eq!(config.max_attempts, 0);
+    }
+
+    #[test]
+    fn test_parse_peer_config_valid() {
+        let peer_cfg = create_valid_peer_config();
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_ok());
+        let peer_info = result.unwrap();
+        assert!(peer_info.endpoint.is_some());
+        assert_eq!(peer_info.virtual_ip.to_string(), "10.0.0.2");
+        assert_eq!(peer_info.allowed_ips.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_peer_config_without_endpoint() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: None,
+            virtual_ip: "10.0.0.3".to_string(),
+            allowed_ips: vec!["10.0.0.3/32".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_ok());
+        let peer_info = result.unwrap();
+        assert!(peer_info.endpoint.is_none());
+    }
+
+    #[test]
+    fn test_parse_peer_config_invalid_public_key() {
+        let peer_cfg = PeerConfig {
+            public_key: "invalid_base64_key".to_string(),
+            endpoint: Some("192.168.1.2:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("failed to parse public key"));
+        }
+    }
+
+    #[test]
+    fn test_parse_peer_config_invalid_endpoint() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("invalid_endpoint".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("failed to parse endpoint"));
+        }
+    }
+
+    #[test]
+    fn test_parse_peer_config_invalid_virtual_ip() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003".to_string()),
+            virtual_ip: "invalid_ip".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("failed to parse virtual_ip"));
+        }
+    }
+
+    #[test]
+    fn test_parse_peer_config_invalid_allowed_ips() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["invalid_cidr".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("failed to parse allowed_ips"));
+        }
+    }
+
+    #[test]
+    fn test_parse_peer_config_ipv6_endpoint() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("[::1]:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_ok());
+        let peer_info = result.unwrap();
+        assert!(peer_info.endpoint.is_some());
+        let endpoint = peer_info.endpoint.unwrap();
+        assert!(endpoint.ip().is_ipv6());
+    }
+
+    #[test]
+    fn test_parse_peer_config_ipv6_virtual_ip() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003".to_string()),
+            virtual_ip: "fd00::1".to_string(),
+            allowed_ips: vec!["fd00::1/128".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_ok());
+        let peer_info = result.unwrap();
+        assert!(peer_info.virtual_ip.is_ipv6());
+    }
+
+    #[test]
+    fn test_parse_peer_config_multiple_allowed_ips() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec![
+                "10.0.0.0/24".to_string(),
+                "192.168.0.0/16".to_string(),
+                "172.16.0.0/12".to_string(),
+            ],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_ok());
+        let peer_info = result.unwrap();
+        assert_eq!(peer_info.allowed_ips.len(), 3);
+    }
+
+    #[test]
+    fn test_parse_peer_config_empty_allowed_ips() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec![],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_ok());
+        let peer_info = result.unwrap();
+        assert!(peer_info.allowed_ips.is_empty());
+    }
+
+    #[test]
+    fn test_parse_peer_config_public_key_wrong_length() {
+        let short_key = base64::engine::general_purpose::STANDARD.encode(&[0u8; 16]);
+        let peer_cfg = PeerConfig {
+            public_key: short_key,
+            endpoint: Some("192.168.1.2:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("failed to parse public key"));
+        }
+    }
+
+    #[test]
+    fn test_parse_peer_config_valid_public_key_32_bytes() {
+        let keypair = KeyPair::generate();
+        let (_, public_b64) = keypair.to_base64();
+
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&public_b64)
+                .unwrap()
+                .len(),
+            32
+        );
+
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string()],
+        };
+
+        let result = App::parse_peer_config(&peer_cfg);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_build_reconnect_config_zero_attempts() {
+        let interface = InterfaceConfig {
+            private_key: "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_string(),
+            address: "10.0.0.1/24".to_string(),
+            interface_name: "mesh0".to_string(),
+            auto_add_routes: true,
+            listen_port: 30003,
+            reconnect_interval_ms: 1000,
+            max_reconnect_interval_ms: 10000,
+            reconnect_backoff_multiplier: 1.5,
+            max_reconnect_attempts: 0,
+        };
+
+        let config = App::build_reconnect_config(&interface);
+
+        assert_eq!(config.max_attempts, 0);
+    }
+
+    #[test]
+    fn test_build_reconnect_config_large_multiplier() {
+        let interface = InterfaceConfig {
+            private_key: "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_string(),
+            address: "10.0.0.1/24".to_string(),
+            interface_name: "mesh0".to_string(),
+            auto_add_routes: true,
+            listen_port: 30003,
+            reconnect_interval_ms: 1000,
+            max_reconnect_interval_ms: 100000,
+            reconnect_backoff_multiplier: 5.0,
+            max_reconnect_attempts: 5,
+        };
+
+        let config = App::build_reconnect_config(&interface);
+
+        assert_eq!(config.backoff_multiplier, 5.0);
     }
 }
