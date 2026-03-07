@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::time::Duration;
 
@@ -6,6 +6,32 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use mesh::crypto::KeyPair;
 use mesh::transport::{PacketIO, QuicEndpoint};
+
+async fn connect_pair(
+    endpoint1: &QuicEndpoint,
+    endpoint2: &QuicEndpoint,
+) -> (quinn::Connection, quinn::Connection) {
+    let server_addr = endpoint2.local_addr().unwrap();
+
+    let connect_future = async {
+        tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
+            .await
+            .expect("connection timeout")
+    };
+
+    let accept_future = async {
+        let mut stream = pin!(endpoint2.accept());
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("accept timeout")
+            .expect("no connection")
+    };
+
+    let (conn1, conn2_result) = tokio::join!(connect_future, accept_future);
+    let conn2 = conn2_result.expect("accept failed");
+
+    (conn1.expect("connect failed"), conn2)
+}
 
 #[tokio::test]
 async fn test_quic_endpoint_bind() {
@@ -18,6 +44,19 @@ async fn test_quic_endpoint_bind() {
     let endpoint = result.unwrap();
     let local_addr = endpoint.local_addr();
     assert!(local_addr.is_ok());
+    assert_ne!(local_addr.unwrap().port(), 0);
+}
+
+#[tokio::test]
+async fn test_quic_endpoint_bind_ipv6() {
+    let keypair = KeyPair::generate();
+    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+
+    let endpoint = QuicEndpoint::bind(addr, keypair, vec![]).unwrap();
+    let local_addr = endpoint.local_addr().unwrap();
+
+    assert!(local_addr.ip().is_ipv6());
+    assert_ne!(local_addr.port(), 0);
 }
 
 #[tokio::test]
@@ -36,12 +75,62 @@ async fn test_quic_connect_self() {
 
     endpoint1.add_peer_key(pub2);
 
+    let _ = connect_pair(&endpoint1, &endpoint2).await;
+}
+
+#[tokio::test]
+async fn test_quic_connect_self_ipv6() {
+    let keypair1 = KeyPair::generate();
+    let keypair2 = KeyPair::generate();
+
+    let pub1 = keypair1.public;
+    let pub2 = keypair2.public;
+
+    let addr1 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    let addr2 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+
+    let endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
+    let endpoint2 = QuicEndpoint::bind(addr2, keypair2, vec![pub1]).unwrap();
+
+    endpoint1.add_peer_key(pub2);
+
+    let _ = connect_pair(&endpoint1, &endpoint2).await;
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn test_quic_dual_stack_accepts_ipv4_client() {
+    let keypair1 = KeyPair::generate();
+    let keypair2 = KeyPair::generate();
+
+    let pub1 = keypair1.public;
+    let pub2 = keypair2.public;
+
+    let endpoint1 = QuicEndpoint::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        keypair1,
+        vec![pub2],
+    )
+    .unwrap();
+    let endpoint2 = QuicEndpoint::bind(
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        keypair2,
+        vec![pub1],
+    )
+    .unwrap();
+
+    endpoint1.add_peer_key(pub2);
+
     let server_addr = endpoint2.local_addr().unwrap();
+    let mapped_server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server_addr.port());
 
     let connect_future = async {
-        tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
-            .await
-            .expect("connection timeout")
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            endpoint1.connect(mapped_server_addr),
+        )
+        .await
+        .expect("connection timeout")
     };
 
     let accept_future = async {
@@ -52,9 +141,9 @@ async fn test_quic_connect_self() {
             .expect("no connection")
     };
 
-    let (conn_result, _accepted) = tokio::join!(connect_future, accept_future);
-
-    assert!(conn_result.is_ok());
+    let (conn1, conn2_result) = tokio::join!(connect_future, accept_future);
+    let _conn2 = conn2_result.expect("accept failed");
+    let _conn1 = conn1.expect("connect failed");
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 
 fn default_listen_port() -> u16 {
-    30003
+    0
 }
 
 fn default_auto_add_routes() -> bool {

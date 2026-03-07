@@ -1,5 +1,7 @@
 use std::collections::HashSet;
+use std::io;
 use std::net::SocketAddr;
+use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +9,8 @@ use anyhow::{Context, Result};
 use async_stream::stream;
 use ed25519_dalek::VerifyingKey;
 use futures_util::Stream;
-use quinn::{Endpoint, TransportConfig};
+use quinn::{Endpoint, EndpointConfig, TransportConfig, default_runtime};
+use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::crypto::KeyPair;
 
@@ -28,8 +31,16 @@ impl QuicEndpoint {
         let server_config = make_server_config(&keypair, &peer_public_keys)
             .context("failed to create server config")?;
 
-        let mut endpoint =
-            Endpoint::server(server_config, addr).context("failed to bind QUIC endpoint")?;
+        let socket = Self::bind_socket(addr).context("failed to bind QUIC UDP socket")?;
+        let runtime =
+            default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
+        let mut endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_config),
+            socket,
+            runtime,
+        )
+        .context("failed to bind QUIC endpoint")?;
 
         let mut transport_config = TransportConfig::default();
         transport_config.keep_alive_interval(Some(Duration::from_secs(5)));
@@ -47,6 +58,18 @@ impl QuicEndpoint {
             endpoint,
             peer_keys: Arc::new(std::sync::Mutex::new(peer_keys)),
         })
+    }
+
+    fn bind_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+
+        if addr.is_ipv6() {
+            socket.set_only_v6(false)?;
+        }
+
+        socket.bind(&addr.into())?;
+
+        Ok(socket.into())
     }
 
     pub async fn connect(&self, peer_addr: SocketAddr) -> Result<quinn::Connection> {

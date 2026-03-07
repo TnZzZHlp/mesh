@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +40,7 @@ pub struct App {
     config: Config,
     tun: Arc<TunDevice>,
     quic: QuicEndpoint,
+    listen_port: u16,
     peer_manager: Arc<PeerManager>,
     session_manager: Arc<SessionManager>,
     router: Router,
@@ -70,12 +71,17 @@ impl App {
             .filter_map(|p| parse_public_key(&p.public_key).ok())
             .collect();
 
-        let listen_addr: SocketAddr = format!("0.0.0.0:{}", config.interface.listen_port)
-            .parse()
-            .context("failed to parse listen address")?;
+        let listen_addr = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            config.interface.listen_port,
+        );
 
         let quic = QuicEndpoint::bind(listen_addr, keypair.clone(), peer_public_keys.clone())
             .context("failed to create QUIC endpoint")?;
+        let listen_port = quic
+            .local_addr()
+            .context("failed to get QUIC listen address")?
+            .port();
 
         let peer_manager = Arc::new(PeerManager::new());
         let mut parsed_peers = Vec::with_capacity(config.peers.len());
@@ -118,6 +124,7 @@ impl App {
             config,
             tun,
             quic,
+            listen_port,
             peer_manager,
             session_manager,
             router,
@@ -168,11 +175,11 @@ impl App {
         }
     }
 
-    fn interface_status(config: &Config, keypair: &KeyPair) -> InterfaceStatus {
+    fn interface_status(config: &Config, keypair: &KeyPair, listen_port: u16) -> InterfaceStatus {
         InterfaceStatus {
             name: config.interface.interface_name.clone(),
             public_key: encode_public_key(&keypair.public),
-            listen_port: config.interface.listen_port,
+            listen_port,
         }
     }
 
@@ -216,11 +223,12 @@ impl App {
     fn peers_response(
         config: &Config,
         keypair: &KeyPair,
+        listen_port: u16,
         peer_manager: &PeerManager,
         session_manager: &SessionManager,
     ) -> PeersResponse {
         PeersResponse {
-            interface: Self::interface_status(config, keypair),
+            interface: Self::interface_status(config, keypair, listen_port),
             peers: Self::peers_status(config, peer_manager, session_manager),
         }
     }
@@ -228,6 +236,7 @@ impl App {
     async fn handle_ipc_request(
         config: &Config,
         keypair: &KeyPair,
+        listen_port: u16,
         peer_manager: &PeerManager,
         session_manager: &SessionManager,
         mut stream: tokio::net::UnixStream,
@@ -235,7 +244,13 @@ impl App {
         let request: IpcRequest = read_json_line(&mut stream).await?;
         match request {
             IpcRequest::GetPeers => {
-                let response = Self::peers_response(config, keypair, peer_manager, session_manager);
+                let response = Self::peers_response(
+                    config,
+                    keypair,
+                    listen_port,
+                    peer_manager,
+                    session_manager,
+                );
                 write_json_line(&mut stream, &response).await
             }
         }
@@ -245,6 +260,7 @@ impl App {
         listener: UnixListener,
         config: Arc<Config>,
         keypair: KeyPair,
+        listen_port: u16,
         peer_manager: Arc<PeerManager>,
         session_manager: Arc<SessionManager>,
         cancel_token: CancellationToken,
@@ -258,6 +274,7 @@ impl App {
                             if let Err(err) = Self::handle_ipc_request(
                                 config.as_ref(),
                                 &keypair,
+                                listen_port,
                                 peer_manager.as_ref(),
                                 session_manager.as_ref(),
                                 stream,
@@ -278,6 +295,7 @@ impl App {
         let Self {
             tun,
             quic,
+            listen_port,
             peer_manager,
             session_manager,
             router: _router,
@@ -461,6 +479,7 @@ impl App {
             ipc_listener,
             config.clone(),
             keypair.clone(),
+            listen_port,
             peer_manager.clone(),
             session_manager.clone(),
             cancel_token.clone(),

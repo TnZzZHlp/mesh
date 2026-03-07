@@ -55,6 +55,7 @@ fn test_config_with_peers() {
     }"#;
     let config = Config::parse(json).unwrap();
     assert!(config.interface.auto_add_routes);
+    assert_eq!(config.interface.listen_port, 0);
     assert_eq!(config.peers.len(), 1);
     assert_eq!(config.peers[0].virtual_ip, "10.0.0.2");
 }

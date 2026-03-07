@@ -159,8 +159,23 @@ fn test_default_listen_port() {
     }"#;
     let config = Config::parse(json).unwrap();
     assert!(config.interface.auto_add_routes);
-    assert_eq!(config.interface.listen_port, 30003);
+    assert_eq!(config.interface.listen_port, 0);
     assert_eq!(config.interface.ipc_socket_path, "/tmp/mesh.sock");
+}
+
+#[test]
+fn test_config_custom_listen_port() {
+    let json = r#"{
+        "interface": {
+            "private_key": "abc123",
+            "address": "10.0.0.1/24",
+            "listen_port": 30003
+        }
+    }"#;
+
+    let config = Config::parse(json).unwrap();
+
+    assert_eq!(config.interface.listen_port, 30003);
 }
 
 #[test]
