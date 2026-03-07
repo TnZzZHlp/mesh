@@ -205,7 +205,6 @@ impl App {
                         .map(ToString::to_string)
                         .collect(),
                     latest_handshake_age_secs,
-                    persistent_keepalive_secs: Some(15),
                 })
             })
             .collect();

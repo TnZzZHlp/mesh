@@ -26,7 +26,6 @@ pub struct PeerStatus {
     pub endpoint: Option<SocketAddr>,
     pub allowed_ips: Vec<String>,
     pub latest_handshake_age_secs: Option<u64>,
-    pub persistent_keepalive_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

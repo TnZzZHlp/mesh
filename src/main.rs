@@ -101,10 +101,6 @@ fn print_peers_response(response: &PeersResponse) {
                 format_duration_ago(Duration::from_secs(age_secs))
             );
         }
-
-        if let Some(keepalive_secs) = peer.persistent_keepalive_secs {
-            println!("  persistent keepalive: every {} seconds", keepalive_secs);
-        }
     }
 }
 
