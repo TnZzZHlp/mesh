@@ -853,7 +853,8 @@ mod tests {
     }
 
     fn create_dispatch_with_capacity(capacity: usize) -> (SessionDispatch, mpsc::Receiver<Bytes>) {
-        let (_worker, handle, _rx) = GossipWorker::new(Duration::from_secs(30));
+        let (worker, handle, gossip_rx) = GossipWorker::new(Duration::from_secs(30));
+        tokio::spawn(worker.run(gossip_rx));
         let (session_tx, session_rx) = mpsc::channel(capacity);
         (
             SessionDispatch {
@@ -1130,5 +1131,415 @@ mod tests {
                     .is_healthy()
             );
         }
+    }
+
+    #[test]
+    fn test_parse_public_key_valid() {
+        let keypair = KeyPair::generate();
+        let encoded = STANDARD.encode(keypair.public.as_bytes());
+
+        let result = parse_public_key(&encoded);
+
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), keypair.public);
+    }
+
+    #[test]
+    fn test_parse_public_key_invalid_base64() {
+        let result = parse_public_key("not-valid-base64!!!");
+
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("base64"));
+    }
+
+    #[test]
+    fn test_parse_public_key_wrong_length() {
+        let short_key = STANDARD.encode([0u8; 16]);
+
+        let result = parse_public_key(&short_key);
+
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("32 bytes"));
+    }
+
+    #[test]
+    fn test_format_peer_id() {
+        let keypair = KeyPair::generate();
+        let encoded = STANDARD.encode(keypair.public.as_bytes());
+
+        let result = format_peer_id(&keypair.public);
+
+        assert!(result.starts_with("peer["));
+        assert!(result.ends_with("]"));
+        let expected_prefix = &encoded[..8.min(encoded.len())];
+        assert!(result.contains(expected_prefix));
+    }
+
+    #[test]
+    fn test_validate_handshake_valid() {
+        let keypair = KeyPair::generate();
+        let handshake = HandshakeMessage {
+            node_record: NodeRecord::new(&keypair, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION],
+        };
+
+        let result = validate_handshake(keypair.public, &handshake);
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_validate_handshake_rejects_wrong_peer_identity() {
+        let keypair1 = KeyPair::generate();
+        let keypair2 = KeyPair::generate();
+        let handshake = HandshakeMessage {
+            node_record: NodeRecord::new(&keypair1, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION],
+        };
+
+        let result = validate_handshake(keypair2.public, &handshake);
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected peer identity")
+        );
+    }
+
+    #[test]
+    fn test_validate_handshake_rejects_unsupported_version() {
+        let keypair = KeyPair::generate();
+        let handshake = HandshakeMessage {
+            node_record: NodeRecord::new(&keypair, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION + 1],
+        };
+
+        let result = validate_handshake(keypair.public, &handshake);
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("wire protocol version")
+        );
+    }
+
+    #[test]
+    fn test_validate_handshake_supports_multiple_versions() {
+        let keypair = KeyPair::generate();
+        let handshake = HandshakeMessage {
+            node_record: NodeRecord::new(&keypair, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            supported_versions: vec![
+                CURRENT_WIRE_PROTOCOL_VERSION - 1,
+                CURRENT_WIRE_PROTOCOL_VERSION,
+            ],
+        };
+
+        let result = validate_handshake(keypair.public, &handshake);
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_build_reconnect_config_uses_interface_values() {
+        use crate::config::InterfaceConfig;
+
+        let interface = InterfaceConfig {
+            private_key: "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_string(),
+            address: "10.0.0.1/24".to_string(),
+            interface_name: "mesh0".to_string(),
+            auto_add_routes: true,
+            listen_port: 30003,
+            reconnect_interval_ms: 2000,
+            max_reconnect_interval_ms: 60000,
+            reconnect_backoff_multiplier: 1.5,
+            max_reconnect_attempts: 10,
+        };
+
+        let config = App::build_reconnect_config(&interface);
+
+        assert_eq!(config.initial_interval, Duration::from_millis(2000));
+        assert_eq!(config.max_interval, Duration::from_millis(60000));
+        assert_eq!(config.backoff_multiplier, 1.5);
+        assert_eq!(config.max_attempts, 10);
+    }
+
+    #[test]
+    fn test_collect_system_routes_empty_peers() {
+        let peers: Vec<PeerInfo> = vec![];
+
+        let routes = App::collect_system_routes(&peers);
+
+        assert!(routes.is_empty());
+    }
+
+    #[test]
+    fn test_collect_system_routes_single_peer_multiple_allowed_ips() {
+        let keypair = KeyPair::generate();
+        let peers = vec![PeerInfo {
+            public_key: keypair.public,
+            endpoint: None,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            allowed_ips: vec![
+                IpNet::from_str("10.0.0.0/24").unwrap(),
+                IpNet::from_str("192.168.0.0/16").unwrap(),
+                IpNet::from_str("172.16.0.0/12").unwrap(),
+            ],
+            link_state: SharedLinkState::new(),
+        }];
+
+        let routes = App::collect_system_routes(&peers);
+
+        assert_eq!(routes.len(), 3);
+    }
+
+    #[test]
+    fn test_filter_installable_system_routes_empty_requests() {
+        let requested: Vec<IpNet> = vec![];
+        let existing = HashSet::new();
+
+        let filtered = App::filter_installable_system_routes(&requested, &existing);
+
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn test_filter_installable_system_routes_empty_existing() {
+        let requested = vec![
+            IpNet::from_str("10.0.0.0/24").unwrap(),
+            IpNet::from_str("192.168.0.0/16").unwrap(),
+        ];
+        let existing = HashSet::new();
+
+        let filtered = App::filter_installable_system_routes(&requested, &existing);
+
+        assert_eq!(filtered.len(), 2);
+    }
+
+    #[test]
+    fn test_filter_installable_system_routes_all_exist() {
+        let requested = vec![
+            IpNet::from_str("10.0.0.0/24").unwrap(),
+            IpNet::from_str("192.168.0.0/16").unwrap(),
+        ];
+        let existing: HashSet<IpNet> = requested.iter().copied().collect();
+
+        let filtered = App::filter_installable_system_routes(&requested, &existing);
+
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn test_filter_installable_system_routes_preserves_order() {
+        let requested = vec![
+            IpNet::from_str("10.0.0.0/24").unwrap(),
+            IpNet::from_str("10.0.1.0/24").unwrap(),
+            IpNet::from_str("10.0.2.0/24").unwrap(),
+        ];
+        let existing = HashSet::from([IpNet::from_str("10.0.1.0/24").unwrap()]);
+
+        let filtered = App::filter_installable_system_routes(&requested, &existing);
+
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0], IpNet::from_str("10.0.0.0/24").unwrap());
+        assert_eq!(filtered[1], IpNet::from_str("10.0.2.0/24").unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_handle_session_message_data_forwards_to_session_tx() {
+        let (_keypair1, _keypair2, _session1, session2) = create_session_pair().await;
+        let (dispatch, mut session_rx) = create_dispatch_with_capacity(8);
+        let data = WireMessage::Data(DataMessage {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            payload: Bytes::from(vec![1, 2, 3, 4]),
+        });
+
+        let result = handle_session_message(
+            VerifyingKey::from_bytes(&[0u8; 32]).unwrap(),
+            &session2,
+            &dispatch,
+            data,
+        )
+        .await;
+
+        assert!(result.is_ok());
+        let received = tokio::time::timeout(Duration::from_millis(100), session_rx.recv())
+            .await
+            .expect("timeout waiting for packet")
+            .expect("channel closed");
+        assert_eq!(&received[..], &[1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_handle_session_message_gossip_digest() {
+        let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+        let (dispatch, _session_rx) = create_dispatch_with_capacity(8);
+        let digest = WireMessage::GossipDigest(crate::proto::GossipDigest { entries: vec![] });
+
+        let result = handle_session_message(keypair2.public, &session2, &dispatch, digest).await;
+
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_handle_session_message_gossip_pull() {
+        let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+        let (dispatch, _session_rx) = create_dispatch_with_capacity(8);
+        let pull = WireMessage::GossipPull(crate::proto::GossipPull {
+            requested_keys: vec![],
+        });
+
+        let result = handle_session_message(keypair2.public, &session2, &dispatch, pull).await;
+
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_handle_session_message_gossip_push() {
+        let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+        let (dispatch, _session_rx) = create_dispatch_with_capacity(8);
+        let push = WireMessage::GossipPush(crate::proto::GossipPush { records: vec![] });
+
+        let result = handle_session_message(keypair2.public, &session2, &dispatch, push).await;
+
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_handle_session_message_rejects_mismatched_handshake_identity() {
+        let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+        let dispatch = create_dispatch();
+        let other_keypair = KeyPair::generate();
+        let handshake = HandshakeMessage {
+            node_record: NodeRecord::new(&other_keypair, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+            supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION],
+        };
+
+        let result = handle_session_message(
+            keypair2.public,
+            &session2,
+            &dispatch,
+            WireMessage::Handshake(handshake),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected peer identity")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_build_session_creates_session_with_shared_link_state() {
+        let keypair1 = KeyPair::generate();
+        let keypair2 = KeyPair::generate();
+
+        let peer_manager = Arc::new(PeerManager::new());
+        let link_state = SharedLinkState::new();
+        peer_manager
+            .add_peer(PeerInfo {
+                public_key: keypair2.public,
+                endpoint: None,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                allowed_ips: vec![IpNet::from_str("10.0.0.2/32").unwrap()],
+                link_state: link_state.clone(),
+            })
+            .unwrap();
+
+        let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+        let endpoint1 = QuicEndpoint::bind(addr1, keypair1.clone(), vec![keypair2.public]).unwrap();
+        let endpoint2 = QuicEndpoint::bind(addr2, keypair2.clone(), vec![keypair1.public]).unwrap();
+
+        let server_addr = endpoint2.local_addr().unwrap();
+
+        let connect_future = async {
+            tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
+                .await
+                .expect("connection timeout")
+        };
+
+        let accept_future = async {
+            let mut stream = pin!(endpoint2.accept());
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("accept timeout")
+                .expect("no connection")
+        };
+
+        let (conn1, _) = tokio::join!(connect_future, accept_future);
+        let conn1 = conn1.expect("connect failed");
+
+        let session = build_session(&peer_manager, conn1, keypair2.public);
+
+        assert!(session.is_ok());
+        let session = session.unwrap();
+        assert_eq!(session.peer_public_key(), keypair2.public);
+    }
+
+    #[tokio::test]
+    async fn test_build_session_fails_for_unknown_peer() {
+        let keypair1 = KeyPair::generate();
+        let keypair2 = KeyPair::generate();
+        let keypair3 = KeyPair::generate();
+
+        let peer_manager = Arc::new(PeerManager::new());
+
+        let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+        let endpoint1 = QuicEndpoint::bind(addr1, keypair1.clone(), vec![keypair2.public]).unwrap();
+        let endpoint2 = QuicEndpoint::bind(addr2, keypair2.clone(), vec![keypair1.public]).unwrap();
+
+        let server_addr = endpoint2.local_addr().unwrap();
+
+        let connect_future = async {
+            tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
+                .await
+                .expect("connection timeout")
+        };
+
+        let accept_future = async {
+            let mut stream = pin!(endpoint2.accept());
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("accept timeout")
+                .expect("no connection")
+        };
+
+        let (conn1, _conn2_result) = tokio::join!(connect_future, accept_future);
+        let conn1 = conn1.expect("connect failed");
+
+        let result = build_session(&peer_manager, conn1, keypair3.public);
+
+        assert!(result.is_err());
+        match result {
+            Err(err) => assert!(err.to_string().contains("missing peer configuration")),
+            Ok(_) => panic!("expected error"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_initialize_session_sends_handshake() {
+        let (_keypair1, _keypair2, session1, _session2) = create_session_pair().await;
+        let handshake = HandshakeMessage {
+            node_record: NodeRecord::new(
+                &KeyPair::generate(),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            ),
+            supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION],
+        };
+
+        let result = initialize_session(&session1, &handshake).await;
+
+        assert!(result.is_ok());
     }
 }
