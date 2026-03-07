@@ -5,7 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use mesh::crypto::KeyPair;
-use mesh::proto::WireMessage;
+use mesh::proto::{CURRENT_WIRE_PROTOCOL_VERSION, HandshakeMessage, NodeRecord, WireMessage};
 use mesh::transport::QuicEndpoint;
 use mesh::{DisconnectReason, Session};
 
@@ -56,6 +56,13 @@ fn create_ipv4_packet(src_ip: Ipv4Addr, dst_ip: Ipv4Addr) -> Bytes {
     Bytes::from(packet)
 }
 
+fn create_handshake(keypair: &KeyPair, virtual_ip: Ipv4Addr) -> HandshakeMessage {
+    HandshakeMessage {
+        node_record: NodeRecord::new(keypair, IpAddr::V4(virtual_ip)),
+        supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION],
+    }
+}
+
 #[tokio::test]
 async fn test_session_create() {
     let (session1, session2) = create_session_pair().await;
@@ -98,6 +105,68 @@ async fn test_session_send_recv_message() {
         .expect("receive error");
 
     assert_eq!(received, WireMessage::Heartbeat);
+}
+
+#[tokio::test]
+async fn test_session_send_handshake_helper() {
+    let keypair = KeyPair::generate();
+    let (session1, session2) = create_session_pair().await;
+
+    session1
+        .send_handshake(create_handshake(&keypair, Ipv4Addr::new(10, 0, 0, 10)))
+        .await
+        .expect("send handshake failed");
+
+    let mut recv_stream = pin!(session2.recv_messages());
+    let received = tokio::time::timeout(Duration::from_secs(2), recv_stream.next())
+        .await
+        .expect("receive timeout")
+        .expect("no data")
+        .expect("receive error");
+
+    match received {
+        WireMessage::Handshake(handshake) => {
+            assert_eq!(
+                handshake.node_record.virtual_ip,
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10))
+            );
+            assert_eq!(
+                handshake.supported_versions,
+                vec![CURRENT_WIRE_PROTOCOL_VERSION]
+            );
+        }
+        other => panic!("expected handshake, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_session_record_handshake_updates_state() {
+    let (session1, _session2) = create_session_pair().await;
+
+    session1.heartbeat_timeout().await;
+    session1.heartbeat_timeout().await;
+    session1.heartbeat_timeout().await;
+    assert!(!session1.is_healthy().await);
+    assert!(!session1.handshake_complete());
+
+    session1.record_handshake_received().await;
+
+    assert!(session1.is_healthy().await);
+    assert!(session1.handshake_complete());
+}
+
+#[tokio::test]
+async fn test_session_record_heartbeat_updates_state() {
+    let (session1, _session2) = create_session_pair().await;
+
+    session1.heartbeat_timeout().await;
+    session1.heartbeat_timeout().await;
+    session1.heartbeat_timeout().await;
+    assert!(!session1.is_healthy().await);
+
+    session1.record_heartbeat_received().await;
+
+    assert!(session1.is_healthy().await);
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ const WIRE_FRAME_ALIGNMENT: usize = 16;
 const WIRE_HEADER_LEN: usize = 16;
 const WIRE_MAGIC: [u8; 4] = *b"MSH2";
 const WIRE_VERSION: u8 = 2;
+pub const CURRENT_WIRE_PROTOCOL_VERSION: u32 = WIRE_VERSION as u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

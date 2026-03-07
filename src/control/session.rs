@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use async_stream::stream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Instant;
 
 use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
@@ -10,7 +11,7 @@ use quinn::Connection;
 use tokio::sync::Mutex;
 
 use crate::core::Router;
-use crate::proto::{DataMessage, WireMessage, decode_message, encode_message};
+use crate::proto::{DataMessage, HandshakeMessage, WireMessage, decode_message, encode_message};
 use crate::transport::{LinkState, PacketIO};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub struct Session {
     link_state: Arc<Mutex<LinkState>>,
     connected: Arc<AtomicBool>,
     disconnect_reason: Arc<AtomicU8>,
+    handshake_complete: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -38,6 +40,7 @@ impl Session {
         let link_state = Arc::new(Mutex::new(LinkState::new()));
         let connected = Arc::new(AtomicBool::new(true));
         let disconnect_reason = Arc::new(AtomicU8::new(0xFF));
+        let handshake_complete = Arc::new(AtomicBool::new(false));
         Self {
             peer_public_key,
             connection,
@@ -45,6 +48,7 @@ impl Session {
             link_state,
             connected,
             disconnect_reason,
+            handshake_complete,
         }
     }
 
@@ -61,6 +65,14 @@ impl Session {
 
         self.link_state.lock().await.quic_ok();
         Ok(())
+    }
+
+    pub async fn send_handshake(&self, handshake: HandshakeMessage) -> Result<()> {
+        self.send_message(WireMessage::Handshake(handshake)).await
+    }
+
+    pub async fn send_heartbeat(&self) -> Result<()> {
+        self.send_message(WireMessage::Heartbeat).await
     }
 
     pub async fn send_message(&self, message: WireMessage) -> Result<()> {
@@ -122,6 +134,35 @@ impl Session {
 
     pub async fn heartbeat_timeout(&self) {
         self.link_state.lock().await.heartbeat_timeout();
+    }
+
+    pub async fn record_inbound_message(&self) {
+        self.link_state.lock().await.quic_ok();
+    }
+
+    pub async fn record_heartbeat_received(&self) {
+        let mut link_state = self.link_state.lock().await;
+        link_state.quic_ok();
+        link_state.heartbeat_ok();
+    }
+
+    pub async fn record_handshake_received(&self) {
+        self.handshake_complete.store(true, Ordering::SeqCst);
+        let mut link_state = self.link_state.lock().await;
+        link_state.quic_ok();
+        link_state.heartbeat_ok();
+    }
+
+    pub fn handshake_complete(&self) -> bool {
+        self.handshake_complete.load(Ordering::SeqCst)
+    }
+
+    pub async fn link_state(&self) -> LinkState {
+        self.link_state.lock().await.clone()
+    }
+
+    pub async fn last_seen(&self) -> Instant {
+        self.link_state.lock().await.last_seen()
     }
 
     pub fn is_connected(&self) -> bool {
