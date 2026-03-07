@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, anyhow};
 use async_stream::stream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
@@ -8,11 +7,10 @@ use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
 use futures_util::{Stream, StreamExt};
 use quinn::Connection;
-use tokio::sync::Mutex;
 
 use crate::core::Router;
 use crate::proto::{DataMessage, HandshakeMessage, WireMessage, decode_message, encode_message};
-use crate::transport::{LinkState, PacketIO};
+use crate::transport::{LinkState, PacketIO, SharedLinkState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -28,19 +26,22 @@ pub struct Session {
     peer_public_key: VerifyingKey,
     connection: Connection,
     packet_io: PacketIO,
-    link_state: Arc<Mutex<LinkState>>,
-    connected: Arc<AtomicBool>,
-    disconnect_reason: Arc<AtomicU8>,
-    handshake_complete: Arc<AtomicBool>,
+    link_state: SharedLinkState,
+    connected: std::sync::Arc<AtomicBool>,
+    disconnect_reason: std::sync::Arc<AtomicU8>,
+    handshake_complete: std::sync::Arc<AtomicBool>,
 }
 
 impl Session {
-    pub fn new(connection: Connection, peer_public_key: VerifyingKey) -> Self {
+    pub fn new(
+        connection: Connection,
+        peer_public_key: VerifyingKey,
+        link_state: SharedLinkState,
+    ) -> Self {
         let packet_io = PacketIO::new(connection.clone());
-        let link_state = Arc::new(Mutex::new(LinkState::new()));
-        let connected = Arc::new(AtomicBool::new(true));
-        let disconnect_reason = Arc::new(AtomicU8::new(0xFF));
-        let handshake_complete = Arc::new(AtomicBool::new(false));
+        let connected = std::sync::Arc::new(AtomicBool::new(true));
+        let disconnect_reason = std::sync::Arc::new(AtomicU8::new(0xFF));
+        let handshake_complete = std::sync::Arc::new(AtomicBool::new(false));
         Self {
             peer_public_key,
             connection,
@@ -63,7 +64,7 @@ impl Session {
         }))
         .await?;
 
-        self.link_state.lock().await.quic_ok();
+        self.link_state.quic_ok();
         Ok(())
     }
 
@@ -120,49 +121,49 @@ impl Session {
         self.peer_public_key
     }
 
-    pub async fn is_healthy(&self) -> bool {
-        self.link_state.lock().await.is_healthy()
+    pub fn is_healthy(&self) -> bool {
+        self.link_state.is_healthy()
     }
 
-    pub async fn quic_timeout(&self) {
-        self.link_state.lock().await.quic_timeout();
+    pub fn quic_timeout(&self) {
+        self.link_state.quic_timeout();
     }
 
-    pub async fn heartbeat_ok(&self) {
-        self.link_state.lock().await.heartbeat_ok();
+    pub fn heartbeat_ok(&self) {
+        self.link_state.heartbeat_ok();
     }
 
-    pub async fn heartbeat_timeout(&self) {
-        self.link_state.lock().await.heartbeat_timeout();
+    pub fn heartbeat_timeout(&self) {
+        self.link_state.heartbeat_timeout();
     }
 
-    pub async fn record_inbound_message(&self) {
-        self.link_state.lock().await.quic_ok();
+    pub fn record_inbound_message(&self) {
+        self.link_state.record_inbound_message();
     }
 
-    pub async fn record_heartbeat_received(&self) {
-        let mut link_state = self.link_state.lock().await;
-        link_state.quic_ok();
-        link_state.heartbeat_ok();
+    pub fn record_heartbeat_received(&self) {
+        self.link_state.record_heartbeat_received();
     }
 
-    pub async fn record_handshake_received(&self) {
+    pub fn record_handshake_received(&self) {
         self.handshake_complete.store(true, Ordering::SeqCst);
-        let mut link_state = self.link_state.lock().await;
-        link_state.quic_ok();
-        link_state.heartbeat_ok();
+        self.link_state.record_handshake_received();
     }
 
     pub fn handshake_complete(&self) -> bool {
         self.handshake_complete.load(Ordering::SeqCst)
     }
 
-    pub async fn link_state(&self) -> LinkState {
-        self.link_state.lock().await.clone()
+    pub fn link_state(&self) -> LinkState {
+        self.link_state.snapshot()
     }
 
-    pub async fn last_seen(&self) -> Instant {
-        self.link_state.lock().await.last_seen()
+    pub fn last_seen(&self) -> Instant {
+        self.link_state.last_seen()
+    }
+
+    pub fn shared_link_state(&self) -> SharedLinkState {
+        self.link_state.clone()
     }
 
     pub fn is_connected(&self) -> bool {

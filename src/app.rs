@@ -22,7 +22,7 @@ use crate::control::{
 use crate::core::Router;
 use crate::crypto::KeyPair;
 use crate::proto::{CURRENT_WIRE_PROTOCOL_VERSION, HandshakeMessage, NodeRecord, WireMessage};
-use crate::transport::QuicEndpoint;
+use crate::transport::{QuicEndpoint, SharedLinkState};
 use crate::tun::TunDevice;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -234,7 +234,7 @@ impl App {
             endpoint,
             virtual_ip,
             allowed_ips,
-            link_state: crate::transport::LinkState::new(),
+            link_state: SharedLinkState::new(),
         })
     }
 
@@ -357,16 +357,21 @@ impl App {
                             Some(Ok(connection)) => {
                                 let peer_key = extract_peer_key(&connection);
                                 if let Some(public_key) = peer_key {
-                                    let session = Session::new(connection.clone(), public_key);
+                                    let session = match build_session(&peer_manager_for_accept, connection.clone(), public_key) {
+                                        Ok(session) => session,
+                                        Err(err) => {
+                                            warn!("failed to build accepted session: {}", err);
+                                            connection.close(0u32.into(), b"unknown peer");
+                                            continue;
+                                        }
+                                    };
                                     if let Some(old_session) = session_manager_clone.replace_session(public_key, session.clone()) {
                                         info!("replaced existing session for {}", format_peer_id(&public_key));
                                         old_session.close().await;
                                     }
 
                                     if let Err(err) = initialize_session(
-                                        public_key,
                                         &session,
-                                        &peer_manager_for_accept,
                                         &initial_handshake_for_accept,
                                     ).await {
                                         warn!("failed to initialize accepted session: {}", err);
@@ -375,16 +380,13 @@ impl App {
                                     }
 
                                     spawn_heartbeat_loop(
-                                        public_key,
                                         session.clone(),
-                                        peer_manager_for_accept.clone(),
                                         cancel_clone.clone(),
                                     );
 
                                     let dispatch = dispatch.clone();
                                     let cancel_inner = cancel_clone.clone();
                                     let session_for_recv = session.clone();
-                                    let peer_manager_for_recv = peer_manager_for_accept.clone();
                                     tokio::spawn(async move {
                                         let mut recv_stream = std::pin::pin!(session_for_recv.recv_messages());
                                         loop {
@@ -393,7 +395,7 @@ impl App {
                                                 message = recv_stream.next() => {
                                                     match message {
                                                         Some(Ok(message)) => {
-                                                            if let Err(e) = handle_session_message(public_key, &session_for_recv, &peer_manager_for_recv, &dispatch, message).await {
+                                                            if let Err(e) = handle_session_message(public_key, &session_for_recv, &dispatch, message).await {
                                                                 warn!("failed to handle session message: {}", e);
                                                                 break;
                                                             }
@@ -551,7 +553,14 @@ async fn run_peer_connection(
                 );
                 reconnect_manager.record_success(&peer_key);
 
-                let session = Session::new(connection.clone(), peer_key);
+                let session = match build_session(&peer_manager, connection.clone(), peer_key) {
+                    Ok(session) => session,
+                    Err(err) => {
+                        warn!("failed to build outbound session: {}", err);
+                        reconnect_manager.record_failure(&peer_key);
+                        continue;
+                    }
+                };
                 if let Some(old_session) =
                     session_manager.replace_session(peer_key, session.clone())
                 {
@@ -562,28 +571,19 @@ async fn run_peer_connection(
                     old_session.close().await;
                 }
 
-                if let Err(err) =
-                    initialize_session(peer_key, &session, &peer_manager, &initial_handshake).await
-                {
+                if let Err(err) = initialize_session(&session, &initial_handshake).await {
                     warn!("failed to initialize outbound session: {}", err);
                     session.close().await;
                     reconnect_manager.record_failure(&peer_key);
                     continue;
                 }
 
-                spawn_heartbeat_loop(
-                    peer_key,
-                    session.clone(),
-                    peer_manager.clone(),
-                    cancel_token.clone(),
-                );
+                spawn_heartbeat_loop(session.clone(), cancel_token.clone());
 
                 let session_for_monitor = session.clone();
                 let session_for_recv = session.clone();
                 let dispatch_clone = dispatch.clone();
                 let cancel_clone = cancel_token.clone();
-                let peer_manager_for_recv = peer_manager.clone();
-
                 let recv_handle = tokio::spawn(async move {
                     let mut recv_stream = std::pin::pin!(session_for_recv.recv_messages());
                     loop {
@@ -592,7 +592,7 @@ async fn run_peer_connection(
                             message = recv_stream.next() => {
                                 match message {
                                     Some(Ok(message)) => {
-                                        if let Err(e) = handle_session_message(peer_key, &session_for_recv, &peer_manager_for_recv, &dispatch_clone, message).await {
+                                        if let Err(e) = handle_session_message(peer_key, &session_for_recv, &dispatch_clone, message).await {
                                             warn!("failed to handle session message: {}", e);
                                             break;
                                         }
@@ -635,13 +635,12 @@ async fn run_peer_connection(
 async fn handle_session_message(
     peer_key: VerifyingKey,
     session: &Session,
-    peer_manager: &PeerManager,
     dispatch: &SessionDispatch,
     message: WireMessage,
 ) -> Result<()> {
     match message {
         WireMessage::Data(data) => {
-            session.record_inbound_message().await;
+            session.record_inbound_message();
             dispatch
                 .session_tx
                 .send(data.payload)
@@ -649,7 +648,7 @@ async fn handle_session_message(
                 .context("failed to forward packet to TUN writer")?;
         }
         WireMessage::GossipDigest(digest) => {
-            session.record_inbound_message().await;
+            session.record_inbound_message();
             dispatch
                 .gossip_handle
                 .send_digest(peer_key.to_bytes(), digest)
@@ -657,7 +656,7 @@ async fn handle_session_message(
                 .context("failed to enqueue gossip digest")?;
         }
         WireMessage::GossipPull(pull) => {
-            session.record_inbound_message().await;
+            session.record_inbound_message();
             dispatch
                 .gossip_handle
                 .send_pull(peer_key.to_bytes(), pull)
@@ -665,7 +664,7 @@ async fn handle_session_message(
                 .context("failed to enqueue gossip pull")?;
         }
         WireMessage::GossipPush(push) => {
-            session.record_inbound_message().await;
+            session.record_inbound_message();
             dispatch
                 .gossip_handle
                 .send_push(peer_key.to_bytes(), push)
@@ -673,39 +672,26 @@ async fn handle_session_message(
                 .context("failed to enqueue gossip push")?;
         }
         WireMessage::Heartbeat => {
-            session.record_heartbeat_received().await;
+            session.record_heartbeat_received();
         }
         WireMessage::Handshake(handshake) => {
             validate_handshake(peer_key, &handshake)?;
-            session.record_handshake_received().await;
+            session.record_handshake_received();
         }
     }
-
-    peer_manager.update_link_state(&peer_key, session.link_state().await);
 
     Ok(())
 }
 
-async fn initialize_session(
-    peer_key: VerifyingKey,
-    session: &Session,
-    peer_manager: &PeerManager,
-    handshake: &HandshakeMessage,
-) -> Result<()> {
+async fn initialize_session(session: &Session, handshake: &HandshakeMessage) -> Result<()> {
     session
         .send_handshake(handshake.clone())
         .await
         .context("failed to send initial handshake")?;
-    peer_manager.update_link_state(&peer_key, session.link_state().await);
     Ok(())
 }
 
-fn spawn_heartbeat_loop(
-    peer_key: VerifyingKey,
-    session: Session,
-    peer_manager: Arc<PeerManager>,
-    cancel_token: CancellationToken,
-) {
+fn spawn_heartbeat_loop(session: Session, cancel_token: CancellationToken) {
     tokio::spawn(async move {
         loop {
             select! {
@@ -717,21 +703,31 @@ fn spawn_heartbeat_loop(
                 break;
             }
 
-            if session.last_seen().await.elapsed() >= HEARTBEAT_TIMEOUT_GRACE {
-                session.heartbeat_timeout().await;
-                peer_manager.update_link_state(&peer_key, session.link_state().await);
+            if session.last_seen().elapsed() >= HEARTBEAT_TIMEOUT_GRACE {
+                session.heartbeat_timeout();
             }
 
             if let Err(err) = session.send_heartbeat().await {
                 warn!(
                     "failed to send heartbeat to {}: {}",
-                    format_peer_id(&peer_key),
+                    format_peer_id(&session.peer_public_key()),
                     err
                 );
                 break;
             }
         }
     });
+}
+
+fn build_session(
+    peer_manager: &PeerManager,
+    connection: quinn::Connection,
+    public_key: VerifyingKey,
+) -> Result<Session> {
+    let link_state = peer_manager
+        .shared_link_state(&public_key)
+        .ok_or_else(|| anyhow::anyhow!("missing peer configuration for session"))?;
+    Ok(Session::new(connection, public_key, link_state))
 }
 
 fn validate_handshake(peer_key: VerifyingKey, handshake: &HandshakeMessage) -> Result<()> {
@@ -851,8 +847,8 @@ mod tests {
         (
             keypair1,
             keypair2,
-            Session::new(conn1, pub2),
-            Session::new(conn2, pub1),
+            Session::new(conn1, pub2, SharedLinkState::new()),
+            Session::new(conn2, pub1, SharedLinkState::new()),
         )
     }
 
@@ -899,7 +895,11 @@ mod tests {
         );
     }
 
-    fn create_peer_manager(public_key: VerifyingKey, virtual_ip: IpAddr) -> Arc<PeerManager> {
+    fn create_peer_manager(
+        public_key: VerifyingKey,
+        virtual_ip: IpAddr,
+        link_state: SharedLinkState,
+    ) -> Arc<PeerManager> {
         let peer_manager = Arc::new(PeerManager::new());
         peer_manager
             .add_peer(PeerInfo {
@@ -909,7 +909,7 @@ mod tests {
                 allowed_ips: vec![
                     IpNet::new(virtual_ip, if virtual_ip.is_ipv4() { 32 } else { 128 }).unwrap(),
                 ],
-                link_state: crate::transport::LinkState::new(),
+                link_state,
             })
             .unwrap();
         peer_manager
@@ -928,14 +928,14 @@ mod tests {
                     IpNet::from_str("10.0.0.2/32").unwrap(),
                     IpNet::from_str("10.1.0.0/16").unwrap(),
                 ],
-                link_state: crate::transport::LinkState::new(),
+                link_state: SharedLinkState::new(),
             },
             PeerInfo {
                 public_key: keypair2.public,
                 endpoint: None,
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
                 allowed_ips: vec![IpNet::from_str("fd00::/64").unwrap()],
-                link_state: crate::transport::LinkState::new(),
+                link_state: SharedLinkState::new(),
             },
         ];
 
@@ -973,26 +973,28 @@ mod tests {
     #[tokio::test]
     async fn test_handle_session_message_heartbeat_updates_link_state() {
         let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
-        let peer_manager =
-            create_peer_manager(keypair2.public, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        let peer_manager = create_peer_manager(
+            keypair2.public,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            session2.shared_link_state(),
+        );
         let dispatch = create_dispatch();
 
-        session2.heartbeat_timeout().await;
-        session2.heartbeat_timeout().await;
-        session2.heartbeat_timeout().await;
-        assert!(!session2.is_healthy().await);
+        session2.heartbeat_timeout();
+        session2.heartbeat_timeout();
+        session2.heartbeat_timeout();
+        assert!(!session2.is_healthy());
 
         handle_session_message(
             keypair2.public,
             &session2,
-            &peer_manager,
             &dispatch,
             WireMessage::Heartbeat,
         )
         .await
         .unwrap();
 
-        assert!(session2.is_healthy().await);
+        assert!(session2.is_healthy());
         assert!(
             peer_manager
                 .get_link_state(&keypair2.public)
@@ -1004,8 +1006,11 @@ mod tests {
     #[tokio::test]
     async fn test_handle_session_message_handshake_marks_completion() {
         let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
-        let peer_manager =
-            create_peer_manager(keypair2.public, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        let peer_manager = create_peer_manager(
+            keypair2.public,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            session2.shared_link_state(),
+        );
         let dispatch = create_dispatch();
         let handshake = HandshakeMessage {
             node_record: NodeRecord::new(&keypair2, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
@@ -1015,7 +1020,6 @@ mod tests {
         handle_session_message(
             keypair2.public,
             &session2,
-            &peer_manager,
             &dispatch,
             WireMessage::Handshake(handshake),
         )
@@ -1034,8 +1038,6 @@ mod tests {
     #[tokio::test]
     async fn test_handle_session_message_rejects_unsupported_handshake_version() {
         let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
-        let peer_manager =
-            create_peer_manager(keypair2.public, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
         let dispatch = create_dispatch();
         let handshake = HandshakeMessage {
             node_record: NodeRecord::new(&keypair2, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
@@ -1045,7 +1047,6 @@ mod tests {
         let err = handle_session_message(
             keypair2.public,
             &session2,
-            &peer_manager,
             &dispatch,
             WireMessage::Handshake(handshake),
         )
@@ -1063,8 +1064,11 @@ mod tests {
 
         for &message_count in &[1_000usize, 10_000usize] {
             let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
-            let peer_manager =
-                create_peer_manager(keypair2.public, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+            let peer_manager = create_peer_manager(
+                keypair2.public,
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                session2.shared_link_state(),
+            );
             let queue_capacity = message_count + 1;
             let (dispatch, mut session_rx) = create_dispatch_with_capacity(queue_capacity);
             let payloads = payload_sizes
@@ -1089,15 +1093,9 @@ mod tests {
                     total_bytes += data.payload.len();
                 }
 
-                if handle_session_message(
-                    keypair2.public,
-                    &session2,
-                    &peer_manager,
-                    &dispatch,
-                    message,
-                )
-                .await
-                .is_err()
+                if handle_session_message(keypair2.public, &session2, &dispatch, message)
+                    .await
+                    .is_err()
                 {
                     errors += 1;
                 }
@@ -1124,7 +1122,7 @@ mod tests {
 
             assert_eq!(errors, 0);
             assert_eq!(drained, message_count);
-            assert!(black_box(session2.is_healthy().await));
+            assert!(black_box(session2.is_healthy()));
             assert!(
                 peer_manager
                     .get_link_state(&keypair2.public)

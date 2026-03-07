@@ -6,7 +6,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use mesh::crypto::KeyPair;
 use mesh::proto::{CURRENT_WIRE_PROTOCOL_VERSION, HandshakeMessage, NodeRecord, WireMessage};
-use mesh::transport::QuicEndpoint;
+use mesh::transport::{QuicEndpoint, SharedLinkState};
 use mesh::{DisconnectReason, Session};
 
 async fn create_session_pair() -> (Session, Session) {
@@ -42,8 +42,8 @@ async fn create_session_pair() -> (Session, Session) {
     let conn2 = conn2_result.expect("accept failed");
     let conn1 = conn1.expect("connect failed");
 
-    let session1 = Session::new(conn1, pub2);
-    let session2 = Session::new(conn2, pub1);
+    let session1 = Session::new(conn1, pub2, SharedLinkState::new());
+    let session2 = Session::new(conn2, pub1, SharedLinkState::new());
 
     (session1, session2)
 }
@@ -67,8 +67,8 @@ fn create_handshake(keypair: &KeyPair, virtual_ip: Ipv4Addr) -> HandshakeMessage
 async fn test_session_create() {
     let (session1, session2) = create_session_pair().await;
 
-    assert!(session1.is_healthy().await);
-    assert!(session2.is_healthy().await);
+    assert!(session1.is_healthy());
+    assert!(session2.is_healthy());
 }
 
 #[tokio::test]
@@ -143,15 +143,15 @@ async fn test_session_send_handshake_helper() {
 async fn test_session_record_handshake_updates_state() {
     let (session1, _session2) = create_session_pair().await;
 
-    session1.heartbeat_timeout().await;
-    session1.heartbeat_timeout().await;
-    session1.heartbeat_timeout().await;
-    assert!(!session1.is_healthy().await);
+    session1.heartbeat_timeout();
+    session1.heartbeat_timeout();
+    session1.heartbeat_timeout();
+    assert!(!session1.is_healthy());
     assert!(!session1.handshake_complete());
 
-    session1.record_handshake_received().await;
+    session1.record_handshake_received();
 
-    assert!(session1.is_healthy().await);
+    assert!(session1.is_healthy());
     assert!(session1.handshake_complete());
 }
 
@@ -159,14 +159,14 @@ async fn test_session_record_handshake_updates_state() {
 async fn test_session_record_heartbeat_updates_state() {
     let (session1, _session2) = create_session_pair().await;
 
-    session1.heartbeat_timeout().await;
-    session1.heartbeat_timeout().await;
-    session1.heartbeat_timeout().await;
-    assert!(!session1.is_healthy().await);
+    session1.heartbeat_timeout();
+    session1.heartbeat_timeout();
+    session1.heartbeat_timeout();
+    assert!(!session1.is_healthy());
 
-    session1.record_heartbeat_received().await;
+    session1.record_heartbeat_received();
 
-    assert!(session1.is_healthy().await);
+    assert!(session1.is_healthy());
 }
 
 #[tokio::test]
@@ -231,8 +231,8 @@ async fn test_session_peer_public_key() {
     let conn2 = conn2_result.expect("accept failed");
     let conn1 = conn1.expect("connect failed");
 
-    let session1 = Session::new(conn1, pub2);
-    let session2 = Session::new(conn2, pub1);
+    let session1 = Session::new(conn1, pub2, SharedLinkState::new());
+    let session2 = Session::new(conn2, pub1, SharedLinkState::new());
 
     assert_eq!(session1.peer_public_key(), pub2);
     assert_eq!(session2.peer_public_key(), pub1);
@@ -244,21 +244,21 @@ async fn test_session_clone() {
 
     let session1_clone = session1.clone();
 
-    assert!(session1_clone.is_healthy().await);
+    assert!(session1_clone.is_healthy());
 }
 
 #[tokio::test]
 async fn test_session_link_state() {
     let (session1, _session2) = create_session_pair().await;
 
-    assert!(session1.is_healthy().await);
+    assert!(session1.is_healthy());
 
-    session1.quic_timeout().await;
-    assert!(session1.is_healthy().await);
+    session1.quic_timeout();
+    assert!(session1.is_healthy());
 
-    session1.quic_timeout().await;
-    session1.quic_timeout().await;
-    assert!(!session1.is_healthy().await);
+    session1.quic_timeout();
+    session1.quic_timeout();
+    assert!(!session1.is_healthy());
 }
 
 #[tokio::test]

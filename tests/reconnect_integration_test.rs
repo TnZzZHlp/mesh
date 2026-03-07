@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use mesh::crypto::KeyPair;
-use mesh::transport::QuicEndpoint;
+use mesh::transport::{QuicEndpoint, SharedLinkState};
 use mesh::{
     DisconnectReason, PeerManager, ReconnectConfig, ReconnectManager, Session, SessionManager,
 };
@@ -46,8 +46,8 @@ async fn test_reconnect_after_server_restart() {
     let conn2 = conn2_result.expect("accept failed");
     let conn1 = conn1.expect("connect failed");
 
-    let session1 = Session::new(conn1, pub2);
-    let session2 = Session::new(conn2, pub1);
+    let session1 = Session::new(conn1, pub2, SharedLinkState::new());
+    let session2 = Session::new(conn2, pub1, SharedLinkState::new());
 
     assert!(session1.is_connected());
     assert!(session2.is_connected());
@@ -77,8 +77,8 @@ async fn test_reconnect_after_server_restart() {
     let conn4 = conn4_result.expect("accept failed on reconnect");
     let conn3 = conn3.expect("connect failed on reconnect");
 
-    let session3 = Session::new(conn3, pub2);
-    let session4 = Session::new(conn4, pub1);
+    let session3 = Session::new(conn3, pub2, SharedLinkState::new());
+    let session4 = Session::new(conn4, pub1, SharedLinkState::new());
 
     assert!(session3.is_connected());
     assert!(session4.is_connected());
@@ -147,8 +147,8 @@ async fn test_session_replaced_on_peer_reconnect() {
     let conn2 = conn2_result.expect("accept failed");
     let conn1 = conn1.expect("connect failed");
 
-    let _session1 = Session::new(conn1, pub2);
-    let session2 = Session::new(conn2, pub1);
+    let _session1 = Session::new(conn1, pub2, SharedLinkState::new());
+    let session2 = Session::new(conn2, pub1, SharedLinkState::new());
 
     session_manager.add_session(pub1, session2.clone());
 

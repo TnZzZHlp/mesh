@@ -9,6 +9,6 @@ pub use channel::{
     OutboundReceiver, create_channels,
 };
 pub use crypto::{make_client_config, make_endpoint_config, make_server_config};
-pub use link_state::LinkState;
+pub use link_state::{LinkState, SharedLinkState};
 pub use packet_io::PacketIO;
 pub use quic::QuicEndpoint;

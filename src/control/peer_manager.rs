@@ -8,7 +8,7 @@ use ed25519_dalek::VerifyingKey;
 use ipnet::IpNet;
 use iptrie::IpRTrieMap;
 
-use crate::transport::LinkState;
+use crate::transport::{LinkState, SharedLinkState};
 
 #[derive(Clone)]
 pub struct PeerInfo {
@@ -16,7 +16,7 @@ pub struct PeerInfo {
     pub endpoint: Option<SocketAddr>,
     pub virtual_ip: IpAddr,
     pub allowed_ips: Vec<IpNet>,
-    pub link_state: LinkState,
+    pub link_state: SharedLinkState,
 }
 
 pub struct PeerManager {
@@ -127,12 +127,18 @@ impl PeerManager {
     }
 
     pub fn update_link_state(&self, public_key: &VerifyingKey, state: LinkState) {
-        if let Some(mut entry) = self.peers.get_mut(public_key) {
-            entry.link_state = state;
+        if let Some(entry) = self.peers.get_mut(public_key) {
+            entry.link_state.replace(state);
         }
     }
 
     pub fn get_link_state(&self, public_key: &VerifyingKey) -> Option<LinkState> {
+        self.peers
+            .get(public_key)
+            .map(|entry| entry.value().link_state.snapshot())
+    }
+
+    pub fn shared_link_state(&self, public_key: &VerifyingKey) -> Option<SharedLinkState> {
         self.peers
             .get(public_key)
             .map(|entry| entry.value().link_state.clone())

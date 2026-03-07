@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use ipnet::IpNet;
 use mesh::crypto::KeyPair;
-use mesh::transport::QuicEndpoint;
+use mesh::transport::{QuicEndpoint, SharedLinkState};
 use mesh::{PeerInfo, PeerManager, Session, SessionManager};
 
 fn create_test_peer_info(id: u8, keypair: &KeyPair) -> PeerInfo {
@@ -23,7 +23,7 @@ fn create_test_peer_info(id: u8, keypair: &KeyPair) -> PeerInfo {
         endpoint: Some(endpoint),
         virtual_ip,
         allowed_ips,
-        link_state: mesh::transport::LinkState::new(),
+        link_state: SharedLinkState::new(),
     }
 }
 
@@ -60,8 +60,8 @@ async fn create_session_pair() -> (Session, Session) {
     let conn2 = conn2_result.expect("accept failed");
     let conn1 = conn1.expect("connect failed");
 
-    let session1 = Session::new(conn1, pub2);
-    let session2 = Session::new(conn2, pub1);
+    let session1 = Session::new(conn1, pub2, SharedLinkState::new());
+    let session2 = Session::new(conn2, pub1, SharedLinkState::new());
 
     (session1, session2)
 }

@@ -83,7 +83,7 @@ fn test_router_route_found() {
         endpoint: Some(SocketAddr::from(([127, 0, 0, 1], 30003))),
         virtual_ip: peer_ip,
         allowed_ips: vec![allowed_ip],
-        link_state: mesh::transport::LinkState::new(),
+        link_state: mesh::transport::SharedLinkState::new(),
     };
 
     peer_manager.add_peer(peer_info).unwrap();
