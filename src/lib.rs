@@ -3,9 +3,13 @@ pub mod config;
 pub mod control;
 pub mod core;
 pub mod crypto;
+pub mod peer_connection;
 pub mod proto;
+pub mod route;
+pub mod session_handler;
 pub mod transport;
 pub mod tun;
+pub mod utils;
 
 pub use app::App;
 pub use config::{Config, InterfaceConfig, PeerConfig};
