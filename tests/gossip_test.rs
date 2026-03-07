@@ -239,3 +239,33 @@ fn test_diff_digests_with_newer_record() {
     assert_eq!(diff.len(), 1);
     assert_eq!(diff[0], new_record.public_key_bytes);
 }
+
+#[test]
+fn test_diff_digests_prefers_first_remote_duplicate_entry() {
+    let public_key_bytes = KeyPair::generate().public.to_bytes();
+    let local = GossipDigest {
+        entries: vec![DigestEntry {
+            public_key_bytes,
+            epoch: 2,
+            ts_ms: 0,
+        }],
+    };
+    let remote = GossipDigest {
+        entries: vec![
+            DigestEntry {
+                public_key_bytes,
+                epoch: 1,
+                ts_ms: 0,
+            },
+            DigestEntry {
+                public_key_bytes,
+                epoch: 3,
+                ts_ms: 0,
+            },
+        ],
+    };
+
+    let diff = diff_digests(&local, &remote);
+
+    assert_eq!(diff, vec![public_key_bytes]);
+}

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use ed25519_dalek::VerifyingKey;
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -67,10 +69,17 @@ impl DigestEntry {
 }
 
 pub fn diff_digests(local: &GossipDigest, remote: &GossipDigest) -> Vec<[u8; 32]> {
+    let mut remote_entries = HashMap::with_capacity(remote.entries.len());
+    for entry in &remote.entries {
+        remote_entries
+            .entry(entry.public_key_bytes)
+            .or_insert(entry);
+    }
+
     local
         .entries
         .iter()
-        .filter(|entry| match remote.get(&entry.public_key_bytes) {
+        .filter(|entry| match remote_entries.get(&entry.public_key_bytes) {
             None => true,
             Some(remote_entry) => entry.is_newer_than(remote_entry),
         })

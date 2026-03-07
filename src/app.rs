@@ -803,14 +803,17 @@ fn format_peer_id(peer_key: &VerifyingKey) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::hint::black_box;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::pin;
     use std::str::FromStr;
+    use std::time::Instant;
 
     use futures_util::StreamExt;
     use ipnet::IpNet;
 
     use super::*;
+    use crate::proto::DataMessage;
 
     async fn create_session_pair() -> (KeyPair, KeyPair, Session, Session) {
         let keypair1 = KeyPair::generate();
@@ -853,13 +856,47 @@ mod tests {
         )
     }
 
-    fn create_dispatch() -> SessionDispatch {
+    fn create_dispatch_with_capacity(capacity: usize) -> (SessionDispatch, mpsc::Receiver<Bytes>) {
         let (_worker, handle, _rx) = GossipWorker::new(Duration::from_secs(30));
-        let (session_tx, _session_rx) = mpsc::channel(8);
-        SessionDispatch {
-            session_tx,
-            gossip_handle: handle,
-        }
+        let (session_tx, session_rx) = mpsc::channel(capacity);
+        (
+            SessionDispatch {
+                session_tx,
+                gossip_handle: handle,
+            },
+            session_rx,
+        )
+    }
+
+    fn create_dispatch() -> SessionDispatch {
+        create_dispatch_with_capacity(8).0
+    }
+
+    fn print_perf_baseline(
+        name: &str,
+        scale: &str,
+        iterations: usize,
+        total_bytes: usize,
+        elapsed: Duration,
+        queue_backlog: usize,
+        errors: usize,
+    ) {
+        let seconds = elapsed.as_secs_f64();
+        let throughput = if seconds == 0.0 {
+            0.0
+        } else {
+            iterations as f64 / seconds
+        };
+        let mib_per_sec = if seconds == 0.0 {
+            0.0
+        } else {
+            total_bytes as f64 / seconds / (1024.0 * 1024.0)
+        };
+
+        println!(
+            "PERF_BASELINE name={name} scale={scale} iterations={iterations} total_bytes={total_bytes} elapsed_ms={} throughput_ops_per_sec={throughput:.2} throughput_mib_per_sec={mib_per_sec:.2} queue_backlog={queue_backlog} errors={errors}",
+            elapsed.as_millis(),
+        );
     }
 
     fn create_peer_manager(public_key: VerifyingKey, virtual_ip: IpAddr) -> Arc<PeerManager> {
@@ -1017,5 +1054,83 @@ mod tests {
 
         assert!(err.to_string().contains("wire protocol version"));
         assert!(!session2.handshake_complete());
+    }
+
+    #[tokio::test]
+    #[ignore = "performance baseline"]
+    async fn perf_baseline_handle_session_message() {
+        let payload_sizes = [64usize, 512, 1400];
+
+        for &message_count in &[1_000usize, 10_000usize] {
+            let (_keypair1, keypair2, _session1, session2) = create_session_pair().await;
+            let peer_manager =
+                create_peer_manager(keypair2.public, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+            let queue_capacity = message_count + 1;
+            let (dispatch, mut session_rx) = create_dispatch_with_capacity(queue_capacity);
+            let payloads = payload_sizes
+                .iter()
+                .map(|size| {
+                    WireMessage::Data(DataMessage {
+                        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                        payload: Bytes::from(vec![0xAB; *size]),
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            let mut total_bytes = 0usize;
+            let mut max_backlog = 0usize;
+            let mut errors = 0usize;
+
+            let start = Instant::now();
+            for idx in 0..message_count {
+                let message = payloads[idx % payloads.len()].clone();
+                if let WireMessage::Data(data) = &message {
+                    total_bytes += data.payload.len();
+                }
+
+                if handle_session_message(
+                    keypair2.public,
+                    &session2,
+                    &peer_manager,
+                    &dispatch,
+                    message,
+                )
+                .await
+                .is_err()
+                {
+                    errors += 1;
+                }
+
+                let backlog = queue_capacity - dispatch.session_tx.capacity();
+                max_backlog = max_backlog.max(backlog);
+            }
+            let elapsed = start.elapsed();
+
+            let mut drained = 0usize;
+            while session_rx.try_recv().is_ok() {
+                drained += 1;
+            }
+
+            print_perf_baseline(
+                "handle_session_message",
+                &format!("messages={message_count}"),
+                message_count,
+                total_bytes,
+                elapsed,
+                max_backlog,
+                errors,
+            );
+
+            assert_eq!(errors, 0);
+            assert_eq!(drained, message_count);
+            assert!(black_box(session2.is_healthy().await));
+            assert!(
+                peer_manager
+                    .get_link_state(&keypair2.public)
+                    .expect("missing link state after benchmark")
+                    .is_healthy()
+            );
+        }
     }
 }
