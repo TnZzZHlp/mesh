@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use async_stream::stream;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
@@ -160,6 +161,10 @@ impl Session {
 
     pub fn last_seen(&self) -> Instant {
         self.link_state.last_seen()
+    }
+
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.connection.remote_address()
     }
 
     pub fn shared_link_state(&self) -> SharedLinkState {

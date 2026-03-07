@@ -207,16 +207,18 @@ impl App {
             .filter_map(|peer_cfg| {
                 let public_key = parse_public_key(&peer_cfg.public_key).ok()?;
                 let peer_info = peer_manager.get_peer(&public_key)?;
-                let latest_handshake_age_secs = sessions
-                    .iter()
-                    .find(|(session_key, session)| {
-                        *session_key == public_key && session.handshake_complete()
-                    })
-                    .map(|(_, session)| session.last_seen().elapsed().as_secs());
+                let active_session = sessions.iter().find(|(session_key, session)| {
+                    *session_key == public_key && session.handshake_complete()
+                });
+                let latest_handshake_age_secs =
+                    active_session.map(|(_, session)| session.last_seen().elapsed().as_secs());
+                let endpoints = active_session
+                    .map(|(_, session)| vec![session.remote_addr()])
+                    .unwrap_or_else(|| peer_info.endpoints.clone());
 
                 Some(PeerStatus {
                     public_key: peer_cfg.public_key.clone(),
-                    endpoints: peer_info.endpoints.clone(),
+                    endpoints,
                     allowed_ips: peer_info
                         .allowed_ips
                         .iter()
@@ -588,10 +590,15 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use crate::config::InterfaceConfig;
+    use crate::control::{PeerManager, Session, SessionManager};
+    use crate::transport::QuicEndpoint;
     use base64::Engine;
+    use futures_util::StreamExt;
 
     use super::*;
 
@@ -604,6 +611,63 @@ mod tests {
             virtual_ip: "10.0.0.2".to_string(),
             allowed_ips: vec!["10.0.0.2/32".to_string(), "192.168.0.0/16".to_string()],
         }
+    }
+
+    fn create_config_with_peer(peer_cfg: PeerConfig) -> Config {
+        Config {
+            interface: InterfaceConfig {
+                private_key: "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=".to_string(),
+                address: "10.0.0.1/24".to_string(),
+                interface_name: "mesh0".to_string(),
+                ipc_socket_path: "/tmp/mesh.sock".to_string(),
+                auto_add_routes: true,
+                listen_port: 0,
+                reconnect_interval_ms: 5000,
+                max_reconnect_interval_ms: 60000,
+                reconnect_backoff_multiplier: 2.0,
+                max_reconnect_attempts: 0,
+            },
+            peers: vec![peer_cfg],
+        }
+    }
+
+    async fn create_session_pair() -> (Session, Session) {
+        let keypair1 = KeyPair::generate();
+        let keypair2 = KeyPair::generate();
+
+        let pub1 = keypair1.public;
+        let pub2 = keypair2.public;
+
+        let addr1 = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        let addr2 = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
+        let endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
+        let endpoint2 = QuicEndpoint::bind(addr2, keypair2, vec![pub1]).unwrap();
+
+        let server_addr = endpoint2.local_addr().unwrap();
+
+        let connect_future = async {
+            tokio::time::timeout(Duration::from_secs(5), endpoint1.connect(server_addr))
+                .await
+                .expect("connection timeout")
+        };
+
+        let accept_future = async {
+            let mut stream = pin!(endpoint2.accept());
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("accept timeout")
+                .expect("no connection")
+        };
+
+        let (conn1, conn2_result) = tokio::join!(connect_future, accept_future);
+        let conn2 = conn2_result.expect("accept failed");
+        let conn1 = conn1.expect("connect failed");
+
+        let session1 = Session::new(conn1, pub2, SharedLinkState::new());
+        let session2 = Session::new(conn2, pub1, SharedLinkState::new());
+
+        (session1, session2)
     }
 
     #[test]
@@ -941,5 +1005,59 @@ mod tests {
         let config = App::build_reconnect_config(&interface);
 
         assert_eq!(config.backoff_multiplier, 5.0);
+    }
+
+    #[tokio::test]
+    async fn test_peers_status_prefers_session_remote_endpoint() {
+        let peer_keypair = KeyPair::generate();
+        let (_, public_b64) = peer_keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003, 192.168.1.3:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string()],
+        };
+        let peer_info = App::parse_peer_config(&peer_cfg).unwrap();
+        let config = create_config_with_peer(peer_cfg);
+        let peer_manager = Arc::new(PeerManager::new());
+        peer_manager.add_peer(peer_info).unwrap();
+        let session_manager = SessionManager::new(peer_manager.clone());
+        let (session, other_session) = create_session_pair().await;
+        let observed_addr = session.remote_addr();
+
+        session.record_handshake_received();
+        session_manager.add_session(peer_keypair.public, session);
+
+        let peers = App::peers_status(&config, peer_manager.as_ref(), &session_manager);
+
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].endpoints, vec![observed_addr]);
+        assert!(peers[0].latest_handshake_age_secs.is_some());
+
+        other_session.close().await;
+    }
+
+    #[test]
+    fn test_peers_status_falls_back_to_configured_endpoints() {
+        let peer_keypair = KeyPair::generate();
+        let (_, public_b64) = peer_keypair.to_base64();
+        let peer_cfg = PeerConfig {
+            public_key: public_b64,
+            endpoint: Some("192.168.1.2:30003, 192.168.1.3:30003".to_string()),
+            virtual_ip: "10.0.0.2".to_string(),
+            allowed_ips: vec!["10.0.0.2/32".to_string()],
+        };
+        let peer_info = App::parse_peer_config(&peer_cfg).unwrap();
+        let config = create_config_with_peer(peer_cfg);
+        let peer_manager = Arc::new(PeerManager::new());
+        let expected_endpoints = peer_info.endpoints.clone();
+        peer_manager.add_peer(peer_info).unwrap();
+        let session_manager = SessionManager::new(peer_manager.clone());
+
+        let peers = App::peers_status(&config, peer_manager.as_ref(), &session_manager);
+
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].endpoints, expected_endpoints);
+        assert_eq!(peers[0].latest_handshake_age_secs, None);
     }
 }
