@@ -21,6 +21,7 @@ fn test_parse_valid_config() {
     let config = Config::parse(json).unwrap();
     assert_eq!(config.interface.private_key, "abc123");
     assert_eq!(config.interface.address, "10.0.0.1/24");
+    assert!(config.interface.auto_add_routes);
     assert_eq!(config.interface.listen_port, 9000);
     assert_eq!(config.peers.len(), 1);
     assert_eq!(config.peers[0].public_key, "peer1");
@@ -61,6 +62,7 @@ fn test_parse_ipv4_address() {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
         interface_name: "mesh0".to_string(),
+        auto_add_routes: true,
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -78,6 +80,7 @@ fn test_parse_ipv6_address() {
         private_key: "test".to_string(),
         address: "fd00::1/64".to_string(),
         interface_name: "mesh0".to_string(),
+        auto_add_routes: true,
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -153,7 +156,23 @@ fn test_default_listen_port() {
         }
     }"#;
     let config = Config::parse(json).unwrap();
+    assert!(config.interface.auto_add_routes);
     assert_eq!(config.interface.listen_port, 30003);
+}
+
+#[test]
+fn test_auto_add_routes_can_be_disabled() {
+    let json = r#"{
+        "interface": {
+            "private_key": "abc123",
+            "address": "10.0.0.1/24",
+            "auto_add_routes": false
+        }
+    }"#;
+
+    let config = Config::parse(json).unwrap();
+
+    assert!(!config.interface.auto_add_routes);
 }
 
 #[test]
@@ -162,6 +181,7 @@ fn test_address_missing_prefix() {
         private_key: "test".to_string(),
         address: "10.0.0.1".to_string(),
         interface_name: "mesh0".to_string(),
+        auto_add_routes: true,
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -179,6 +199,7 @@ fn test_address_invalid_prefix() {
         private_key: "test".to_string(),
         address: "10.0.0.1/33".to_string(),
         interface_name: "mesh0".to_string(),
+        auto_add_routes: true,
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -242,6 +263,7 @@ fn test_config_validate_zero_interval() {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
         interface_name: "mesh0".to_string(),
+        auto_add_routes: true,
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 10,
@@ -257,6 +279,7 @@ fn test_config_validate_backoff_multiplier() {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
         interface_name: "mesh0".to_string(),
+        auto_add_routes: true,
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -279,6 +302,7 @@ fn test_config_validate_interval_ordering() {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
         interface_name: "mesh0".to_string(),
+        auto_add_routes: true,
         listen_port: 30003,
         reconnect_interval_ms: 5000,
         max_reconnect_attempts: 0,
@@ -301,6 +325,7 @@ fn test_config_validate_success() {
         private_key: "test".to_string(),
         address: "10.0.0.1/24".to_string(),
         interface_name: "mesh0".to_string(),
+        auto_add_routes: true,
         listen_port: 30003,
         reconnect_interval_ms: 0,
         max_reconnect_attempts: 0,

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +8,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
 use futures_util::StreamExt;
+use ipnet::IpNet;
 use tokio::select;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +38,7 @@ pub struct App {
     keypair: KeyPair,
     gossip_handle: GossipHandle,
     cancel_token: CancellationToken,
+    system_routes: Vec<IpNet>,
 }
 
 #[derive(Clone)]
@@ -83,16 +86,21 @@ impl App {
             .context("failed to create QUIC endpoint")?;
 
         let peer_manager = Arc::new(PeerManager::new());
+        let mut parsed_peers = Vec::with_capacity(config.peers.len());
 
         for peer_cfg in &config.peers {
             if let Ok(peer_info) = Self::parse_peer_config(peer_cfg) {
-                peer_manager.add_peer(peer_info).with_context(|| {
-                    format!(
-                        "failed to add peer {} due to route conflict",
-                        peer_cfg.public_key
-                    )
-                })?;
+                parsed_peers.push((peer_cfg.public_key.clone(), peer_info));
             }
+        }
+
+        let system_routes =
+            Self::collect_system_routes(parsed_peers.iter().map(|(_, peer_info)| peer_info));
+
+        for (public_key, peer_info) in parsed_peers {
+            peer_manager.add_peer(peer_info).with_context(|| {
+                format!("failed to add peer {} due to route conflict", public_key)
+            })?;
         }
 
         let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
@@ -107,6 +115,12 @@ impl App {
 
         tokio::spawn(gossip_worker.run(gossip_rx));
 
+        let managed_system_routes = if config.interface.auto_add_routes {
+            Self::install_system_routes(&tun, &system_routes)
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             config,
             tun,
@@ -117,7 +131,80 @@ impl App {
             keypair,
             gossip_handle,
             cancel_token,
+            system_routes: managed_system_routes,
         })
+    }
+
+    fn collect_system_routes<'a>(peers: impl IntoIterator<Item = &'a PeerInfo>) -> Vec<IpNet> {
+        peers
+            .into_iter()
+            .flat_map(|peer| peer.allowed_ips.iter().copied())
+            .collect()
+    }
+
+    fn filter_installable_system_routes(
+        routes: &[IpNet],
+        existing_routes: &HashSet<IpNet>,
+    ) -> Vec<IpNet> {
+        routes
+            .iter()
+            .copied()
+            .filter(|route| !existing_routes.contains(route))
+            .collect()
+    }
+
+    fn install_system_routes(tun: &TunDevice, routes: &[IpNet]) -> Vec<IpNet> {
+        let existing_routes = match tun.existing_routes() {
+            Ok(routes) => routes,
+            Err(error) => {
+                warn!(
+                    "failed to inspect existing system routes on {}: {:#}; falling back to add attempts",
+                    tun.name(),
+                    error
+                );
+                HashSet::new()
+            }
+        };
+
+        let mut installed_routes = Vec::new();
+
+        for route in Self::filter_installable_system_routes(routes, &existing_routes) {
+            if let Err(error) = tun.add_route(route) {
+                warn!(
+                    "failed to add system route {} via {}: {:#}",
+                    route,
+                    tun.name(),
+                    error
+                );
+            } else {
+                installed_routes.push(route);
+            }
+        }
+
+        for route in routes {
+            if existing_routes.contains(route) {
+                info!(
+                    "skipping system route {} via {} because the exact prefix already exists",
+                    route,
+                    tun.name()
+                );
+            }
+        }
+
+        installed_routes
+    }
+
+    fn remove_system_routes(tun: &TunDevice, routes: &[IpNet]) {
+        for route in routes {
+            if let Err(error) = tun.remove_route(*route) {
+                warn!(
+                    "failed to remove system route {} via {}: {:#}",
+                    route,
+                    tun.name(),
+                    error
+                );
+            }
+        }
     }
 
     fn parse_peer_config(peer_cfg: &PeerConfig) -> Result<PeerInfo> {
@@ -171,6 +258,7 @@ impl App {
             gossip_handle,
             cancel_token,
             config,
+            system_routes,
         } = self;
 
         let local_virtual_ip = config.interface.parse_address()?.0;
@@ -394,6 +482,10 @@ impl App {
         cancel_token.cancelled().await;
 
         info!("shutting down...");
+
+        if config.interface.auto_add_routes {
+            Self::remove_system_routes(tun.as_ref(), &system_routes);
+        }
 
         let _ = gossip_handle.shutdown().await;
         let _ = tun_handle.await;
@@ -710,8 +802,10 @@ fn format_peer_id(peer_key: &VerifyingKey) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::pin;
+    use std::str::FromStr;
 
     use futures_util::StreamExt;
     use ipnet::IpNet;
@@ -782,6 +876,61 @@ mod tests {
             })
             .unwrap();
         peer_manager
+    }
+
+    #[test]
+    fn test_collect_system_routes_flattens_all_allowed_ips() {
+        let keypair1 = KeyPair::generate();
+        let keypair2 = KeyPair::generate();
+        let peers = vec![
+            PeerInfo {
+                public_key: keypair1.public,
+                endpoint: None,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                allowed_ips: vec![
+                    IpNet::from_str("10.0.0.2/32").unwrap(),
+                    IpNet::from_str("10.1.0.0/16").unwrap(),
+                ],
+                link_state: crate::transport::LinkState::new(),
+            },
+            PeerInfo {
+                public_key: keypair2.public,
+                endpoint: None,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+                allowed_ips: vec![IpNet::from_str("fd00::/64").unwrap()],
+                link_state: crate::transport::LinkState::new(),
+            },
+        ];
+
+        let routes = App::collect_system_routes(&peers);
+
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0], IpNet::from_str("10.0.0.2/32").unwrap());
+        assert_eq!(routes[1], IpNet::from_str("10.1.0.0/16").unwrap());
+        assert_eq!(routes[2], IpNet::from_str("fd00::/64").unwrap());
+    }
+
+    #[test]
+    fn test_filter_installable_system_routes_skips_exact_existing_prefixes() {
+        let requested = vec![
+            IpNet::from_str("10.0.0.0/24").unwrap(),
+            IpNet::from_str("10.0.1.0/24").unwrap(),
+        ];
+        let existing = HashSet::from([IpNet::from_str("10.0.0.0/24").unwrap()]);
+
+        let filtered = App::filter_installable_system_routes(&requested, &existing);
+
+        assert_eq!(filtered, vec![IpNet::from_str("10.0.1.0/24").unwrap()]);
+    }
+
+    #[test]
+    fn test_filter_installable_system_routes_keeps_broader_prefix_when_only_more_specific_exists() {
+        let requested = vec![IpNet::from_str("10.0.0.0/16").unwrap()];
+        let existing = HashSet::from([IpNet::from_str("10.0.1.0/24").unwrap()]);
+
+        let filtered = App::filter_installable_system_routes(&requested, &existing);
+
+        assert_eq!(filtered, requested);
     }
 
     #[tokio::test]

@@ -12,6 +12,10 @@ fn default_listen_port() -> u16 {
     30003
 }
 
+fn default_auto_add_routes() -> bool {
+    true
+}
+
 fn default_reconnect_interval_ms() -> u64 {
     5000
 }
@@ -38,6 +42,8 @@ pub struct InterfaceConfig {
     pub address: String,
     #[serde(default = "default_interface_name")]
     pub interface_name: String,
+    #[serde(default = "default_auto_add_routes")]
+    pub auto_add_routes: bool,
     #[serde(default = "default_listen_port")]
     pub listen_port: u16,
     #[serde(default = "default_reconnect_interval_ms")]

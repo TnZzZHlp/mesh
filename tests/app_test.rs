@@ -54,8 +54,25 @@ fn test_config_with_peers() {
         ]
     }"#;
     let config = Config::parse(json).unwrap();
+    assert!(config.interface.auto_add_routes);
     assert_eq!(config.peers.len(), 1);
     assert_eq!(config.peers[0].virtual_ip, "10.0.0.2");
+}
+
+#[test]
+fn test_config_can_disable_auto_add_routes() {
+    let json = r#"{
+        "interface": {
+            "private_key": "K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=",
+            "address": "10.0.0.1/24",
+            "auto_add_routes": false
+        },
+        "peers": []
+    }"#;
+
+    let config = Config::parse(json).unwrap();
+
+    assert!(!config.interface.auto_add_routes);
 }
 
 #[test]
