@@ -128,6 +128,14 @@ async fn test_session_manager_route_packet() {
         .expect("receive error");
 
     assert_eq!(received, packet);
+
+    let stats = session_manager.stats_snapshot();
+    assert_eq!(stats.routed_packets, 1);
+    assert_eq!(stats.routed_bytes, packet.len() as u64);
+    assert_eq!(stats.route_lookups_failed, 0);
+    assert_eq!(stats.session_lookups_failed, 0);
+    assert_eq!(stats.route_parse_failed, 0);
+    assert_eq!(stats.send_failures, 0);
 }
 
 #[tokio::test]
@@ -141,6 +149,9 @@ async fn test_session_manager_route_unknown() {
     let result = session_manager.route_and_send(packet).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("no route"));
+
+    let stats = session_manager.stats_snapshot();
+    assert_eq!(stats.route_lookups_failed, 1);
 }
 
 #[tokio::test]
@@ -159,6 +170,25 @@ async fn test_session_manager_route_no_session() {
     let result = session_manager.route_and_send(packet).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("no session"));
+
+    let stats = session_manager.stats_snapshot();
+    assert_eq!(stats.session_lookups_failed, 1);
+}
+
+#[tokio::test]
+async fn test_session_manager_route_invalid_packet_counts_parse_failure() {
+    let peer_manager = Arc::new(PeerManager::new());
+    let session_manager = SessionManager::new(peer_manager);
+
+    let err = session_manager
+        .route_and_send(Bytes::from_static(&[0x30]))
+        .await
+        .expect_err("invalid packet should fail");
+
+    assert!(err.to_string().contains("unknown IP version"));
+
+    let stats = session_manager.stats_snapshot();
+    assert_eq!(stats.route_parse_failed, 1);
 }
 
 #[tokio::test]

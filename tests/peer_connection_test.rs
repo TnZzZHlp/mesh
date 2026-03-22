@@ -75,10 +75,7 @@ async fn create_connected_endpoints() -> (
 fn create_dispatch() -> SessionDispatch {
     let (_worker, handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    SessionDispatch {
-        session_tx,
-        gossip_handle: handle,
-    }
+    SessionDispatch::channel(session_tx, handle)
 }
 
 #[tokio::test]
@@ -110,10 +107,7 @@ async fn test_peer_connection_context_clone() {
     let cancel_token = CancellationToken::new();
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    let dispatch = SessionDispatch {
-        session_tx,
-        gossip_handle,
-    };
+    let dispatch = SessionDispatch::channel(session_tx, gossip_handle);
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let quic = QuicEndpoint::bind(addr, keypair.clone(), vec![]).unwrap();
@@ -177,10 +171,7 @@ async fn test_run_peer_connection_successful_handshake() {
 
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    let dispatch = SessionDispatch {
-        session_tx,
-        gossip_handle,
-    };
+    let dispatch = SessionDispatch::channel(session_tx, gossip_handle);
 
     let handshake = HandshakeMessage {
         node_record: NodeRecord::new(&keypair_client, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
@@ -268,10 +259,7 @@ async fn test_run_peer_connection_cancel_before_connect() {
 
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    let dispatch = SessionDispatch {
-        session_tx,
-        gossip_handle,
-    };
+    let dispatch = SessionDispatch::channel(session_tx, gossip_handle);
 
     let handshake = HandshakeMessage {
         node_record: NodeRecord::new(&keypair_client, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
@@ -334,10 +322,7 @@ async fn test_run_peer_connection_cancel_during_backoff() {
 
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    let dispatch = SessionDispatch {
-        session_tx,
-        gossip_handle,
-    };
+    let dispatch = SessionDispatch::channel(session_tx, gossip_handle);
 
     let handshake = HandshakeMessage {
         node_record: NodeRecord::new(&keypair_client, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
@@ -411,10 +396,7 @@ async fn test_run_peer_connection_reconnect_after_disconnect() {
 
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    let dispatch = SessionDispatch {
-        session_tx,
-        gossip_handle,
-    };
+    let dispatch = SessionDispatch::channel(session_tx, gossip_handle);
 
     let handshake = HandshakeMessage {
         node_record: NodeRecord::new(&keypair_client, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
@@ -541,10 +523,7 @@ async fn test_reconnect_manager_reset_after_success() {
 
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    let dispatch = SessionDispatch {
-        session_tx,
-        gossip_handle,
-    };
+    let dispatch = SessionDispatch::channel(session_tx, gossip_handle);
 
     let handshake = HandshakeMessage {
         node_record: NodeRecord::new(&keypair_client, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
@@ -673,10 +652,7 @@ async fn test_session_replaced_on_reconnect() {
 
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    let dispatch = SessionDispatch {
-        session_tx,
-        gossip_handle,
-    };
+    let dispatch = SessionDispatch::channel(session_tx, gossip_handle);
 
     let handshake = HandshakeMessage {
         node_record: NodeRecord::new(&keypair_client, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
@@ -771,10 +747,7 @@ async fn test_heartbeat_loop_spawned() {
 
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    let dispatch = SessionDispatch {
-        session_tx,
-        gossip_handle,
-    };
+    let dispatch = SessionDispatch::channel(session_tx, gossip_handle);
 
     let handshake = HandshakeMessage {
         node_record: NodeRecord::new(&keypair_client, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
@@ -890,10 +863,7 @@ async fn test_local_shutdown_stops_reconnect() {
 
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, _session_rx) = mpsc::channel(8);
-    let dispatch = SessionDispatch {
-        session_tx,
-        gossip_handle,
-    };
+    let dispatch = SessionDispatch::channel(session_tx, gossip_handle);
 
     let handshake = HandshakeMessage {
         node_record: NodeRecord::new(&keypair_client, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),

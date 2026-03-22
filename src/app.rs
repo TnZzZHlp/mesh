@@ -4,13 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
 use futures_util::StreamExt;
 use ipnet::IpNet;
 use tokio::net::UnixListener;
 use tokio::select;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -328,11 +326,9 @@ impl App {
             supported_versions: vec![CURRENT_WIRE_PROTOCOL_VERSION],
         };
 
-        let (tun_tx, mut tun_rx) = mpsc::channel::<Bytes>(256);
-        let (session_tx, mut session_rx) = mpsc::channel::<Bytes>(256);
-
         let cancel_clone = cancel_token.clone();
         let tun_for_read = tun.clone();
+        let session_manager_for_read = session_manager.clone();
         let tun_handle = tokio::spawn(async move {
             let mut tun_stream = std::pin::pin!(tun_for_read.recv());
             loop {
@@ -341,8 +337,8 @@ impl App {
                     packet = tun_stream.next() => {
                         match packet {
                             Some(Ok(pkt)) => {
-                                if tun_tx.send(pkt).await.is_err() {
-                                    break;
+                                if let Err(e) = session_manager_for_read.route_and_send(pkt).await {
+                                    debug!("failed to route packet: {}", e);
                                 }
                             }
                             Some(Err(e)) => {
@@ -358,52 +354,8 @@ impl App {
         });
 
         let session_manager_clone = session_manager.clone();
-        let cancel_clone = cancel_token.clone();
-        let router_handle = tokio::spawn(async move {
-            loop {
-                select! {
-                    _ = cancel_clone.cancelled() => break,
-                    packet = tun_rx.recv() => {
-                        match packet {
-                            Some(pkt) => {
-                                if let Err(e) = session_manager_clone.route_and_send(pkt).await {
-                                    debug!("failed to route packet: {}", e);
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-        });
-
-        let tun_for_write = tun.clone();
-        let cancel_clone = cancel_token.clone();
-        let session_writer_handle = tokio::spawn(async move {
-            loop {
-                select! {
-                    _ = cancel_clone.cancelled() => break,
-                    packet = session_rx.recv() => {
-                        match packet {
-                            Some(pkt) => {
-                                if let Err(e) = tun_for_write.send(pkt).await {
-                                    error!("TUN write error: {}", e);
-                                    cancel_clone.cancel();
-                                    break;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-        });
-
-        let session_manager_clone = session_manager.clone();
-        let dispatch = SessionDispatch {
-            session_tx: session_tx.clone(),
-            gossip_handle: gossip_handle.clone(),
-        };
+        let dispatch = SessionDispatch::tun(tun.clone(), gossip_handle.clone());
+        let dispatch_for_accept = dispatch.clone();
         let cancel_clone = cancel_token.clone();
         let quic_for_accept = quic.clone();
         let peer_manager_for_accept = peer_manager.clone();
@@ -445,7 +397,7 @@ impl App {
                                         cancel_clone.clone(),
                                     );
 
-                                    let dispatch = dispatch.clone();
+                                    let dispatch_for_recv = dispatch_for_accept.clone();
                                     let cancel_inner = cancel_clone.clone();
                                     let session_for_recv = session.clone();
                                     tokio::spawn(async move {
@@ -456,7 +408,7 @@ impl App {
                                                 message = recv_stream.next() => {
                                                     match message {
                                                         Some(Ok(message)) => {
-                                                            if let Err(e) = handle_session_message(public_key, &session_for_recv, &dispatch, message).await {
+                                                            if let Err(e) = handle_session_message(public_key, &session_for_recv, &dispatch_for_recv, message).await {
                                                                 warn!("failed to handle session message: {}", e);
                                                                 break;
                                                             }
@@ -514,10 +466,7 @@ impl App {
                         quic: quic.clone(),
                         session_manager: session_manager.clone(),
                         peer_manager: peer_manager_for_connect.clone(),
-                        dispatch: SessionDispatch {
-                            session_tx: session_tx.clone(),
-                            gossip_handle: gossip_handle.clone(),
-                        },
+                        dispatch: dispatch.clone(),
                         initial_handshake: initial_handshake.clone(),
                         reconnect_manager: reconnect_manager.clone(),
                         cancel_token: cancel_token.clone(),
@@ -573,14 +522,18 @@ impl App {
 
         let _ = gossip_handle.shutdown().await;
         let _ = tun_handle.await;
-        let _ = router_handle.await;
-        let _ = session_writer_handle.await;
         let _ = quic_accept_handle.await;
         for handle in connection_handles {
             let _ = handle.await;
         }
         let _ = ipc_handle.await;
         let _ = signal_handle.await;
+
+        info!(
+            session_manager_stats = %session_manager.stats_snapshot(),
+            packet_sink_stats = %dispatch.packet_sink_stats(),
+            "data plane stats"
+        );
 
         info!("shutdown complete");
 

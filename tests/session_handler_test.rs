@@ -85,10 +85,7 @@ fn create_dispatch_with_capacity(
     let (worker, handle, command_rx) = GossipWorker::new(Duration::from_secs(30));
     let (session_tx, session_rx) = mpsc::channel(capacity);
     (
-        SessionDispatch {
-            session_tx,
-            gossip_handle: handle,
-        },
+        SessionDispatch::channel(session_tx, handle),
         session_rx,
         worker,
         command_rx,
@@ -332,7 +329,7 @@ async fn perf_baseline_handle_session_message() {
                 errors += 1;
             }
 
-            let backlog = queue_capacity - dispatch.session_tx.capacity();
+            let backlog = queue_capacity - dispatch.channel_capacity().unwrap();
             max_backlog = max_backlog.max(backlog);
         }
         let elapsed = start.elapsed();
@@ -386,6 +383,10 @@ async fn test_handle_session_message_data_forwards_to_session_tx() {
 
     let received = session_rx.try_recv().unwrap();
     assert_eq!(received, payload);
+    let stats = dispatch.packet_sink_stats();
+    assert_eq!(stats.forwarded_packets, 1);
+    assert_eq!(stats.forwarded_bytes, 4);
+    assert_eq!(stats.forward_failures, 0);
     assert!(session2.is_healthy());
     assert!(
         peer_manager
