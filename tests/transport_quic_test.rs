@@ -563,3 +563,77 @@ async fn test_concurrent_mixed() {
 
     tokio::join!(send_task, recv_task);
 }
+
+#[tokio::test]
+async fn test_concurrent_large_stream_sends() {
+    let keypair1 = KeyPair::generate();
+    let keypair2 = KeyPair::generate();
+
+    let pub1 = keypair1.public;
+    let pub2 = keypair2.public;
+
+    let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    let endpoint1 = QuicEndpoint::bind(addr1, keypair1, vec![pub2]).unwrap();
+    let endpoint2 = QuicEndpoint::bind(addr2, keypair2, vec![pub1]).unwrap();
+
+    let (conn1, conn2) = connect_pair(&endpoint1, &endpoint2).await;
+    let packet_io1 = PacketIO::new(conn1);
+    let packet_io2 = PacketIO::new(conn2);
+
+    let sender1 = packet_io1.clone();
+    let sender2 = packet_io1.clone();
+    let sender3 = packet_io1.clone();
+
+    let send_task1 = tokio::spawn(async move {
+        for i in 0..4u8 {
+            sender1
+                .send(Bytes::from(vec![i; 2_000]))
+                .await
+                .expect("send task 1 failed");
+        }
+    });
+
+    let send_task2 = tokio::spawn(async move {
+        for i in 4..8u8 {
+            sender2
+                .send(Bytes::from(vec![i; 2_000]))
+                .await
+                .expect("send task 2 failed");
+        }
+    });
+
+    let send_task3 = tokio::spawn(async move {
+        for i in 8..12u8 {
+            sender3
+                .send(Bytes::from(vec![i; 2_000]))
+                .await
+                .expect("send task 3 failed");
+        }
+    });
+
+    let recv_task = tokio::spawn(async move {
+        let mut recv_stream = pin!(packet_io2.recv());
+        let mut received_markers = Vec::new();
+
+        while received_markers.len() < 12 {
+            let packet = tokio::time::timeout(Duration::from_secs(3), recv_stream.next())
+                .await
+                .expect("receive timeout")
+                .expect("no data")
+                .expect("receive error");
+
+            assert_eq!(packet.len(), 2_000);
+            received_markers.push(packet[0]);
+        }
+
+        received_markers.sort_unstable();
+        assert_eq!(received_markers, (0..12u8).collect::<Vec<_>>());
+    });
+
+    send_task1.await.expect("send task 1 join failed");
+    send_task2.await.expect("send task 2 join failed");
+    send_task3.await.expect("send task 3 join failed");
+    recv_task.await.expect("recv task join failed");
+}

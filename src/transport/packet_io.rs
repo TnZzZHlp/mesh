@@ -1,20 +1,19 @@
-use std::sync::Arc;
-
 use anyhow::{Context, Result, bail};
 use async_stream::stream;
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::Stream;
 use quinn::{Connection, RecvStream, SendStream};
 use tokio::select;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 const DATAGRAM_THRESHOLD: usize = 768;
+const STREAM_SEND_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct PacketIO {
     connection: Connection,
-    send_stream: Arc<Mutex<Option<SendStream>>>,
+    stream_send_tx: mpsc::Sender<StreamSendRequest>,
 }
 
 struct FramedRecvStream {
@@ -23,11 +22,19 @@ struct FramedRecvStream {
     expected_len: Option<usize>,
 }
 
+struct StreamSendRequest {
+    data: Bytes,
+    result_tx: oneshot::Sender<Result<()>>,
+}
+
 impl PacketIO {
     pub fn new(connection: Connection) -> Self {
+        let (stream_send_tx, stream_send_rx) = mpsc::channel(STREAM_SEND_QUEUE_CAPACITY);
+        tokio::spawn(run_stream_writer(connection.clone(), stream_send_rx));
+
         Self {
             connection,
-            send_stream: Arc::new(Mutex::new(None)),
+            stream_send_tx,
         }
     }
 
@@ -48,37 +55,15 @@ impl PacketIO {
     }
 
     async fn send_stream(&self, data: Bytes) -> Result<()> {
-        let encoded = encode_stream_message(&data)?;
+        let (result_tx, result_rx) = oneshot::channel();
+        self.stream_send_tx
+            .send(StreamSendRequest { data, result_tx })
+            .await
+            .map_err(|_| anyhow::anyhow!("stream writer task stopped unexpectedly"))?;
 
-        for attempt in 0..2 {
-            let mut send_stream = self.send_stream.lock().await;
-
-            if send_stream.is_none() {
-                *send_stream = Some(
-                    self.connection
-                        .open_uni()
-                        .await
-                        .context("failed to open unidirectional stream")?,
-                );
-            }
-
-            let write_result = send_stream
-                .as_mut()
-                .expect("send stream should be initialized")
-                .write_chunk(encoded.clone())
-                .await;
-
-            match write_result {
-                Ok(_) => return Ok(()),
-                Err(err) if attempt == 0 => {
-                    warn!("stream write failed, reopening send stream: {}", err);
-                    *send_stream = None;
-                }
-                Err(err) => return Err(err).context("failed to write to stream"),
-            }
-        }
-
-        bail!("failed to write to stream after retry")
+        result_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("stream writer task dropped send result"))?
     }
 
     pub fn recv(&self) -> impl Stream<Item = Result<Bytes>> + '_ {
@@ -200,4 +185,52 @@ impl FramedRecvStream {
 
 async fn decode_stream_message(recv: &mut FramedRecvStream) -> Result<Option<Bytes>> {
     recv.read_message().await
+}
+
+async fn run_stream_writer(
+    connection: Connection,
+    mut stream_send_rx: mpsc::Receiver<StreamSendRequest>,
+) {
+    let mut send_stream: Option<SendStream> = None;
+
+    while let Some(request) = stream_send_rx.recv().await {
+        let result = send_stream_message(&connection, &mut send_stream, &request.data).await;
+        let _ = request.result_tx.send(result);
+    }
+}
+
+async fn send_stream_message(
+    connection: &Connection,
+    send_stream: &mut Option<SendStream>,
+    data: &Bytes,
+) -> Result<()> {
+    let encoded = encode_stream_message(data)?;
+
+    for attempt in 0..2 {
+        if send_stream.is_none() {
+            *send_stream = Some(
+                connection
+                    .open_uni()
+                    .await
+                    .context("failed to open unidirectional stream")?,
+            );
+        }
+
+        let write_result = send_stream
+            .as_mut()
+            .expect("send stream should be initialized")
+            .write_chunk(encoded.clone())
+            .await;
+
+        match write_result {
+            Ok(_) => return Ok(()),
+            Err(err) if attempt == 0 => {
+                warn!("stream write failed, reopening send stream: {}", err);
+                *send_stream = None;
+            }
+            Err(err) => return Err(err).context("failed to write to stream"),
+        }
+    }
+
+    bail!("failed to write to stream after retry")
 }
