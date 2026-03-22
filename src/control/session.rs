@@ -9,8 +9,9 @@ use ed25519_dalek::VerifyingKey;
 use futures_util::{Stream, StreamExt};
 use quinn::Connection;
 
-use crate::core::Router;
-use crate::proto::{DataMessage, HandshakeMessage, WireMessage, decode_message, encode_message};
+use crate::proto::{
+    HandshakeMessage, WireMessage, decode_message, encode_data_packet, encode_message,
+};
 use crate::transport::{LinkState, PacketIO, SharedLinkState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,15 +56,8 @@ impl Session {
     }
 
     pub async fn send(&self, data: Bytes) -> Result<()> {
-        let (src_ip, dst_ip) =
-            Router::extract_endpoints(&data).context("failed to extract packet endpoints")?;
-
-        self.send_message(WireMessage::Data(DataMessage {
-            src_ip,
-            dst_ip,
-            payload: data,
-        }))
-        .await?;
+        let encoded = encode_data_packet(data).context("failed to encode data packet")?;
+        self.packet_io.send(encoded).await?;
 
         self.link_state.quic_ok();
         Ok(())

@@ -64,9 +64,32 @@ pub enum WireMessage {
     Heartbeat,
 }
 
+pub fn encode_data_packet(packet: Bytes) -> Result<Bytes> {
+    if packet.len() > u32::MAX as usize {
+        bail!("message payload too large: {} bytes", packet.len());
+    }
+
+    let mut buffer =
+        AlignedVec::<WIRE_FRAME_ALIGNMENT>::with_capacity(WIRE_HEADER_LEN + packet.len());
+    buffer.extend_from_slice(&WIRE_MAGIC);
+    buffer.push(WIRE_VERSION);
+    buffer.push(MessageType::Data as u8);
+    buffer.push(WIRE_HEADER_LEN as u8);
+    buffer.push(0);
+    buffer.extend_from_slice(&(packet.len() as u32).to_be_bytes());
+    buffer.extend_from_slice(&[0; 4]);
+    buffer.extend_from_slice(&packet);
+
+    Ok(Bytes::from_owner(buffer))
+}
+
 pub fn encode_message(msg: &WireMessage) -> Result<Bytes> {
+    if let WireMessage::Data(data) = msg {
+        return encode_data_packet(data.payload.clone());
+    }
+
     let msg_type = match msg {
-        WireMessage::Data(_) => MessageType::Data,
+        WireMessage::Data(_) => unreachable!("data messages use dedicated framing"),
         WireMessage::Handshake(_) => MessageType::Handshake,
         WireMessage::GossipDigest(_) => MessageType::GossipDigest,
         WireMessage::GossipPull(_) => MessageType::GossipPull,
@@ -138,7 +161,22 @@ fn decode_v2_message(data: &[u8]) -> Result<WireMessage> {
     }
 
     let payload = &data[header_len..];
+
+    if msg_type == MessageType::Data {
+        return decode_data_frame(payload);
+    }
+
     decode_payload(msg_type, payload)
+}
+
+fn decode_data_frame(payload: &[u8]) -> Result<WireMessage> {
+    let (src_ip, dst_ip) = extract_data_endpoints(payload)?;
+
+    Ok(WireMessage::Data(DataMessage {
+        src_ip,
+        dst_ip,
+        payload: Bytes::copy_from_slice(payload),
+    }))
 }
 
 fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<WireMessage> {
@@ -190,4 +228,44 @@ fn decode_archived_message(
 
 fn is_aligned(ptr: *const u8, alignment: usize) -> bool {
     (ptr as usize).is_multiple_of(alignment)
+}
+
+fn extract_data_endpoints(packet: &[u8]) -> Result<(IpAddr, IpAddr)> {
+    if packet.is_empty() {
+        bail!("packet is empty");
+    }
+
+    match packet[0] >> 4 {
+        4 => {
+            if packet.len() < 20 {
+                bail!("IPv4 packet too short: {} bytes", packet.len());
+            }
+
+            let src = IpAddr::from(
+                <[u8; 4]>::try_from(&packet[12..16]).context("failed to extract IPv4 source")?,
+            );
+            let dst = IpAddr::from(
+                <[u8; 4]>::try_from(&packet[16..20])
+                    .context("failed to extract IPv4 destination")?,
+            );
+
+            Ok((src, dst))
+        }
+        6 => {
+            if packet.len() < 40 {
+                bail!("IPv6 packet too short: {} bytes", packet.len());
+            }
+
+            let src = IpAddr::from(
+                <[u8; 16]>::try_from(&packet[8..24]).context("failed to extract IPv6 source")?,
+            );
+            let dst = IpAddr::from(
+                <[u8; 16]>::try_from(&packet[24..40])
+                    .context("failed to extract IPv6 destination")?,
+            );
+
+            Ok((src, dst))
+        }
+        version => bail!("unknown IP version: {}", version),
+    }
 }

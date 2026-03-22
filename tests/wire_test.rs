@@ -2,17 +2,35 @@ use bytes::Bytes;
 use mesh::KeyPair;
 use mesh::proto::{
     DataMessage, GossipDigest, GossipPull, GossipPush, HandshakeMessage, MessageType, NodeRecord,
-    WireMessage, decode_message, encode_message,
+    WireMessage, decode_message, encode_data_packet, encode_message,
 };
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const WIRE_HEADER_LEN: usize = 16;
+
+fn create_ipv4_packet(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, payload_len: usize) -> Bytes {
+    let mut packet = vec![0u8; 20 + payload_len];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&((20 + payload_len) as u16).to_be_bytes());
+    packet[12..16].copy_from_slice(&src_ip.octets());
+    packet[16..20].copy_from_slice(&dst_ip.octets());
+    Bytes::from(packet)
+}
+
+fn create_ipv6_packet(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, payload_len: usize) -> Bytes {
+    let mut packet = vec![0u8; 40 + payload_len];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    packet[8..24].copy_from_slice(&src_ip.octets());
+    packet[24..40].copy_from_slice(&dst_ip.octets());
+    Bytes::from(packet)
+}
 
 #[test]
 fn test_encode_decode_data_message() {
     let src_ip: IpAddr = "10.0.0.1".parse().unwrap();
     let dst_ip: IpAddr = "10.0.0.2".parse().unwrap();
-    let payload = Bytes::from(&b"hello world"[..]);
+    let payload = create_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 11);
 
     let msg = WireMessage::Data(DataMessage {
         src_ip,
@@ -91,7 +109,7 @@ fn test_wire_message_roundtrip() {
         WireMessage::Data(DataMessage {
             src_ip,
             dst_ip,
-            payload: Bytes::from_static(b"roundtrip"),
+            payload: create_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 9),
         }),
         WireMessage::Handshake(HandshakeMessage {
             node_record,
@@ -119,7 +137,7 @@ fn test_message_type_discrimination() {
     let data_msg = WireMessage::Data(DataMessage {
         src_ip: "10.0.0.1".parse().unwrap(),
         dst_ip: "10.0.0.2".parse().unwrap(),
-        payload: Bytes::from(&b"test"[..]),
+        payload: create_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 4),
     });
     let encoded = encode_message(&data_msg).unwrap();
     assert_eq!(&encoded[..4], b"MSH2");
@@ -137,6 +155,34 @@ fn test_message_type_discrimination() {
     let heartbeat_msg = WireMessage::Heartbeat;
     let encoded = encode_message(&heartbeat_msg).unwrap();
     assert_eq!(encoded[5], MessageType::Heartbeat as u8);
+}
+
+#[test]
+fn test_encode_data_packet_preserves_raw_payload() {
+    let packet = create_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 8);
+
+    let encoded = encode_data_packet(packet.clone()).unwrap();
+
+    assert_eq!(encoded[5], MessageType::Data as u8);
+    assert_eq!(&encoded[WIRE_HEADER_LEN..], packet.as_ref());
+}
+
+#[test]
+fn test_encode_decode_ipv6_data_message() {
+    let src_ip = Ipv6Addr::LOCALHOST;
+    let dst_ip = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+    let payload = create_ipv6_packet(src_ip, dst_ip, 12);
+
+    let msg = WireMessage::Data(DataMessage {
+        src_ip: IpAddr::V6(src_ip),
+        dst_ip: IpAddr::V6(dst_ip),
+        payload: payload.clone(),
+    });
+
+    let encoded = encode_message(&msg).unwrap();
+    let decoded = decode_message(&encoded).unwrap();
+
+    assert_eq!(decoded, msg);
 }
 
 #[test]
@@ -166,7 +212,7 @@ fn test_decode_truncated_message() {
     let data_msg = WireMessage::Data(DataMessage {
         src_ip: "10.0.0.1".parse().unwrap(),
         dst_ip: "10.0.0.2".parse().unwrap(),
-        payload: Bytes::from(&b"test"[..]),
+        payload: create_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 4),
     });
     let encoded = encode_message(&data_msg).unwrap();
 
@@ -180,7 +226,7 @@ fn test_decode_unaligned_access() {
     let message = WireMessage::Data(DataMessage {
         src_ip: "10.0.0.1".parse().unwrap(),
         dst_ip: "10.0.0.2".parse().unwrap(),
-        payload: Bytes::from_static(b"unaligned"),
+        payload: create_ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), 9),
     });
     let encoded = encode_message(&message).unwrap();
 
