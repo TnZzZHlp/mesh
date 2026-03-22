@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
@@ -5,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use bytes::Bytes;
+use anyhow::{Context, Result};
+use bytes::{Bytes, BytesMut};
 use ed25519_dalek::SigningKey;
 use futures_util::StreamExt;
 use ipnet::IpNet;
@@ -14,6 +15,8 @@ use mesh::control::{PeerInfo, PeerManager};
 use mesh::crypto::KeyPair;
 use mesh::proto::{DigestEntry, GossipDigest, diff_digests};
 use mesh::transport::{PacketIO, QuicEndpoint};
+use quinn::{Connection, SendStream};
+use tokio::sync::Mutex;
 
 fn deterministic_keypair(index: u32) -> KeyPair {
     let mut bytes = [0u8; 32];
@@ -85,7 +88,26 @@ fn print_perf_baseline(
     );
 }
 
+fn print_perf_comparison(name: &str, scale: &str, legacy: Duration, current: Duration) {
+    let legacy_ms = legacy.as_secs_f64() * 1000.0;
+    let current_ms = current.as_secs_f64() * 1000.0;
+    let speedup = if current_ms == 0.0 {
+        0.0
+    } else {
+        legacy_ms / current_ms
+    };
+
+    println!(
+        "PERF_COMPARISON name={name} scale={scale} legacy_elapsed_ms={legacy_ms:.2} current_elapsed_ms={current_ms:.2} speedup={speedup:.2}"
+    );
+}
+
 async fn create_packet_io_pair() -> Result<(PacketIO, PacketIO)> {
+    let (conn1, conn2) = create_connection_pair().await?;
+    Ok((PacketIO::new(conn1), PacketIO::new(conn2)))
+}
+
+async fn create_connection_pair() -> Result<(Connection, Connection)> {
     let keypair1 = deterministic_keypair(200_001);
     let keypair2 = deterministic_keypair(200_002);
 
@@ -117,7 +139,197 @@ async fn create_packet_io_pair() -> Result<(PacketIO, PacketIO)> {
     let conn1 = conn1?;
     let conn2 = conn2_result?;
 
-    Ok((PacketIO::new(conn1), PacketIO::new(conn2)))
+    Ok((conn1, conn2))
+}
+
+#[derive(Clone)]
+struct LegacyMutexPacketIo {
+    connection: Connection,
+    send_stream: Arc<Mutex<Option<SendStream>>>,
+}
+
+impl LegacyMutexPacketIo {
+    fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            send_stream: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn send(&self, data: Bytes) -> Result<()> {
+        let encoded = encode_legacy_stream_message(&data)?;
+
+        for attempt in 0..2 {
+            let mut send_stream = self.send_stream.lock().await;
+
+            if send_stream.is_none() {
+                *send_stream = Some(
+                    self.connection
+                        .open_uni()
+                        .await
+                        .context("failed to open unidirectional stream")?,
+                );
+            }
+
+            let write_result = send_stream
+                .as_mut()
+                .expect("send stream should be initialized")
+                .write_chunk(encoded.clone())
+                .await;
+
+            match write_result {
+                Ok(_) => return Ok(()),
+                Err(err) if attempt == 0 => {
+                    *send_stream = None;
+                    black_box(err);
+                }
+                Err(err) => return Err(err).context("failed to write to legacy stream"),
+            }
+        }
+
+        anyhow::bail!("failed to write to legacy stream after retry")
+    }
+}
+
+fn encode_legacy_stream_message(data: &Bytes) -> Result<Bytes> {
+    if data.len() > u32::MAX as usize {
+        anyhow::bail!("message too large: {} bytes", data.len());
+    }
+
+    let len = data.len() as u32;
+    let mut buf = BytesMut::with_capacity(4 + data.len());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(data);
+
+    Ok(buf.freeze())
+}
+
+fn update_max_in_flight(max_in_flight: &AtomicUsize, sent: usize, received: usize) {
+    let backlog = sent.saturating_sub(received);
+    let mut current = max_in_flight.load(Ordering::Relaxed);
+    while backlog > current {
+        match max_in_flight.compare_exchange_weak(
+            current,
+            backlog,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+async fn receive_packets(
+    packet_io_rx: PacketIO,
+    packet_count: usize,
+    received_packets: Arc<AtomicUsize>,
+) -> Result<usize> {
+    let mut recv_stream = pin!(packet_io_rx.recv());
+    let mut received = 0usize;
+
+    while received < packet_count {
+        let packet = tokio::time::timeout(Duration::from_secs(5), recv_stream.next())
+            .await
+            .context("receive timeout")?
+            .context("missing packet")??;
+        black_box(packet.len());
+        received += 1;
+        received_packets.store(received, Ordering::Relaxed);
+    }
+
+    Ok(received)
+}
+
+async fn run_concurrent_large_send_benchmark<F, Fut>(
+    name: &str,
+    scale: &str,
+    send_fn: F,
+    packet_io_rx: PacketIO,
+    concurrent_senders: usize,
+    packets_per_sender: usize,
+    payload_size: usize,
+) -> Result<Duration>
+where
+    F: Fn(Bytes) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    let total_packets = concurrent_senders * packets_per_sender;
+    let total_bytes = total_packets * payload_size;
+    let sent_packets = Arc::new(AtomicUsize::new(0));
+    let received_packets = Arc::new(AtomicUsize::new(0));
+    let receive_errors = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let recv_task = {
+        let received_packets = Arc::clone(&received_packets);
+        let receive_errors = Arc::clone(&receive_errors);
+        tokio::spawn(async move {
+            match receive_packets(packet_io_rx, total_packets, received_packets).await {
+                Ok(received) => received,
+                Err(_) => {
+                    receive_errors.fetch_add(1, Ordering::Relaxed);
+                    0
+                }
+            }
+        })
+    };
+
+    let start = Instant::now();
+    let mut send_handles = Vec::with_capacity(concurrent_senders);
+
+    for sender_idx in 0..concurrent_senders {
+        let send_fn = send_fn.clone();
+        let sent_packets = Arc::clone(&sent_packets);
+        let received_packets = Arc::clone(&received_packets);
+        let max_in_flight = Arc::clone(&max_in_flight);
+
+        send_handles.push(tokio::spawn(async move {
+            let mut send_errors = 0usize;
+
+            for packet_idx in 0..packets_per_sender {
+                let marker = ((sender_idx * packets_per_sender + packet_idx) % 251) as u8;
+                let payload = Bytes::from(vec![marker; payload_size]);
+                match send_fn(payload).await {
+                    Ok(()) => {
+                        let sent = sent_packets.fetch_add(1, Ordering::Relaxed) + 1;
+                        let received = received_packets.load(Ordering::Relaxed);
+                        update_max_in_flight(&max_in_flight, sent, received);
+                    }
+                    Err(_) => {
+                        send_errors += 1;
+                    }
+                }
+            }
+
+            send_errors
+        }));
+    }
+
+    let mut send_errors = 0usize;
+    for handle in send_handles {
+        send_errors += handle.await.expect("sender task failed");
+    }
+    let elapsed = start.elapsed();
+
+    let received = recv_task.await.expect("receiver task failed");
+    let errors = send_errors + receive_errors.load(Ordering::Relaxed);
+
+    print_perf_baseline(
+        name,
+        scale,
+        total_packets,
+        total_bytes,
+        elapsed,
+        max_in_flight.load(Ordering::Relaxed),
+        errors,
+    );
+
+    assert_eq!(send_errors, 0);
+    assert_eq!(errors, 0);
+    assert_eq!(received, total_packets);
+
+    Ok(elapsed)
 }
 
 #[test]
@@ -269,6 +481,60 @@ async fn perf_baseline_packet_io_send() -> Result<()> {
     assert_eq!(send_errors, 0);
     assert_eq!(receive_errors.load(Ordering::Relaxed), 0);
     assert_eq!(received, PACKET_COUNT);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "performance baseline"]
+async fn perf_baseline_packet_io_stream_send_compare() -> Result<()> {
+    const PACKETS_PER_SENDER: usize = 512;
+    const PAYLOAD_SIZE: usize = 2_000;
+
+    for &concurrent_senders in &[1usize, 4usize, 8usize] {
+        let scale = format!(
+            "senders={concurrent_senders},packets_per_sender={PACKETS_PER_SENDER},payload={PAYLOAD_SIZE}"
+        );
+
+        let (legacy_tx_conn, legacy_rx_conn) = create_connection_pair().await?;
+        let legacy_tx = LegacyMutexPacketIo::new(legacy_tx_conn);
+        let legacy_rx = PacketIO::new(legacy_rx_conn);
+        let legacy_elapsed = run_concurrent_large_send_benchmark(
+            "packet_io_stream_send_legacy",
+            &scale,
+            move |payload| {
+                let legacy_tx = legacy_tx.clone();
+                async move { legacy_tx.send(payload).await }
+            },
+            legacy_rx,
+            concurrent_senders,
+            PACKETS_PER_SENDER,
+            PAYLOAD_SIZE,
+        )
+        .await?;
+
+        let (current_tx, current_rx) = create_packet_io_pair().await?;
+        let current_elapsed = run_concurrent_large_send_benchmark(
+            "packet_io_stream_send_writer_actor",
+            &scale,
+            move |payload| {
+                let current_tx = current_tx.clone();
+                async move { current_tx.send(payload).await }
+            },
+            current_rx,
+            concurrent_senders,
+            PACKETS_PER_SENDER,
+            PAYLOAD_SIZE,
+        )
+        .await?;
+
+        print_perf_comparison(
+            "packet_io_stream_send_compare",
+            &scale,
+            legacy_elapsed,
+            current_elapsed,
+        );
+    }
 
     Ok(())
 }
