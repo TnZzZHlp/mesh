@@ -15,13 +15,14 @@ pub struct PeerInfo {
     pub public_key: VerifyingKey,
     pub endpoints: Vec<SocketAddr>,
     pub virtual_ip: IpAddr,
-    pub allowed_ips: Vec<IpNet>,
+    pub routes: Vec<IpNet>,
     pub link_state: SharedLinkState,
 }
 
 pub struct PeerManager {
     peers: DashMap<VerifyingKey, PeerInfo>,
     routes: DashMap<IpNet, VerifyingKey>,
+    virtual_ip_index: DashMap<IpAddr, VerifyingKey>,
     route_index: ArcSwap<IpRTrieMap<Option<VerifyingKey>>>,
     route_update_lock: Mutex<()>,
 }
@@ -31,6 +32,7 @@ impl PeerManager {
         Self {
             peers: DashMap::new(),
             routes: DashMap::new(),
+            virtual_ip_index: DashMap::new(),
             route_index: ArcSwap::from_pointee(Self::new_route_index()),
             route_update_lock: Mutex::new(()),
         }
@@ -50,9 +52,9 @@ impl PeerManager {
             .lock()
             .expect("route update lock poisoned");
         let public_key = info.public_key;
-        let allowed_ips = info.allowed_ips.clone();
+        let routes = info.routes.clone();
 
-        for network in &allowed_ips {
+        for network in &routes {
             if let Some(existing_key) = self.routes.get(network)
                 && *existing_key != public_key
             {
@@ -63,16 +65,17 @@ impl PeerManager {
             }
         }
 
-        for network in allowed_ips {
+        for network in routes {
             self.routes.insert(network, public_key);
         }
 
         let mut route_index = (*self.route_index.load_full()).clone();
-        for network in &info.allowed_ips {
+        for network in &info.routes {
             route_index.insert(*network, Some(public_key));
         }
         self.publish_updated_route_index(route_index);
 
+        self.virtual_ip_index.insert(info.virtual_ip, public_key);
         self.peers.insert(public_key, info);
 
         Ok(())
@@ -84,8 +87,10 @@ impl PeerManager {
             .lock()
             .expect("route update lock poisoned");
         if let Some((_, info)) = self.peers.remove(public_key) {
+            self.virtual_ip_index.remove(&info.virtual_ip);
+
             let networks_to_remove: Vec<IpNet> = info
-                .allowed_ips
+                .routes
                 .iter()
                 .filter(|network| {
                     self.routes
@@ -117,6 +122,10 @@ impl PeerManager {
     }
 
     pub fn lookup_route(&self, dst_ip: IpAddr) -> Option<VerifyingKey> {
+        if let Some(public_key) = self.virtual_ip_index.get(&dst_ip) {
+            return Some(*public_key);
+        }
+
         let route_index = self.route_index.load();
         let lookup_key = match dst_ip {
             IpAddr::V4(addr) => IpNet::from(addr_to_host_v4(addr)),

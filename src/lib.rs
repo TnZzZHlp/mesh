@@ -7,6 +7,7 @@ pub mod ipc;
 pub mod peer_connection;
 pub mod proto;
 pub mod route;
+pub mod route_table;
 pub mod session_handler;
 pub mod transport;
 pub mod tun;

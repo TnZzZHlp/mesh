@@ -97,8 +97,8 @@ fn print_peers_response(response: &PeersResponse) {
             println!("  endpoints: {}", endpoints);
         }
 
-        if !peer.allowed_ips.is_empty() {
-            println!("  allowed ips: {}", peer.allowed_ips.join(", "));
+        if !peer.routes.is_empty() {
+            println!("  routes: {}", peer.routes.join(", "));
         }
 
         if let Some(age_secs) = peer.latest_handshake_age_secs {

@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use mesh::control::{
     GossipWorker, PeerInfo, PeerManager, ReconnectConfig, ReconnectManager, SessionManager,
 };
+use mesh::core::Router;
 use mesh::crypto::KeyPair;
 use mesh::peer_connection::{PeerConnectionContext, extract_peer_key, run_peer_connection};
 use mesh::proto::{CURRENT_WIRE_PROTOCOL_VERSION, HandshakeMessage, NodeRecord, WireMessage};
@@ -23,7 +24,7 @@ fn create_test_peer_info(keypair: &KeyPair, virtual_ip: IpAddr) -> PeerInfo {
         public_key: keypair.public,
         endpoints: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30003)],
         virtual_ip,
-        allowed_ips: vec![IpNet::from_str(&format!("{}/32", virtual_ip)).unwrap()],
+        routes: vec![IpNet::from_str(&format!("{}/32", virtual_ip)).unwrap()],
         link_state: SharedLinkState::new(),
     }
 }
@@ -102,7 +103,7 @@ async fn test_extract_peer_key_from_server_connection() {
 async fn test_peer_connection_context_clone() {
     let keypair = KeyPair::generate();
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(peer_manager.clone(), "10.0.0.1".parse().unwrap()))));
     let reconnect_manager = Arc::new(ReconnectManager::new(ReconnectConfig::default()));
     let cancel_token = CancellationToken::new();
     let (_worker, gossip_handle, _rx) = GossipWorker::new(Duration::from_secs(30));
@@ -147,7 +148,7 @@ async fn test_run_peer_connection_successful_handshake() {
         ))
         .unwrap();
 
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(peer_manager.clone(), "10.0.0.1".parse().unwrap()))));
     let reconnect_manager = Arc::new(ReconnectManager::new(ReconnectConfig::default()));
     let cancel_token = CancellationToken::new();
 
@@ -245,7 +246,7 @@ async fn test_run_peer_connection_cancel_before_connect() {
         ))
         .unwrap();
 
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(peer_manager.clone(), "10.0.0.1".parse().unwrap()))));
     let reconnect_manager = Arc::new(ReconnectManager::new(ReconnectConfig::default()));
     let cancel_token = CancellationToken::new();
 
@@ -301,7 +302,7 @@ async fn test_run_peer_connection_cancel_during_backoff() {
         ))
         .unwrap();
 
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(peer_manager.clone(), "10.0.0.1".parse().unwrap()))));
     let reconnect_config = ReconnectConfig {
         initial_interval: Duration::from_secs(100),
         max_interval: Duration::from_secs(200),
@@ -366,7 +367,7 @@ async fn test_run_peer_connection_reconnect_after_disconnect() {
         ))
         .unwrap();
 
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(peer_manager.clone(), "10.0.0.1".parse().unwrap()))));
     let reconnect_config = ReconnectConfig {
         initial_interval: Duration::from_millis(50),
         max_interval: Duration::from_millis(200),
@@ -493,7 +494,7 @@ async fn test_reconnect_manager_reset_after_success() {
         ))
         .unwrap();
 
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(peer_manager.clone(), "10.0.0.1".parse().unwrap()))));
     let reconnect_config = ReconnectConfig {
         initial_interval: Duration::from_millis(50),
         max_interval: Duration::from_millis(100),
@@ -622,7 +623,7 @@ async fn test_session_replaced_on_reconnect() {
         ))
         .unwrap();
 
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(peer_manager.clone(), "10.0.0.1".parse().unwrap()))));
     let reconnect_config = ReconnectConfig {
         initial_interval: Duration::from_millis(50),
         max_interval: Duration::from_millis(100),
@@ -723,7 +724,7 @@ async fn test_heartbeat_loop_spawned() {
         ))
         .unwrap();
 
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(peer_manager.clone(), "10.0.0.1".parse().unwrap()))));
     let reconnect_manager = Arc::new(ReconnectManager::new(ReconnectConfig::default()));
     let cancel_token = CancellationToken::new();
 
@@ -833,7 +834,7 @@ async fn test_local_shutdown_stops_reconnect() {
         ))
         .unwrap();
 
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(peer_manager.clone(), "10.0.0.1".parse().unwrap()))));
     let reconnect_config = ReconnectConfig {
         initial_interval: Duration::from_millis(10),
         max_interval: Duration::from_millis(50),

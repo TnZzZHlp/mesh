@@ -68,7 +68,7 @@ pub struct PeerConfig {
     #[serde(default)]
     pub endpoint: Option<String>,
     pub virtual_ip: String,
-    pub allowed_ips: Vec<String>,
+    pub routes: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,12 +140,10 @@ impl InterfaceConfig {
 }
 
 impl PeerConfig {
-    pub fn parse_allowed_ips(&self) -> Result<Vec<IpNet>> {
-        self.allowed_ips
+    pub fn parse_routes(&self) -> Result<Vec<IpNet>> {
+        self.routes
             .iter()
-            .map(|s| {
-                IpNet::from_str(s).with_context(|| format!("invalid allowed_ips entry: '{}'", s))
-            })
+            .map(|s| IpNet::from_str(s).with_context(|| format!("invalid routes entry: '{}'", s)))
             .collect()
     }
 }

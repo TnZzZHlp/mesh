@@ -9,7 +9,7 @@ use crate::tun::TunDevice;
 pub fn collect_system_routes<'a>(peers: impl IntoIterator<Item = &'a PeerInfo>) -> Vec<IpNet> {
     peers
         .into_iter()
-        .flat_map(|peer| peer.allowed_ips.iter().copied())
+        .flat_map(|peer| peer.routes.iter().copied())
         .collect()
 }
 

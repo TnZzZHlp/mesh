@@ -82,7 +82,7 @@ fn test_router_route_found() {
         public_key,
         endpoints: vec![SocketAddr::from(([127, 0, 0, 1], 30003))],
         virtual_ip: peer_ip,
-        allowed_ips: vec![allowed_ip],
+        routes: vec![allowed_ip],
         link_state: mesh::transport::SharedLinkState::new(),
     };
 

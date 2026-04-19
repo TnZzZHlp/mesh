@@ -41,7 +41,7 @@ pub struct App {
     listen_port: u16,
     peer_manager: Arc<PeerManager>,
     session_manager: Arc<SessionManager>,
-    router: Router,
+    router: Arc<Router>,
     keypair: KeyPair,
     gossip_handle: GossipHandle,
     cancel_token: CancellationToken,
@@ -117,10 +117,9 @@ impl App {
             })?;
         }
 
-        let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
-
         let virtual_ip = config.interface.parse_address()?.0;
-        let router = Router::new(peer_manager.clone(), virtual_ip);
+        let router = Arc::new(Router::new(peer_manager.clone(), virtual_ip));
+        let session_manager = Arc::new(SessionManager::new(router.clone()));
 
         let (gossip_worker, gossip_handle, gossip_rx) =
             GossipWorker::new(std::time::Duration::from_secs(30));
@@ -162,15 +161,13 @@ impl App {
             .parse()
             .with_context(|| format!("failed to parse virtual_ip: {}", peer_cfg.virtual_ip))?;
 
-        let allowed_ips = peer_cfg
-            .parse_allowed_ips()
-            .context("failed to parse allowed_ips")?;
+        let routes = peer_cfg.parse_routes().context("failed to parse routes")?;
 
         Ok(PeerInfo {
             public_key,
             endpoints,
             virtual_ip,
-            allowed_ips,
+            routes,
             link_state: SharedLinkState::new(),
         })
     }
@@ -217,11 +214,7 @@ impl App {
                 Some(PeerStatus {
                     public_key: peer_cfg.public_key.clone(),
                     endpoints,
-                    allowed_ips: peer_info
-                        .allowed_ips
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
+                    routes: peer_info.routes.iter().map(ToString::to_string).collect(),
                     latest_handshake_age_secs,
                 })
             })
@@ -562,7 +555,7 @@ mod tests {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string(), "192.168.0.0/16".to_string()],
+            routes: vec!["10.0.0.2/32".to_string(), "192.168.0.0/16".to_string()],
         }
     }
 
@@ -678,7 +671,7 @@ mod tests {
         let peer_info = result.unwrap();
         assert_eq!(peer_info.endpoints.len(), 1);
         assert_eq!(peer_info.virtual_ip.to_string(), "10.0.0.2");
-        assert_eq!(peer_info.allowed_ips.len(), 2);
+        assert_eq!(peer_info.routes.len(), 2);
     }
 
     #[test]
@@ -689,7 +682,7 @@ mod tests {
             public_key: public_b64,
             endpoint: None,
             virtual_ip: "10.0.0.3".to_string(),
-            allowed_ips: vec!["10.0.0.3/32".to_string()],
+            routes: vec!["10.0.0.3/32".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
@@ -705,7 +698,7 @@ mod tests {
             public_key: "invalid_base64_key".to_string(),
             endpoint: Some("192.168.1.2:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string()],
+            routes: vec!["10.0.0.2/32".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
@@ -724,7 +717,7 @@ mod tests {
             public_key: public_b64,
             endpoint: Some("invalid_endpoint".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string()],
+            routes: vec!["10.0.0.2/32".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
@@ -743,7 +736,7 @@ mod tests {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003".to_string()),
             virtual_ip: "invalid_ip".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string()],
+            routes: vec!["10.0.0.2/32".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
@@ -755,21 +748,21 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_peer_config_invalid_allowed_ips() {
+    fn test_parse_peer_config_invalid_routes() {
         let keypair = KeyPair::generate();
         let (_, public_b64) = keypair.to_base64();
         let peer_cfg = PeerConfig {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["invalid_cidr".to_string()],
+            routes: vec!["invalid_cidr".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
 
         assert!(result.is_err());
         if let Err(e) = result {
-            assert!(e.to_string().contains("failed to parse allowed_ips"));
+            assert!(e.to_string().contains("failed to parse routes"));
         }
     }
 
@@ -781,7 +774,7 @@ mod tests {
             public_key: public_b64,
             endpoint: Some("[::1]:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string()],
+            routes: vec!["10.0.0.2/32".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
@@ -801,7 +794,7 @@ mod tests {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003, [::1]:30004".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string()],
+            routes: vec!["10.0.0.2/32".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
@@ -828,7 +821,7 @@ mod tests {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003".to_string()),
             virtual_ip: "fd00::1".to_string(),
-            allowed_ips: vec!["fd00::1/128".to_string()],
+            routes: vec!["fd00::1/128".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
@@ -839,14 +832,14 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_peer_config_multiple_allowed_ips() {
+    fn test_parse_peer_config_multiple_routes() {
         let keypair = KeyPair::generate();
         let (_, public_b64) = keypair.to_base64();
         let peer_cfg = PeerConfig {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec![
+            routes: vec![
                 "10.0.0.0/24".to_string(),
                 "192.168.0.0/16".to_string(),
                 "172.16.0.0/12".to_string(),
@@ -857,25 +850,25 @@ mod tests {
 
         assert!(result.is_ok());
         let peer_info = result.unwrap();
-        assert_eq!(peer_info.allowed_ips.len(), 3);
+        assert_eq!(peer_info.routes.len(), 3);
     }
 
     #[test]
-    fn test_parse_peer_config_empty_allowed_ips() {
+    fn test_parse_peer_config_empty_routes() {
         let keypair = KeyPair::generate();
         let (_, public_b64) = keypair.to_base64();
         let peer_cfg = PeerConfig {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec![],
+            routes: vec![],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
 
         assert!(result.is_ok());
         let peer_info = result.unwrap();
-        assert!(peer_info.allowed_ips.is_empty());
+        assert!(peer_info.routes.is_empty());
     }
 
     #[test]
@@ -885,7 +878,7 @@ mod tests {
             public_key: short_key,
             endpoint: Some("192.168.1.2:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string()],
+            routes: vec!["10.0.0.2/32".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
@@ -913,7 +906,7 @@ mod tests {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string()],
+            routes: vec!["10.0.0.2/32".to_string()],
         };
 
         let result = App::parse_peer_config(&peer_cfg);
@@ -968,13 +961,16 @@ mod tests {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003, 192.168.1.3:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string()],
+            routes: vec!["10.0.0.2/32".to_string()],
         };
         let peer_info = App::parse_peer_config(&peer_cfg).unwrap();
         let config = create_config_with_peer(peer_cfg);
         let peer_manager = Arc::new(PeerManager::new());
         peer_manager.add_peer(peer_info).unwrap();
-        let session_manager = SessionManager::new(peer_manager.clone());
+        let session_manager = SessionManager::new(Arc::new(Router::new(
+            peer_manager.clone(),
+            "10.0.0.2".parse().unwrap(),
+        )));
         let (session, other_session) = create_session_pair().await;
         let observed_addr = session.remote_addr();
 
@@ -998,14 +994,17 @@ mod tests {
             public_key: public_b64,
             endpoint: Some("192.168.1.2:30003, 192.168.1.3:30003".to_string()),
             virtual_ip: "10.0.0.2".to_string(),
-            allowed_ips: vec!["10.0.0.2/32".to_string()],
+            routes: vec!["10.0.0.2/32".to_string()],
         };
         let peer_info = App::parse_peer_config(&peer_cfg).unwrap();
         let config = create_config_with_peer(peer_cfg);
         let peer_manager = Arc::new(PeerManager::new());
         let expected_endpoints = peer_info.endpoints.clone();
         peer_manager.add_peer(peer_info).unwrap();
-        let session_manager = SessionManager::new(peer_manager.clone());
+        let session_manager = SessionManager::new(Arc::new(Router::new(
+            peer_manager.clone(),
+            "10.0.0.2".parse().unwrap(),
+        )));
 
         let peers = App::peers_status(&config, peer_manager.as_ref(), &session_manager);
 

@@ -49,7 +49,7 @@ fn test_config_with_peers() {
                 "public_key": "test_public_key_base64_encoded_32_bytes==",
                 "endpoint": "192.168.1.2:30003",
                 "virtual_ip": "10.0.0.2",
-                "allowed_ips": ["10.0.0.2/32"]
+                "routes": ["10.0.0.2/32"]
             }
         ]
     }"#;
@@ -87,7 +87,7 @@ fn test_config_virtual_ip_required() {
             {
                 "public_key": "test_public_key_base64_encoded_32_bytes==",
                 "endpoint": "192.168.1.2:30003",
-                "allowed_ips": ["10.0.0.2/32"]
+                "routes": ["10.0.0.2/32"]
             }
         ]
     }"#;

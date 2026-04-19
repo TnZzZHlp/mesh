@@ -24,7 +24,7 @@ pub struct InterfaceStatus {
 pub struct PeerStatus {
     pub public_key: String,
     pub endpoints: Vec<SocketAddr>,
-    pub allowed_ips: Vec<String>,
+    pub routes: Vec<String>,
     pub latest_handshake_age_secs: Option<u64>,
 }
 

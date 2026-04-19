@@ -7,7 +7,6 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use ed25519_dalek::VerifyingKey;
 
-use super::PeerManager;
 use crate::control::Session;
 use crate::core::Router;
 
@@ -61,15 +60,15 @@ impl SessionManagerStats {
 
 pub struct SessionManager {
     sessions: DashMap<VerifyingKey, Session>,
-    peer_manager: Arc<PeerManager>,
+    router: Arc<Router>,
     stats: SessionManagerStats,
 }
 
 impl SessionManager {
-    pub fn new(peer_manager: Arc<PeerManager>) -> Self {
+    pub fn new(router: Arc<Router>) -> Self {
         Self {
             sessions: DashMap::new(),
-            peer_manager,
+            router,
             stats: SessionManagerStats::default(),
         }
     }
@@ -121,7 +120,7 @@ impl SessionManager {
             }
         };
 
-        let public_key = self.peer_manager.lookup_route(dst_ip).ok_or_else(|| {
+        let public_key = self.router.lookup_route(dst_ip).ok_or_else(|| {
             self.stats
                 .route_lookups_failed
                 .fetch_add(1, Ordering::Relaxed);

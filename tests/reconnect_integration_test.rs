@@ -7,7 +7,7 @@ use futures_util::StreamExt;
 use mesh::crypto::KeyPair;
 use mesh::transport::{QuicEndpoint, SharedLinkState};
 use mesh::{
-    DisconnectReason, PeerManager, ReconnectConfig, ReconnectManager, Session, SessionManager,
+    DisconnectReason, PeerManager, ReconnectConfig, ReconnectManager, Router, Session, SessionManager,
 };
 use tokio::select;
 use tokio_util::sync::CancellationToken;
@@ -113,7 +113,7 @@ async fn test_reconnect_backoff_prevents_storm() {
 #[tokio::test]
 async fn test_session_replaced_on_peer_reconnect() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = SessionManager::new(peer_manager);
+    let session_manager = SessionManager::new(Arc::new(Router::new(peer_manager, "10.0.0.1".parse().unwrap())));
 
     let keypair1 = KeyPair::generate();
     let keypair2 = KeyPair::generate();

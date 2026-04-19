@@ -10,19 +10,19 @@ use futures_util::StreamExt;
 use ipnet::IpNet;
 use mesh::crypto::KeyPair;
 use mesh::transport::{QuicEndpoint, SharedLinkState};
-use mesh::{PeerInfo, PeerManager, Session, SessionManager};
+use mesh::{PeerInfo, PeerManager, Router, Session, SessionManager};
 
 fn create_test_peer_info(id: u8, keypair: &KeyPair) -> PeerInfo {
     let public_key = keypair.public;
     let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, id)), 30003);
     let virtual_ip = IpAddr::V4(Ipv4Addr::new(10, 0, id, 1));
-    let allowed_ips = vec![IpNet::from_str(&format!("10.0.{}.0/24", id)).unwrap()];
+    let routes = vec![IpNet::from_str(&format!("10.0.{}.0/24", id)).unwrap()];
 
     PeerInfo {
         public_key,
         endpoints: vec![endpoint],
         virtual_ip,
-        allowed_ips,
+        routes,
         link_state: SharedLinkState::new(),
     }
 }
@@ -76,7 +76,10 @@ fn create_ipv4_packet(dst_ip: Ipv4Addr) -> Bytes {
 #[tokio::test]
 async fn test_session_manager_add_session() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = SessionManager::new(peer_manager);
+    let session_manager = SessionManager::new(Arc::new(Router::new(
+        peer_manager,
+        "10.0.0.1".parse().unwrap(),
+    )));
 
     let keypair = KeyPair::generate();
     let (session, _) = create_session_pair().await;
@@ -89,7 +92,10 @@ async fn test_session_manager_add_session() {
 #[tokio::test]
 async fn test_session_manager_remove_session() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = SessionManager::new(peer_manager);
+    let session_manager = SessionManager::new(Arc::new(Router::new(
+        peer_manager,
+        "10.0.0.1".parse().unwrap(),
+    )));
 
     let keypair = KeyPair::generate();
     let (session, _) = create_session_pair().await;
@@ -104,7 +110,10 @@ async fn test_session_manager_remove_session() {
 #[tokio::test]
 async fn test_session_manager_route_packet() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = SessionManager::new(peer_manager.clone());
+    let session_manager = SessionManager::new(Arc::new(Router::new(
+        peer_manager.clone(),
+        "10.0.0.1".parse().unwrap(),
+    )));
 
     let keypair1 = KeyPair::generate();
 
@@ -141,7 +150,10 @@ async fn test_session_manager_route_packet() {
 #[tokio::test]
 async fn test_session_manager_route_unknown() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = SessionManager::new(peer_manager);
+    let session_manager = SessionManager::new(Arc::new(Router::new(
+        peer_manager,
+        "10.0.0.1".parse().unwrap(),
+    )));
 
     let dst_ip = Ipv4Addr::new(10, 0, 99, 100);
     let packet = create_ipv4_packet(dst_ip);
@@ -162,7 +174,10 @@ async fn test_session_manager_route_no_session() {
     let peer_info = create_test_peer_info(1, &keypair);
     peer_manager.add_peer(peer_info).unwrap();
 
-    let session_manager = SessionManager::new(peer_manager);
+    let session_manager = SessionManager::new(Arc::new(Router::new(
+        peer_manager,
+        "10.0.0.1".parse().unwrap(),
+    )));
 
     let dst_ip = Ipv4Addr::new(10, 0, 1, 100);
     let packet = create_ipv4_packet(dst_ip);
@@ -178,7 +193,10 @@ async fn test_session_manager_route_no_session() {
 #[tokio::test]
 async fn test_session_manager_route_invalid_packet_counts_parse_failure() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = SessionManager::new(peer_manager);
+    let session_manager = SessionManager::new(Arc::new(Router::new(
+        peer_manager,
+        "10.0.0.1".parse().unwrap(),
+    )));
 
     let err = session_manager
         .route_and_send(Bytes::from_static(&[0x30]))
@@ -194,7 +212,10 @@ async fn test_session_manager_route_invalid_packet_counts_parse_failure() {
 #[tokio::test]
 async fn test_session_manager_concurrent_sessions() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = Arc::new(SessionManager::new(peer_manager.clone()));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(
+        peer_manager.clone(),
+        "10.0.0.1".parse().unwrap(),
+    ))));
 
     let mut handles = vec![];
 
@@ -224,7 +245,10 @@ async fn test_session_manager_concurrent_sessions() {
 #[test]
 fn test_session_manager_get_session() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = SessionManager::new(peer_manager);
+    let session_manager = SessionManager::new(Arc::new(Router::new(
+        peer_manager,
+        "10.0.0.1".parse().unwrap(),
+    )));
 
     let keypair = KeyPair::generate();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -245,7 +269,10 @@ fn test_session_manager_get_session() {
 #[test]
 fn test_session_manager_concurrent_add_remove() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = Arc::new(SessionManager::new(peer_manager));
+    let session_manager = Arc::new(SessionManager::new(Arc::new(Router::new(
+        peer_manager,
+        "10.0.0.1".parse().unwrap(),
+    ))));
 
     let mut handles = vec![];
 
@@ -278,7 +305,10 @@ fn test_session_manager_concurrent_add_remove() {
 #[tokio::test]
 async fn test_session_manager_replace_session() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = SessionManager::new(peer_manager);
+    let session_manager = SessionManager::new(Arc::new(Router::new(
+        peer_manager,
+        "10.0.0.1".parse().unwrap(),
+    )));
 
     let keypair = KeyPair::generate();
 
@@ -308,7 +338,10 @@ async fn test_session_manager_replace_session() {
 #[tokio::test]
 async fn test_session_manager_multiple_routes() {
     let peer_manager = Arc::new(PeerManager::new());
-    let session_manager = SessionManager::new(peer_manager.clone());
+    let session_manager = SessionManager::new(Arc::new(Router::new(
+        peer_manager.clone(),
+        "10.0.0.1".parse().unwrap(),
+    )));
 
     let keypair1 = KeyPair::generate();
     let peer_info1 = create_test_peer_info(1, &keypair1);

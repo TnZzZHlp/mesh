@@ -16,13 +16,13 @@ fn create_test_peer_info(id: u8) -> PeerInfo {
     let public_key = keypair.public;
     let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, id)), 30003);
     let virtual_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, id));
-    let allowed_ips = vec![IpNet::from_str(&format!("10.0.{}.0/24", id)).unwrap()];
+    let routes = vec![IpNet::from_str(&format!("10.0.{}.0/24", id)).unwrap()];
 
     PeerInfo {
         public_key,
         endpoints: vec![endpoint],
         virtual_ip,
-        allowed_ips,
+        routes,
         link_state: mesh::transport::SharedLinkState::new(),
     }
 }
@@ -75,6 +75,21 @@ fn test_peer_manager_get_peer() {
     let retrieved_info = retrieved.unwrap();
     assert_eq!(retrieved_info.public_key, public_key);
     assert_eq!(retrieved_info.endpoints, expected_endpoints);
+}
+
+#[test]
+fn test_peer_manager_lookup_route_by_virtual_ip() {
+    let manager = PeerManager::new();
+    let peer_info = create_test_peer_info(1);
+    let public_key = peer_info.public_key;
+    let virtual_ip = peer_info.virtual_ip;
+
+    manager.add_peer(peer_info).unwrap();
+
+    let route = manager.lookup_route(virtual_ip);
+
+    assert!(route.is_some());
+    assert_eq!(route.unwrap(), public_key);
 }
 
 #[test]
@@ -142,7 +157,7 @@ fn test_peer_manager_overlapping_routes() {
             30003,
         )],
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        allowed_ips: vec![IpNet::from_str("10.0.0.0/16").unwrap()],
+        routes: vec![IpNet::from_str("10.0.0.0/16").unwrap()],
         link_state: mesh::transport::SharedLinkState::new(),
     };
 
@@ -154,7 +169,7 @@ fn test_peer_manager_overlapping_routes() {
             30003,
         )],
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
-        allowed_ips: vec![IpNet::from_str("10.0.1.0/24").unwrap()],
+        routes: vec![IpNet::from_str("10.0.1.0/24").unwrap()],
         link_state: mesh::transport::SharedLinkState::new(),
     };
 
@@ -181,7 +196,7 @@ fn test_route_longest_prefix_match() {
                 30003,
             )],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)),
-            allowed_ips: vec![IpNet::from_str("10.1.0.0/16").unwrap()],
+            routes: vec![IpNet::from_str("10.1.0.0/16").unwrap()],
             link_state: mesh::transport::SharedLinkState::new(),
         })
         .unwrap();
@@ -195,7 +210,7 @@ fn test_route_longest_prefix_match() {
                 30003,
             )],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)),
-            allowed_ips: vec![IpNet::from_str("10.1.1.0/24").unwrap()],
+            routes: vec![IpNet::from_str("10.1.1.0/24").unwrap()],
             link_state: mesh::transport::SharedLinkState::new(),
         })
         .unwrap();
@@ -209,7 +224,7 @@ fn test_route_longest_prefix_match() {
                 30003,
             )],
             virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 1, 0, 0, 0, 0, 0, 1)),
-            allowed_ips: vec![IpNet::from_str("fd00:1::/32").unwrap()],
+            routes: vec![IpNet::from_str("fd00:1::/32").unwrap()],
             link_state: mesh::transport::SharedLinkState::new(),
         })
         .unwrap();
@@ -223,7 +238,7 @@ fn test_route_longest_prefix_match() {
                 30003,
             )],
             virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 1, 1, 0, 0, 0, 0, 1)),
-            allowed_ips: vec![IpNet::from_str("fd00:1:1::/64").unwrap()],
+            routes: vec![IpNet::from_str("fd00:1:1::/64").unwrap()],
             link_state: mesh::transport::SharedLinkState::new(),
         })
         .unwrap();
@@ -247,7 +262,7 @@ fn test_route_longest_prefix_match() {
 }
 
 #[test]
-fn test_peer_manager_multiple_allowed_ips() {
+fn test_peer_manager_multiple_routes() {
     let manager = PeerManager::new();
     let keypair = generate_test_keypair();
 
@@ -258,7 +273,7 @@ fn test_peer_manager_multiple_allowed_ips() {
             30003,
         )],
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        allowed_ips: vec![
+        routes: vec![
             IpNet::from_str("10.0.1.0/24").unwrap(),
             IpNet::from_str("10.0.2.0/24").unwrap(),
             IpNet::from_str("192.168.100.0/24").unwrap(),
@@ -369,7 +384,7 @@ fn test_peer_manager_ipv6_route() {
             30003,
         )],
         virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
-        allowed_ips: vec![IpNet::from_str("fd00::/48").unwrap()],
+        routes: vec![IpNet::from_str("fd00::/48").unwrap()],
         link_state: mesh::transport::SharedLinkState::new(),
     };
 
@@ -397,7 +412,7 @@ fn test_peer_manager_reject_duplicate_route() {
             30003,
         )],
         virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 9, 2)),
-        allowed_ips: vec![IpNet::from_str("10.0.1.0/24").unwrap()],
+        routes: vec![IpNet::from_str("10.0.1.0/24").unwrap()],
         link_state: mesh::transport::SharedLinkState::new(),
     };
 
@@ -432,7 +447,7 @@ fn test_route_add_remove() {
                 30003,
             )],
             virtual_ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, 1)),
-            allowed_ips: vec![
+            routes: vec![
                 IpNet::from_str("10.20.0.0/16").unwrap(),
                 IpNet::from_str("fd00:2::/48").unwrap(),
             ],

@@ -15,12 +15,12 @@ fn create_test_key(seed: u8) -> VerifyingKey {
     signing_key.verifying_key()
 }
 
-fn create_peer_info(public_key: VerifyingKey, allowed_ips: Vec<IpNet>) -> PeerInfo {
+fn create_peer_info(public_key: VerifyingKey, routes: Vec<IpNet>) -> PeerInfo {
     PeerInfo {
         public_key,
         endpoints: vec![SocketAddr::from(([127, 0, 0, 1], 30003))],
         virtual_ip: IpAddr::from(Ipv4Addr::new(10, 0, 0, 1)),
-        allowed_ips,
+        routes,
         link_state: SharedLinkState::new(),
     }
 }
@@ -35,27 +35,27 @@ fn test_collect_system_routes_empty_peers() {
 #[test]
 fn test_collect_system_routes_single_peer_with_routes() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = vec![
+    let routes: Vec<IpNet> = vec![
         "10.0.1.0/24".parse().unwrap(),
         "192.168.1.0/24".parse().unwrap(),
     ];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 2);
-    assert!(routes.contains(&allowed_ips[0]));
-    assert!(routes.contains(&allowed_ips[1]));
+    assert!(routes.contains(&routes[0]));
+    assert!(routes.contains(&routes[1]));
 }
 
 #[test]
 fn test_collect_system_routes_multiple_peers() {
     let key1 = create_test_key(1);
     let key2 = create_test_key(2);
-    let allowed_ips1: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
-    let allowed_ips2: Vec<IpNet> = vec!["10.0.2.0/24".parse().unwrap()];
+    let routes1: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
+    let routes2: Vec<IpNet> = vec!["10.0.2.0/24".parse().unwrap()];
 
-    let peer1 = create_peer_info(key1, allowed_ips1);
-    let peer2 = create_peer_info(key2, allowed_ips2);
+    let peer1 = create_peer_info(key1, routes1);
+    let peer2 = create_peer_info(key2, routes2);
 
     let routes = collect_system_routes([&peer1, &peer2]);
 
@@ -65,7 +65,7 @@ fn test_collect_system_routes_multiple_peers() {
 }
 
 #[test]
-fn test_collect_system_routes_peer_with_empty_allowed_ips() {
+fn test_collect_system_routes_peer_with_empty_routes() {
     let key = create_test_key(1);
     let peer = create_peer_info(key, vec![]);
     let routes = collect_system_routes([&peer]);
@@ -75,29 +75,28 @@ fn test_collect_system_routes_peer_with_empty_allowed_ips() {
 #[test]
 fn test_collect_system_routes_ipv6_routes() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = vec![
+    let routes: Vec<IpNet> = vec![
         "fd00:1::/64".parse().unwrap(),
         "fd00:2::/64".parse().unwrap(),
     ];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 2);
-    assert!(routes.contains(&allowed_ips[0]));
-    assert!(routes.contains(&allowed_ips[1]));
+    assert!(routes.contains(&routes[0]));
+    assert!(routes.contains(&routes[1]));
 }
 
 #[test]
 fn test_collect_system_routes_mixed_ipv4_ipv6() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> =
-        vec!["10.0.1.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let routes: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()];
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 2);
-    assert!(routes.contains(&allowed_ips[0]));
-    assert!(routes.contains(&allowed_ips[1]));
+    assert!(routes.contains(&routes[0]));
+    assert!(routes.contains(&routes[1]));
 }
 
 #[test]
@@ -188,104 +187,104 @@ fn test_filter_installable_routes_preserves_order() {
 #[test]
 fn test_collect_system_routes_single_host_ipv4() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = vec!["10.0.0.1/32".parse().unwrap()];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let routes: Vec<IpNet> = vec!["10.0.0.1/32".parse().unwrap()];
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 1);
-    assert!(routes.contains(&allowed_ips[0]));
+    assert!(routes.contains(&routes[0]));
 }
 
 #[test]
 fn test_collect_system_routes_single_host_ipv6() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = vec!["fd00::1/128".parse().unwrap()];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let routes: Vec<IpNet> = vec!["fd00::1/128".parse().unwrap()];
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 1);
-    assert!(routes.contains(&allowed_ips[0]));
+    assert!(routes.contains(&routes[0]));
 }
 
 #[test]
 fn test_collect_system_routes_default_route_ipv4() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = vec!["0.0.0.0/0".parse().unwrap()];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let routes: Vec<IpNet> = vec!["0.0.0.0/0".parse().unwrap()];
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 1);
-    assert!(routes.contains(&allowed_ips[0]));
+    assert!(routes.contains(&routes[0]));
 }
 
 #[test]
 fn test_collect_system_routes_default_route_ipv6() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = vec!["::/0".parse().unwrap()];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let routes: Vec<IpNet> = vec!["::/0".parse().unwrap()];
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 1);
-    assert!(routes.contains(&allowed_ips[0]));
+    assert!(routes.contains(&routes[0]));
 }
 
 #[test]
 fn test_collect_system_routes_preserves_order() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = vec![
+    let routes: Vec<IpNet> = vec![
         "10.0.1.0/24".parse().unwrap(),
         "10.0.2.0/24".parse().unwrap(),
         "10.0.3.0/24".parse().unwrap(),
     ];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
-    assert_eq!(routes, allowed_ips);
+    assert_eq!(routes, routes);
 }
 
 #[test]
 fn test_collect_system_routes_multiple_peers_preserves_order() {
     let key1 = create_test_key(1);
     let key2 = create_test_key(2);
-    let allowed_ips1: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
-    let allowed_ips2: Vec<IpNet> = vec!["10.0.2.0/24".parse().unwrap()];
+    let routes1: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
+    let routes2: Vec<IpNet> = vec!["10.0.2.0/24".parse().unwrap()];
 
-    let peer1 = create_peer_info(key1, allowed_ips1.clone());
-    let peer2 = create_peer_info(key2, allowed_ips2.clone());
+    let peer1 = create_peer_info(key1, routes1.clone());
+    let peer2 = create_peer_info(key2, routes2.clone());
 
     let routes = collect_system_routes([&peer1, &peer2]);
 
     assert_eq!(routes.len(), 2);
-    assert_eq!(routes[0], allowed_ips1[0]);
-    assert_eq!(routes[1], allowed_ips2[0]);
+    assert_eq!(routes[0], routes1[0]);
+    assert_eq!(routes[1], routes2[0]);
 }
 
 #[test]
 fn test_collect_system_routes_duplicate_routes_from_different_peers() {
     let key1 = create_test_key(1);
     let key2 = create_test_key(2);
-    let allowed_ips: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
+    let routes: Vec<IpNet> = vec!["10.0.1.0/24".parse().unwrap()];
 
-    let peer1 = create_peer_info(key1, allowed_ips.clone());
-    let peer2 = create_peer_info(key2, allowed_ips.clone());
+    let peer1 = create_peer_info(key1, routes.clone());
+    let peer2 = create_peer_info(key2, routes.clone());
 
     let routes = collect_system_routes([&peer1, &peer2]);
 
     assert_eq!(routes.len(), 2);
-    assert!(routes.contains(&allowed_ips[0]));
+    assert!(routes.contains(&routes[0]));
 }
 
 #[test]
 fn test_collect_system_routes_large_route_count() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = (0..100)
+    let routes: Vec<IpNet> = (0..100)
         .map(|i| format!("10.{i}.0.0/16").parse().unwrap())
         .collect();
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 100);
-    for route in &allowed_ips {
+    for route in &routes {
         assert!(routes.contains(route));
     }
 }
@@ -293,17 +292,17 @@ fn test_collect_system_routes_large_route_count() {
 #[test]
 fn test_collect_system_routes_various_prefix_lengths_ipv4() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = vec![
+    let routes: Vec<IpNet> = vec![
         "10.0.0.0/8".parse().unwrap(),
         "192.168.0.0/16".parse().unwrap(),
         "192.168.1.0/24".parse().unwrap(),
         "192.168.1.1/32".parse().unwrap(),
     ];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 4);
-    for route in &allowed_ips {
+    for route in &routes {
         assert!(routes.contains(route));
     }
 }
@@ -311,18 +310,18 @@ fn test_collect_system_routes_various_prefix_lengths_ipv4() {
 #[test]
 fn test_collect_system_routes_various_prefix_lengths_ipv6() {
     let key = create_test_key(1);
-    let allowed_ips: Vec<IpNet> = vec![
+    let routes: Vec<IpNet> = vec![
         "fd00::/8".parse().unwrap(),
         "fd00:1::/32".parse().unwrap(),
         "fd00:1:2::/48".parse().unwrap(),
         "fd00:1:2:3::/64".parse().unwrap(),
         "fd00::1/128".parse().unwrap(),
     ];
-    let peer = create_peer_info(key, allowed_ips.clone());
+    let peer = create_peer_info(key, routes.clone());
     let routes = collect_system_routes([&peer]);
 
     assert_eq!(routes.len(), 5);
-    for route in &allowed_ips {
+    for route in &routes {
         assert!(routes.contains(route));
     }
 }

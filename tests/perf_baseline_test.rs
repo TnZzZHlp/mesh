@@ -47,7 +47,7 @@ fn create_route_peer(index: u32) -> PeerInfo {
         public_key: keypair.public,
         endpoints: vec![],
         virtual_ip,
-        allowed_ips: vec![IpNet::new(virtual_ip, 32).expect("valid host route")],
+        routes: vec![IpNet::new(virtual_ip, 32).expect("valid host route")],
         link_state: mesh::transport::SharedLinkState::new(),
     }
 }

@@ -134,7 +134,7 @@ fn create_peer_manager(
             public_key,
             endpoints: vec![],
             virtual_ip,
-            allowed_ips: vec![
+            routes: vec![
                 IpNet::new(virtual_ip, if virtual_ip.is_ipv4() { 32 } else { 128 }).unwrap(),
             ],
             link_state,
@@ -144,7 +144,7 @@ fn create_peer_manager(
 }
 
 #[test]
-fn test_collect_system_routes_flattens_all_allowed_ips() {
+fn test_collect_system_routes_flattens_all_routes() {
     let keypair1 = KeyPair::generate();
     let keypair2 = KeyPair::generate();
     let peers = vec![
@@ -152,7 +152,7 @@ fn test_collect_system_routes_flattens_all_allowed_ips() {
             public_key: keypair1.public,
             endpoints: vec![],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            allowed_ips: vec![
+            routes: vec![
                 IpNet::from_str("10.0.0.2/32").unwrap(),
                 IpNet::from_str("10.1.0.0/16").unwrap(),
             ],
@@ -162,7 +162,7 @@ fn test_collect_system_routes_flattens_all_allowed_ips() {
             public_key: keypair2.public,
             endpoints: vec![],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
-            allowed_ips: vec![IpNet::from_str("fd00::/64").unwrap()],
+            routes: vec![IpNet::from_str("fd00::/64").unwrap()],
             link_state: SharedLinkState::new(),
         },
     ];
@@ -529,7 +529,7 @@ async fn test_build_session_succeeds_with_peer_config() {
             public_key: keypair2.public,
             endpoints: vec![],
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            allowed_ips: vec![IpNet::from_str("10.0.0.2/32").unwrap()],
+            routes: vec![IpNet::from_str("10.0.0.2/32").unwrap()],
             link_state: link_state.clone(),
         })
         .unwrap();

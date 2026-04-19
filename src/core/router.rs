@@ -1,14 +1,26 @@
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use dashmap::DashMap;
 use ed25519_dalek::VerifyingKey;
 
 use crate::control::PeerManager;
+use crate::route_table;
+
+const CACHE_TTL: Duration = Duration::from_secs(60);
+const CACHE_MAX_SIZE: usize = 10000;
+
+struct CacheEntry {
+    peer_key: Option<VerifyingKey>,
+    expires_at: Instant,
+}
 
 pub struct Router {
     peer_manager: Arc<PeerManager>,
     local_virtual_ip: IpAddr,
+    route_cache: DashMap<IpAddr, CacheEntry>,
 }
 
 impl Router {
@@ -16,6 +28,7 @@ impl Router {
         Self {
             peer_manager,
             local_virtual_ip,
+            route_cache: DashMap::new(),
         }
     }
 
@@ -65,10 +78,51 @@ impl Router {
 
     pub fn route(&self, packet: &[u8]) -> Result<Option<VerifyingKey>> {
         let dst_ip = Self::extract_dst(packet)?;
-        Ok(self.peer_manager.lookup_route(dst_ip))
+        Ok(self.lookup_route(dst_ip))
+    }
+
+    pub fn lookup_route(&self, dst_ip: IpAddr) -> Option<VerifyingKey> {
+        if let Some(peer_key) = self.peer_manager.lookup_route(dst_ip) {
+            return Some(peer_key);
+        }
+
+        if let Some(entry) = self.route_cache.get(&dst_ip) {
+            if entry.expires_at > Instant::now() {
+                return entry.peer_key;
+            }
+            drop(entry);
+            self.route_cache.remove(&dst_ip);
+        }
+
+        let peer_key = self.lookup_route_via_gateway(dst_ip);
+
+        if self.route_cache.len() >= CACHE_MAX_SIZE {
+            self.route_cache
+                .retain(|_, entry| entry.expires_at > Instant::now());
+        }
+
+        self.route_cache.insert(
+            dst_ip,
+            CacheEntry {
+                peer_key,
+                expires_at: Instant::now() + CACHE_TTL,
+            },
+        );
+
+        peer_key
+    }
+
+    fn lookup_route_via_gateway(&self, dst_ip: IpAddr) -> Option<VerifyingKey> {
+        let route_info = route_table::lookup_route(dst_ip).ok()??;
+        let gateway = route_info.gateway?;
+        self.peer_manager.lookup_route(gateway)
     }
 
     pub fn is_local(&self, ip: IpAddr) -> bool {
         ip == self.local_virtual_ip
+    }
+
+    pub fn clear_cache(&self) {
+        self.route_cache.clear();
     }
 }
