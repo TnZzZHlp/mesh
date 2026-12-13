@@ -12,16 +12,14 @@ use mesh_dataplane::{
     AddressFamily, PathDiagnostic, PathIdentity, PeerSession, SchedulerConfig, SchedulingMode,
     TransportKind,
 };
-use mesh_protocol::{
-    parse_ipv4, DeviceIdentity, NodeId, RootKeyFingerprint, DEFAULT_INNER_MTU,
-};
+use mesh_protocol::{DEFAULT_INNER_MTU, DeviceIdentity, NodeId, RootKeyFingerprint, parse_ipv4};
 use mesh_transport::{
-    build_client_config, build_server_config, connect_tcp_peer, MemberCertBundle, NetworkCa,
-    QuicTransport, TcpPeerListener, ALPN_MESH_DATA,
+    ALPN_MESH_DATA, MemberCertBundle, NetworkCa, QuicTransport, TcpPeerListener,
+    build_client_config, build_server_config, connect_tcp_peer,
 };
 use mesh_tun::{MeshTun, RoutingTable, TunConfig};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, info, warn};
 
 /// Static peer configuration for M0 cross-platform bring-up & netns testing.
@@ -125,14 +123,31 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
         let rt_fast = routing_table.clone();
         let fast_sink: Arc<dyn Fn(NodeId, &[u8]) -> bool + Send + Sync> =
             Arc::new(move |from_peer, pkt| {
-                let Ok(parsed) = parse_ipv4(pkt) else {
+                let Ok(src_ip) = mesh_protocol::parse_ipv4_source(pkt) else {
                     return true; // drop malformed
                 };
-                if !rt_fast.is_source_authorized(&from_peer, parsed.src_ip) {
+                if !rt_fast.is_source_authorized(&from_peer, src_ip) {
                     return true; // drop spoofed
                 }
                 tun_fast.try_send(pkt).is_ok()
             });
+        let tun_batch = tun.clone();
+        let rt_batch = routing_table.clone();
+        let batch_sink: mesh_dataplane::FastRxBatchSink = Arc::new(move |peer, packets| {
+            if !tun_batch.offload_enabled() {
+                return None;
+            }
+            packets.retain(|pkt| {
+                mesh_protocol::parse_ipv4_source(pkt)
+                    .is_ok_and(|ip| rt_batch.is_source_authorized(&peer, ip))
+            });
+            let tun = tun_batch.clone();
+            Some(Box::pin(async move {
+                if let Err(e) = tun.send_batch(packets).await {
+                    debug!(error = %e, "tun batch send error");
+                }
+            }))
+        });
         let mut map = sessions.write().await;
         for p in &cfg.peers {
             let sess = PeerSession::new(
@@ -149,6 +164,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                 inbound_tx.clone(),
             );
             sess.set_fast_rx_sink(fast_sink.clone());
+            sess.set_fast_rx_batch_sink(batch_sink.clone());
             map.insert(p.node_id, sess);
         }
     }
@@ -392,17 +408,14 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             std::process::exit(0);
         });
     }
-    let mut buf = vec![0u8; 4096];
     let mut cached_dst: Option<(Ipv4Addr, Arc<PeerSession>)> = None;
     loop {
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let first_n = tun.recv(&mut buf).await?;
-        let mut n = first_n;
-        let mut batch_count = 0usize;
-        loop {
-            let pkt = &buf[..n];
+        let mut received = tun.recv_batch().await?;
+        let mut batch = mesh_dataplane::IpBatch::default();
+        for pkt in received.packets() {
             if let Ok(parsed) = parse_ipv4(pkt) {
                 let sess_opt = match &cached_dst {
                     Some((ip, s)) if *ip == parsed.dst_ip => Some(s),
@@ -419,18 +432,11 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                     }
                 };
                 if let Some(sess) = sess_opt {
-                    let _ = sess.send_ip_packet(pkt).await;
+                    batch.push(sess, pkt, parsed);
                 }
             }
-            batch_count += 1;
-            if batch_count >= 64 {
-                break;
-            }
-            match tun.try_recv(&mut buf) {
-                Ok(next_n) => n = next_n,
-                Err(_) => break,
-            }
         }
+        batch.flush();
     }
 
     Ok(())
@@ -454,9 +460,7 @@ async fn admin_peers(State(st): State<AdminState>) -> Json<serde_json::Value> {
                 .map(|m| m.nickname.clone())
                 .unwrap_or_else(|| nid.short_hex()),
             node_id: nid.to_hex(),
-            virtual_ip: meta
-                .map(|m| m.virtual_ip.to_string())
-                .unwrap_or_default(),
+            virtual_ip: meta.map(|m| m.virtual_ip.to_string()).unwrap_or_default(),
             paths: sess.diagnostics().await,
         });
     }

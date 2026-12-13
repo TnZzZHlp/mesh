@@ -333,7 +333,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         expired: policy_expired.clone(),
         members: vip_to_node.clone(),
         sessions: Arc::downgrade(&sessions),
-        fast_sink: Some(fast_sink.clone()),
+        fast_sink: Some(fast_sink.0.clone()),
         inbound: inbound_tx.clone(),
     }
     .start();
@@ -609,7 +609,7 @@ async fn sync_peer_sessions(
     boot_epoch: u64,
     sched_mode: SchedulingMode,
     inbound_tx: &mpsc::Sender<(NodeId, bytes::Bytes)>,
-    fast_sink: &mesh_dataplane::FastRxSink,
+    fast_sink: &(mesh_dataplane::FastRxSink, mesh_dataplane::FastRxBatchSink),
     forward_rx: &mesh_dataplane::ForwardRxHandler,
 ) {
     let active_ids: HashSet<NodeId> = snapshot
@@ -651,7 +651,8 @@ async fn sync_peer_sessions(
                 },
                 inbound_tx.clone(),
             );
-            sess.set_fast_rx_sink(fast_sink.clone());
+            sess.set_fast_rx_sink(fast_sink.0.clone());
+            sess.set_fast_rx_batch_sink(fast_sink.1.clone());
             sess.set_forward_rx_handler(forward_rx.clone());
             sess
         });

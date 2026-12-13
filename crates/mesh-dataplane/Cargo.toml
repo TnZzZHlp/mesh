@@ -1,0 +1,15 @@
+[package]
+name = "mesh-dataplane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mesh-protocol.workspace = true
+mesh-transport.workspace = true
+bytes.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

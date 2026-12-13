@@ -90,7 +90,7 @@ pub fn validate_subnet_routes(
 /// Longest-prefix-match lookup table for overlay members + approved single-owner subnet routes.
 #[derive(Debug, Clone, Default)]
 pub struct RoutingTable {
-    members_by_ip: std::collections::HashMap<Ipv4Addr, NodeId>,
+    members_by_ip: mesh_protocol::packet_map::PacketMap<Ipv4Addr, NodeId>,
     subnet_routes: Vec<(Ipv4Net, NodeId)>,
 }
 

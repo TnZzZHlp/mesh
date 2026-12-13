@@ -92,7 +92,6 @@ pub(crate) async fn outbound(
     let sessions = &diag.sessions;
     let policy_expired = &diag.policy_expired;
     let datagram_drops = &diag.datagram_drops;
-    let mut buf = vec![0u8; 4096];
     let mut cached_route: Option<(
         u64,
         Ipv4Addr,
@@ -101,18 +100,18 @@ pub(crate) async fn outbound(
     )> = None;
     loop {
         let tun = tun_rx.borrow_and_update().clone();
-        let first_n = tokio::select! {
+        let mut received = tokio::select! {
             biased;
             _ = tun_rx.changed() => continue,
-            n = tun.recv(&mut buf) => n?,
+            result = tun.recv_batch() => result?,
         };
-        let mut n = first_n;
-        let mut batch_count = 0usize;
-        loop {
+        let packets = received.packets();
+        let batch_count = packets.len();
+        let mut batch = mesh_dataplane::IpBatch::default();
+        for buf in packets {
             if policy_expired.load(Ordering::Relaxed) {
                 datagram_drops.fetch_add(1, Ordering::Relaxed);
-            } else if let Some(outcome) =
-                interceptor.map(|hook| hook.intercept(&buf[..n], injector))
+            } else if let Some(outcome) = interceptor.map(|hook| hook.intercept(buf, injector))
                 && !matches!(outcome, InterceptOutcome::PassThrough)
             {
                 if let InterceptOutcome::Reply(reply) = outcome
@@ -120,7 +119,7 @@ pub(crate) async fn outbound(
                 {
                     datagram_drops.fetch_add(1, Ordering::Relaxed);
                 }
-            } else if let Ok(parsed) = parse_ipv4(&buf[..n]) {
+            } else if let Ok(parsed) = parse_ipv4(buf) {
                 let cur_rev = policy_revision.load(Ordering::Acquire);
                 let hit = match &cached_route {
                     Some((r, ip, ..)) if *r == cur_rev && *ip == parsed.dst_ip => true,
@@ -152,34 +151,33 @@ pub(crate) async fn outbound(
                     };
                 }
                 if let Some((_, _, sess, header)) = &cached_route {
-                    let failed = match header {
-                        Some(h) => {
-                            match mesh_protocol::encode_forward_frame(h, &buf[..n], inner_mtu) {
-                                Ok(frame) => sess
-                                    .send_raw_frame(frame, parsed.is_interactive_hint)
-                                    .await
-                                    .is_err(),
-                                Err(_) => true,
-                            }
-                        }
-                        None => sess.send_ip_packet(&buf[..n]).await.is_err(),
+                    let dropped = if let Some(h) = header {
+                        let pending = batch.flush();
+                        let failed = match mesh_protocol::encode_forward_frame(h, buf, inner_mtu) {
+                            Ok(frame) => sess
+                                .send_raw_frame(frame, parsed.is_interactive_hint)
+                                .await
+                                .is_err(),
+                            Err(_) => true,
+                        };
+                        pending + usize::from(failed)
+                    } else {
+                        batch.push(sess, buf, parsed)
                     };
-                    if failed {
-                        datagram_drops.fetch_add(1, Ordering::Relaxed);
+                    if dropped != 0 {
+                        datagram_drops.fetch_add(dropped as u64, Ordering::Relaxed);
                     }
                 }
             }
-            batch_count += 1;
-            if batch_count >= 64 {
-                break;
-            }
-            match tun.try_recv(&mut buf) {
-                Ok(next_n) => n = next_n,
-                Err(_) => break,
-            }
+        }
+        let dropped = batch.flush();
+        if dropped != 0 {
+            datagram_drops.fetch_add(dropped as u64, Ordering::Relaxed);
         }
 
-        tokio::task::yield_now().await;
+        if batch_count >= 64 {
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -188,25 +186,54 @@ pub(crate) fn make_dynamic_fast_sink(
     rt: Arc<RwLock<RoutingTable>>,
     policy_expired: Arc<AtomicBool>,
     datagram_drops: Arc<AtomicU64>,
-) -> mesh_dataplane::FastRxSink {
-    Arc::new(move |from_peer, pkt| {
+) -> (mesh_dataplane::FastRxSink, mesh_dataplane::FastRxBatchSink) {
+    let batch_sink: mesh_dataplane::FastRxBatchSink = {
+        let tun = tun.clone();
+        let rt = rt.clone();
+        let expired = policy_expired.clone();
+        let drops = datagram_drops.clone();
+        Arc::new(move |peer, packets| {
+            let device = tun.upgrade()?.borrow().clone();
+            if !device.offload_enabled() {
+                return None;
+            }
+            let guard = rt.try_read().ok()?;
+            let count = packets.len();
+            packets.retain(|pkt| {
+                !expired.load(Ordering::Relaxed)
+                    && mesh_protocol::parse_ipv4_source(pkt)
+                        .is_ok_and(|ip| guard.is_source_authorized(&peer, ip))
+            });
+            if packets.len() < count {
+                drops.fetch_add((count - packets.len()) as u64, Ordering::Relaxed);
+            }
+            let drops = drops.clone();
+            Some(Box::pin(async move {
+                if device.send_batch(packets).await.is_err() {
+                    drops.fetch_add(1, Ordering::Relaxed);
+                }
+            }))
+        })
+    };
+    let single: mesh_dataplane::FastRxSink = Arc::new(move |from_peer, pkt| {
         if policy_expired.load(Ordering::Relaxed) {
             datagram_drops.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        let Ok(parsed) = parse_ipv4(pkt) else {
+        let Ok(src_ip) = mesh_protocol::parse_ipv4_source(pkt) else {
             datagram_drops.fetch_add(1, Ordering::Relaxed);
             return true;
         };
         let Ok(guard) = rt.try_read() else {
             return false; // fall back to async channel if routing table is mid-update
         };
-        if !guard.is_source_authorized(&from_peer, parsed.src_ip) {
+        if !guard.is_source_authorized(&from_peer, src_ip) {
             datagram_drops.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         drop(guard);
         tun.upgrade()
             .is_some_and(|tx| tx.borrow().try_send(pkt).is_ok())
-    })
+    });
+    (single, batch_sink)
 }

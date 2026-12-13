@@ -1,0 +1,316 @@
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use mesh_protocol::NodeId;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TransportKind {
+    Quic,
+    Tcp,
+    RelayTcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AddressFamily {
+    V4,
+    V6,
+}
+
+impl AddressFamily {
+    pub fn from_addr(addr: SocketAddr) -> Self {
+        match addr {
+            SocketAddr::V4(_) => Self::V4,
+            SocketAddr::V6(_) => Self::V6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PathIdentity {
+    pub transport: TransportKind,
+    pub family: AddressFamily,
+    pub local_addr: Option<SocketAddr>,
+    pub remote_addr: SocketAddr,
+    pub relay_node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PathState {
+    Probing,
+    Healthy,
+    Degraded,
+    Down,
+}
+
+/// Minimum assumed effective rate (64 KiB/s) to prevent division by zero on cold/throttled paths.
+pub const MIN_EFFECTIVE_RATE_BPS: f64 = 64.0 * 1024.0;
+/// Initial optimistic probe rate (25 MiB/s = 200 Mbit/s) so fast links don't stall on cold start.
+pub const INITIAL_RATE_BPS: f64 = 25.0 * 1024.0 * 1024.0;
+/// Upper sanity cap (2.5 GiB/s = 20 Gbit/s).
+pub const MAX_EFFECTIVE_RATE_BPS: f64 = 2.5 * 1024.0 * 1024.0 * 1024.0;
+pub const PROBE_FAILURES_FOR_DOWN: u32 = 3;
+
+#[derive(Debug, Clone)]
+pub struct PathStats {
+    pub path_id: u64,
+    pub identity: PathIdentity,
+    pub state: PathState,
+    pub max_inner_payload: usize,
+    pub srtt_us: f64,
+    pub min_rtt_us: f64,
+    has_rtt_sample: bool,
+    pub rtt_var_us: f64,
+    pub effective_rate_bps: f64,
+    pub loss_rate: f64,
+    pub reserved_until: Instant,
+    pub writable_at: Instant,
+    pub last_probe_ok: Instant,
+    pub last_delivery_report: Option<Instant>,
+    pub last_congestion_at: Option<Instant>,
+    pub consecutive_probe_failures: u32,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub tx_bytes_at_last_report: u64,
+    pub tx_packets_at_last_report: u64,
+    pub backpressure_events: u64,
+    pub recent_backpressure: bool,
+    recent_queued_bytes: usize,
+}
+
+impl PathStats {
+    pub fn new(
+        path_id: u64,
+        identity: PathIdentity,
+        max_inner_payload: usize,
+        now: Instant,
+    ) -> Self {
+        Self {
+            path_id,
+            identity,
+            state: PathState::Probing,
+            max_inner_payload,
+            srtt_us: 10_000.0,
+            min_rtt_us: 10_000.0,
+            has_rtt_sample: false,
+            rtt_var_us: 2_000.0,
+            effective_rate_bps: INITIAL_RATE_BPS,
+            loss_rate: 0.0,
+            reserved_until: now,
+            writable_at: now,
+            last_probe_ok: now,
+            last_delivery_report: None,
+            last_congestion_at: None,
+            consecutive_probe_failures: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+            tx_bytes_at_last_report: 0,
+            tx_packets_at_last_report: 0,
+            backpressure_events: 0,
+            recent_backpressure: false,
+            recent_queued_bytes: 0,
+        }
+    }
+
+    pub(crate) fn observe_queue(&mut self, queued: usize, congested: bool, now: Instant) {
+        self.recent_queued_bytes = self.recent_queued_bytes.max(queued);
+        let delay = Duration::from_secs_f64(
+            queued as f64 / self.effective_rate_bps.max(MIN_EFFECTIVE_RATE_BPS),
+        );
+        let horizon = now + delay;
+        self.reserved_until = self
+            .reserved_until
+            .min(now + Duration::from_millis(6))
+            .max(horizon);
+        if delay >= Duration::from_millis(15) {
+            self.recent_backpressure = true;
+        }
+        if congested {
+            self.writable_at = self.writable_at.max(horizon + Duration::from_millis(2));
+            self.recent_backpressure = true;
+        }
+    }
+
+    pub(crate) fn observe_quic(
+        &mut self,
+        prev: mesh_transport::QuicPathStats,
+        sample: mesh_transport::QuicPathStats,
+    ) {
+        let sent = sample.sent_packets.saturating_sub(prev.sent_packets);
+        let lost = sample.lost_packets.saturating_sub(prev.lost_packets);
+        if sent == 0 && lost == 0 {
+            return;
+        }
+        self.update_rtt(sample.rtt);
+        let loss = lost as f64 / sent.max(lost).max(32) as f64;
+        self.update_loss(loss);
+        if loss > 0.015 {
+            self.recent_backpressure = true;
+        }
+    }
+
+    fn update_rtt(&mut self, rtt: Duration) {
+        let sample_us = (rtt.as_secs_f64() * 1_000_000.0).max(50.0);
+        if !self.has_rtt_sample {
+            self.has_rtt_sample = true;
+            self.srtt_us = sample_us;
+            self.min_rtt_us = sample_us;
+            self.rtt_var_us = sample_us * 0.25;
+            if self.state == PathState::Probing {
+                self.state = PathState::Healthy;
+            }
+        } else {
+            if sample_us < self.min_rtt_us {
+                self.min_rtt_us = sample_us;
+            }
+            let err = (sample_us - self.srtt_us).abs();
+            self.rtt_var_us = 0.75 * self.rtt_var_us + 0.25 * err;
+            self.srtt_us = 0.875 * self.srtt_us + 0.125 * sample_us;
+        }
+    }
+
+    pub fn record_probe_rtt(&mut self, rtt: Duration, now: Instant) {
+        self.update_rtt(rtt);
+        self.consecutive_probe_failures = 0;
+        self.last_probe_ok = now;
+        if self.state == PathState::Degraded && self.loss_rate < 0.04 {
+            self.state = PathState::Healthy;
+        }
+    }
+
+    pub fn record_probe_failure(&mut self) {
+        self.consecutive_probe_failures += 1;
+        if self.consecutive_probe_failures >= PROBE_FAILURES_FOR_DOWN {
+            self.state = PathState::Down;
+        } else if self.state == PathState::Healthy {
+            self.state = PathState::Degraded;
+        }
+    }
+
+    pub fn mark_down(&mut self) {
+        self.state = PathState::Down;
+    }
+
+    pub fn record_backpressure(&mut self, backoff: Duration, now: Instant) {
+        self.backpressure_events += 1;
+        self.recent_backpressure = true;
+        self.last_congestion_at = Some(now);
+        self.effective_rate_bps = (self.effective_rate_bps * 0.85).max(MIN_EFFECTIVE_RATE_BPS);
+        let next = now + backoff;
+        if next > self.writable_at {
+            self.writable_at = next;
+        }
+    }
+
+    fn update_loss(&mut self, sample_loss: f64) {
+        self.loss_rate = 0.6 * self.loss_rate + 0.4 * sample_loss;
+        if self.loss_rate >= 0.12 && self.state == PathState::Healthy {
+            self.state = PathState::Degraded;
+        } else if self.loss_rate < 0.04 && self.state == PathState::Degraded {
+            self.state = PathState::Healthy;
+        }
+    }
+
+    /// Update effective rate and loss rate from receiver-reported `delivered_bytes`.
+    /// Key invariants:
+    /// 1. Never lower `effective_rate_bps` just because offered load was low (no congestion).
+    /// 2. Immediately snap down to delivered goodput on real loss/backpressure/queueing delay.
+    /// 3. Anti-oscillation cooldown (600 ms) after congestion prevents overdriving shaped QUIC links.
+    pub fn apply_delivery_report(
+        &mut self,
+        window_us: u64,
+        delivered_bytes: u64,
+        delivered_packets: u64,
+        reported_lost_packets: u64,
+        now: Instant,
+    ) {
+        self.tx_bytes_at_last_report = self.tx_bytes;
+        self.tx_packets_at_last_report = self.tx_packets;
+        let sample_loss = reported_lost_packets as f64
+            / (delivered_packets
+                .saturating_add(reported_lost_packets)
+                .max(1) as f64);
+        if self.identity.transport != TransportKind::Quic || reported_lost_packets > 0 {
+            self.update_loss(sample_loss);
+        }
+
+        let idle_tail = now.saturating_duration_since(self.reserved_until)
+            > Duration::from_micros(window_us / 8);
+        if window_us > 0 && delivered_bytes > 0 && !idle_tail {
+            let measured_bps = (delivered_bytes as f64) / (window_us as f64 / 1_000_000.0);
+            let clamped = measured_bps.clamp(MIN_EFFECTIVE_RATE_BPS, MAX_EFFECTIVE_RATE_BPS);
+            let rtt_bloated = self.srtt_us > self.min_rtt_us * 3.0 + 4_000.0;
+            let queued = self.recent_queued_bytes >= 256 * 1024
+                || (self.recent_queued_bytes >= 64 * 1024
+                    && self.srtt_us > self.min_rtt_us * 1.5 + 1_000.0);
+            let stale = delivered_packets >= 32
+                && (queued || rtt_bloated)
+                && clamped < self.effective_rate_bps * 0.75;
+            let in_cooldown = self
+                .last_congestion_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(600));
+            let congested =
+                sample_loss > 0.02 || (delivered_packets >= 32 && self.recent_backpressure);
+            if stale || congested {
+                let target = clamped * if sample_loss > 0.02 { 0.92 } else { 0.95 };
+                self.effective_rate_bps =
+                    if in_cooldown && sample_loss <= 0.02 && clamped < self.effective_rate_bps {
+                        0.75 * self.effective_rate_bps + 0.25 * target
+                    } else {
+                        self.last_congestion_at = Some(now);
+                        target
+                    }
+                    .max(MIN_EFFECTIVE_RATE_BPS);
+            } else {
+                let mult = if rtt_bloated {
+                    1.04
+                } else if in_cooldown {
+                    1.05
+                } else {
+                    1.25
+                };
+                let target = (clamped * mult).min(MAX_EFFECTIVE_RATE_BPS);
+                if target > self.effective_rate_bps {
+                    self.effective_rate_bps = 0.4 * self.effective_rate_bps + 0.6 * target;
+                }
+                // Note: if uncongested and offered load was lower than effective_rate_bps,
+                // keep effective_rate_bps intact (offered load is NOT a capacity ceiling!).
+            }
+        }
+        self.recent_backpressure = false;
+        self.recent_queued_bytes = 0;
+        self.last_delivery_report = Some(now);
+    }
+
+    #[inline]
+    pub fn queue_delay_ms(&self, now: Instant) -> f64 {
+        let ready = self.reserved_until.max(self.writable_at);
+        if ready > now {
+            (ready - now).as_secs_f64() * 1000.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Read-only snapshot of path diagnostics for `mesh path show` and metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathDiagnostic {
+    pub path_id: u64,
+    pub identity: PathIdentity,
+    pub state: PathState,
+    pub rtt_ms: f64,
+    pub jitter_ms: f64,
+    pub effective_mbps: f64,
+    pub loss_rate: f64,
+    pub queue_delay_ms: f64,
+    pub max_inner_payload: usize,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+}

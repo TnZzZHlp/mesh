@@ -1,0 +1,277 @@
+use mesh_protocol::packet_map::PacketMap;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::path::{MIN_EFFECTIVE_RATE_BPS, PathState, PathStats};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SchedulingMode {
+    /// Default v0.1 mode: per-packet Earliest Estimated Delivery across all eligible paths.
+    PerPacket,
+    /// Manual fallback / baseline mode: pin each flow_id to a single healthy path.
+    PerFlowFallback,
+}
+
+#[derive(Debug, Clone)]
+pub struct SchedulerConfig {
+    pub mode: SchedulingMode,
+    /// Maximum tolerable reorder skew before preferring the flow's previous path for inner TCP.
+    pub reorder_budget: Duration,
+    /// Maximum virtual reservation horizon ahead of `now` so bursts don't self-throttle fast links.
+    pub max_queue_delay: Duration,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            mode: SchedulingMode::PerPacket,
+            reorder_budget: Duration::from_millis(15),
+            max_queue_delay: Duration::from_millis(150),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FlowAffinity {
+    last_path_id: u64,
+    last_est_arrival: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleDecision {
+    pub path_id: u64,
+    pub path_idx: usize,
+    pub est_arrival_us_from_now: u64,
+    pub switched_from_prev: bool,
+}
+
+/// Cross-transport (QUIC/TCP/Relay, IPv4/IPv6 equal-footing) Earliest Estimated Delivery scheduler.
+/// Zero heap allocations on the per-packet hot path; strictly zero static preference for
+/// IPv4 vs IPv6, QUIC vs TCP, or Direct vs Relay.
+pub struct EedScheduler {
+    cfg: SchedulerConfig,
+    rr_cursor: usize,
+    flow_state: PacketMap<u32, FlowAffinity>,
+    pub total_switches: u64,
+}
+
+impl EedScheduler {
+    pub fn new(cfg: SchedulerConfig) -> Self {
+        Self {
+            cfg,
+            rr_cursor: 0,
+            flow_state: PacketMap::with_capacity_and_hasher(256, Default::default()),
+            total_switches: 0,
+        }
+    }
+
+    pub fn mode(&self) -> SchedulingMode {
+        self.cfg.mode
+    }
+
+    pub fn set_mode(&mut self, mode: SchedulingMode) {
+        self.cfg.mode = mode;
+    }
+
+    /// Select the best eligible path for a single packet in-place and immediately reserve its send slot.
+    #[inline]
+    pub fn select_path(
+        &mut self,
+        paths: &mut [PathStats],
+        wire_bytes: usize,
+        flow_id: u32,
+        is_interactive: bool,
+        is_reorder_eligible: bool,
+        now: Instant,
+    ) -> Option<ScheduleDecision> {
+        let n = paths.len();
+        if n == 0 {
+            return None;
+        }
+
+        // Per-flow fallback mode: stick to flow's last healthy path if available.
+        if self.cfg.mode == SchedulingMode::PerFlowFallback
+            && let Some(aff) = self.flow_state.get(&flow_id)
+            && let Some(idx) = paths
+                .iter()
+                .position(|p| p.path_id == aff.last_path_id && is_path_usable(p, wire_bytes))
+        {
+            let est = estimate_arrival(&paths[idx], wire_bytes, is_interactive, now);
+            reserve_slot(&mut paths[idx], wire_bytes, self.cfg.max_queue_delay, now);
+            self.flow_state.insert(
+                flow_id,
+                FlowAffinity {
+                    last_path_id: paths[idx].path_id,
+                    last_est_arrival: est,
+                },
+            );
+            return Some(ScheduleDecision {
+                path_id: paths[idx].path_id,
+                path_idx: idx,
+                est_arrival_us_from_now: est.saturating_duration_since(now).as_micros() as u64,
+                switched_from_prev: false,
+            });
+        }
+
+        let start = self.rr_cursor % n;
+        let mut best_idx: Option<usize> = None;
+        let mut best_arrival: Option<Instant> = None;
+        let mut best_ready: Option<Instant> = None;
+
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let p = &paths[idx];
+            if !is_path_usable(p, wire_bytes) {
+                continue;
+            }
+            let ready = p.reserved_until.max(p.writable_at).max(now);
+            let arrival = estimate_arrival(p, wire_bytes, is_interactive, now);
+
+            let is_better = match (best_arrival, best_ready) {
+                (None, _) => true,
+                (Some(ba), Some(br)) => {
+                    if arrival + Duration::from_micros(50) < ba {
+                        true
+                    } else if ba + Duration::from_micros(50) < arrival {
+                        false
+                    } else {
+                        ready < br
+                    }
+                }
+                _ => false,
+            };
+
+            if is_better {
+                best_idx = Some(idx);
+                best_arrival = Some(arrival);
+                best_ready = Some(ready);
+            }
+        }
+
+        let mut chosen_idx = best_idx?;
+        let mut chosen_arrival = best_arrival?;
+
+        // Order protection for inner TCP (reorder-eligible):
+        // If choosing a much faster path would jump ahead of this flow's already-in-flight packet
+        // by more than reorder_budget, prefer the previous path if it is still Healthy and usable.
+        let prev_aff = self.flow_state.get(&flow_id).copied();
+        if is_reorder_eligible
+            && let Some(aff) = prev_aff
+            && paths[chosen_idx].path_id != aff.last_path_id
+            && aff.last_est_arrival > chosen_arrival + self.cfg.reorder_budget
+            && let Some(prev_idx) = paths.iter().position(|p| {
+                p.path_id == aff.last_path_id
+                    && p.state == PathState::Healthy
+                    && p.reserved_until.max(p.writable_at)
+                        <= chosen_arrival + self.cfg.reorder_budget
+                    && is_path_usable(p, wire_bytes)
+            })
+        {
+            chosen_idx = prev_idx;
+            chosen_arrival = estimate_arrival(&paths[prev_idx], wire_bytes, is_interactive, now);
+        }
+
+        let chosen_id = paths[chosen_idx].path_id;
+        reserve_slot(
+            &mut paths[chosen_idx],
+            wire_bytes,
+            self.cfg.max_queue_delay,
+            now,
+        );
+        self.rr_cursor = (chosen_idx + 1) % n;
+
+        let switched = prev_aff
+            .map(|a| a.last_path_id != chosen_id)
+            .unwrap_or(false);
+        if switched {
+            self.total_switches += 1;
+        }
+
+        self.flow_state.insert(
+            flow_id,
+            FlowAffinity {
+                last_path_id: chosen_id,
+                last_est_arrival: chosen_arrival,
+            },
+        );
+        if self.flow_state.len() > 4096 {
+            self.flow_state.clear();
+        }
+
+        Some(ScheduleDecision {
+            path_id: chosen_id,
+            path_idx: chosen_idx,
+            est_arrival_us_from_now: chosen_arrival.saturating_duration_since(now).as_micros()
+                as u64,
+            switched_from_prev: switched,
+        })
+    }
+}
+
+#[inline]
+fn is_path_usable(p: &PathStats, wire_bytes: usize) -> bool {
+    matches!(p.state, PathState::Healthy | PathState::Degraded)
+        && wire_bytes <= p.max_inner_payload + mesh_protocol::DATA_HEADER_LEN
+}
+
+/// Core Earliest Estimated Delivery formula:
+/// `ready_at = max(now, writable_at, reserved_until)`
+/// `arrival  = ready_at + wire_bytes / effective_rate + forward_delay + risk_penalty`
+#[inline]
+pub fn estimate_arrival(
+    p: &PathStats,
+    wire_bytes: usize,
+    is_interactive: bool,
+    now: Instant,
+) -> Instant {
+    let ready_at = now.max(p.writable_at).max(p.reserved_until);
+    let rate = p.effective_rate_bps.max(MIN_EFFECTIVE_RATE_BPS);
+    let tx_secs = (wire_bytes as f64) / rate;
+
+    let excess_rtt = (p.srtt_us - p.min_rtt_us).max(0.0);
+    let forward_delay_us = if is_interactive {
+        p.srtt_us * 0.5
+    } else {
+        p.min_rtt_us * 0.5 + excess_rtt.min(12_000.0) * 0.25
+    };
+
+    let stale_secs = now.saturating_duration_since(p.last_probe_ok).as_secs_f64();
+    let stale_penalty_us = if stale_secs > 3.0 {
+        (stale_secs - 3.0) * 5_000.0
+    } else {
+        0.0
+    };
+    let bulk_recovery = !is_interactive && p.consecutive_probe_failures == 0 && p.loss_rate < 0.15;
+    let loss_penalty_us = p.loss_rate * if bulk_recovery { 24_000.0 } else { 80_000.0 };
+    let degraded_penalty_us = if p.state == PathState::Degraded {
+        if bulk_recovery { 4_000.0 } else { 25_000.0 }
+    } else {
+        0.0
+    };
+    let interactive_mult = if is_interactive { 2.0 } else { 1.0 };
+    let jitter = if is_interactive {
+        p.rtt_var_us
+    } else {
+        p.rtt_var_us.min(2_000.0)
+    };
+    let risk_penalty_us = (jitter * 0.5 + loss_penalty_us + degraded_penalty_us + stale_penalty_us)
+        * interactive_mult;
+
+    let total_us = (tx_secs * 1_000_000.0) + forward_delay_us + risk_penalty_us;
+    ready_at + Duration::from_micros(total_us.max(0.0) as u64)
+}
+
+#[inline]
+fn reserve_slot(p: &mut PathStats, wire_bytes: usize, max_horizon: Duration, now: Instant) {
+    let ready_at = now.max(p.writable_at).max(p.reserved_until);
+    let rate = p.effective_rate_bps.max(MIN_EFFECTIVE_RATE_BPS);
+    let tx_dur = Duration::from_secs_f64((wire_bytes as f64) / rate);
+    let next_reserved = ready_at + tx_dur;
+    // Clamp virtual reservation horizon so a fast link can ramp above its old estimate
+    // when the actual underlying transport has free buffer space.
+    let cap = now + max_horizon;
+    p.reserved_until = next_reserved.min(cap);
+    p.tx_bytes += wire_bytes as u64;
+    p.tx_packets += 1;
+}

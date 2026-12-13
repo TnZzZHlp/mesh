@@ -1,0 +1,337 @@
+use bytes::{BufMut, Bytes, BytesMut};
+
+use crate::error::ProtocolError;
+
+use std::net::Ipv4Addr;
+
+pub const MAX_FORWARD_HOPS: usize = 4;
+pub const FORWARD_BASE_HEADER_LEN: usize = 8;
+pub const MAX_FORWARD_HEADER_LEN: usize = FORWARD_BASE_HEADER_LEN + MAX_FORWARD_HOPS * 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForwardHeader {
+    pub kind: FrameKind,
+    pub hop_idx: u8,
+    pub hop_count: u8,
+    pub ttl: u8,
+    pub src_vip: Ipv4Addr,
+    pub hops: [Ipv4Addr; MAX_FORWARD_HOPS],
+}
+
+impl ForwardHeader {
+    fn validate(&self, size: usize, mtu: u16) -> Result<(), ProtocolError> {
+        if self.kind != FrameKind::Forward
+            || self.hop_idx >= self.hop_count
+            || self.hop_count as usize > MAX_FORWARD_HOPS
+            || self.ttl == 0
+            || size == 0
+        {
+            return Err(ProtocolError::InvalidForward);
+        }
+        if size > mtu as usize {
+            return Err(ProtocolError::FrameTooLarge {
+                size,
+                limit: mtu as usize,
+            });
+        }
+        Ok(())
+    }
+}
+
+pub fn encode_forward_frame(
+    h: &ForwardHeader,
+    payload: &[u8],
+    mtu: u16,
+) -> Result<Bytes, ProtocolError> {
+    h.validate(payload.len(), mtu)?;
+    let mut buf = BytesMut::with_capacity(MAX_FORWARD_HEADER_LEN + payload.len());
+    buf.extend_from_slice(&[h.kind as u8, h.hop_idx, h.hop_count, h.ttl]);
+    buf.extend_from_slice(&h.src_vip.octets());
+    for ip in &h.hops[..h.hop_count as usize] {
+        buf.extend_from_slice(&ip.octets());
+    }
+    buf.extend_from_slice(payload);
+    Ok(buf.freeze())
+}
+
+pub fn decode_forward_frame(buf: &[u8], mtu: u16) -> Result<(ForwardHeader, &[u8]), ProtocolError> {
+    if buf.len() < FORWARD_BASE_HEADER_LEN {
+        return Err(ProtocolError::InvalidForward);
+    }
+    let end = FORWARD_BASE_HEADER_LEN + buf[2] as usize * 4;
+    let payload = buf.get(end..).ok_or(ProtocolError::InvalidForward)?;
+    let ip = |b: &[u8]| Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+    let mut h = ForwardHeader {
+        kind: FrameKind::try_from(buf[0])?,
+        hop_idx: buf[1],
+        hop_count: buf[2],
+        ttl: buf[3],
+        src_vip: ip(&buf[4..8]),
+        hops: [Ipv4Addr::UNSPECIFIED; MAX_FORWARD_HOPS],
+    };
+    h.validate(payload.len(), mtu)?;
+    for (slot, bytes) in h
+        .hops
+        .iter_mut()
+        .zip(buf[FORWARD_BASE_HEADER_LEN..end].chunks_exact(4))
+    {
+        *slot = ip(bytes);
+    }
+    Ok((h, payload))
+}
+
+pub fn advance_forward_frame(buf: &[u8], mtu: u16) -> Result<(Ipv4Addr, Bytes), ProtocolError> {
+    let (mut h, payload) = decode_forward_frame(buf, mtu)?;
+    if h.ttl <= 1 || h.hop_idx + 1 >= h.hop_count {
+        return Err(ProtocolError::InvalidForward);
+    }
+    h.hop_idx += 1;
+    h.ttl -= 1;
+    Ok((
+        h.hops[h.hop_idx as usize],
+        encode_forward_frame(&h, payload, mtu)?,
+    ))
+}
+
+pub const PROTOCOL_VERSION: u8 = 1;
+pub const DEFAULT_INNER_MTU: u16 = 1120;
+pub const DATA_HEADER_LEN: usize = 24;
+pub const CONTROL_HEADER_LEN: usize = 4;
+pub const MAX_CONTROL_FRAME_LEN: usize = 16 * 1024; // 16 KiB
+pub const MAX_DATA_FRAME_LEN: usize = DATA_HEADER_LEN + 9000;
+
+/// Bit flags for DataHeader::flags. Bits 2..=7 are reserved and MUST be 0.
+pub const FLAG_INTERACTIVE: u8 = 0b0000_0001;
+pub const FLAG_REORDER_ELIGIBLE: u8 = 0b0000_0010;
+pub const VALID_DATA_FLAGS_MASK: u8 = FLAG_INTERACTIVE | FLAG_REORDER_ELIGIBLE;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    Data = 1,
+    Control = 2,
+    Forward = 3,
+}
+
+impl TryFrom<u8> for FrameKind {
+    type Error = ProtocolError;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            1 => Ok(Self::Data),
+            2 => Ok(Self::Control),
+            3 => Ok(Self::Forward),
+            other => Err(ProtocolError::InvalidFrameKind(other)),
+        }
+    }
+}
+
+/// Fixed 24-byte network-byte-order header for every inner IP data packet.
+/// Layout:
+/// - `kind: u8` (= 1 for Data)
+/// - `flags: u8` (bit 0 = interactive, bit 1 = reorder_eligible, bits 2..7 = 0)
+/// - `reserved: u16` (MUST be 0)
+/// - `packet_seq: u64` (per-session monotonic sequence number in one direction)
+/// - `flow_id: u32` (per-session unique flow identifier, never reused within epoch)
+/// - `flow_seq: u64` (per-flow sequence starting from 0 for bounded reordering)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataHeader {
+    pub kind: FrameKind,
+    pub flags: u8,
+    pub reserved: u16,
+    pub packet_seq: u64,
+    pub flow_id: u32,
+    pub flow_seq: u64,
+}
+
+impl DataHeader {
+    pub fn new(flags: u8, packet_seq: u64, flow_id: u32, flow_seq: u64) -> Self {
+        Self {
+            kind: FrameKind::Data,
+            flags: flags & VALID_DATA_FLAGS_MASK,
+            reserved: 0,
+            packet_seq,
+            flow_id,
+            flow_seq,
+        }
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        (self.flags & FLAG_INTERACTIVE) != 0
+    }
+
+    pub fn is_reorder_eligible(&self) -> bool {
+        (self.flags & FLAG_REORDER_ELIGIBLE) != 0
+    }
+
+    pub fn encode(&self, out: &mut [u8; DATA_HEADER_LEN]) {
+        out[0] = self.kind as u8;
+        out[1] = self.flags;
+        out[2..4].copy_from_slice(&self.reserved.to_be_bytes());
+        out[4..12].copy_from_slice(&self.packet_seq.to_be_bytes());
+        out[12..16].copy_from_slice(&self.flow_id.to_be_bytes());
+        out[16..24].copy_from_slice(&self.flow_seq.to_be_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < DATA_HEADER_LEN {
+            return Err(ProtocolError::Truncated {
+                expected: DATA_HEADER_LEN,
+                actual: buf.len(),
+            });
+        }
+        let kind = FrameKind::try_from(buf[0])?;
+        if kind != FrameKind::Data {
+            return Err(ProtocolError::InvalidFrameKind(buf[0]));
+        }
+        let flags = buf[1];
+        if (flags & !VALID_DATA_FLAGS_MASK) != 0 {
+            return Err(ProtocolError::NonZeroReserved("DataHeader.flags"));
+        }
+        let reserved = u16::from_be_bytes([buf[2], buf[3]]);
+        if reserved != 0 {
+            return Err(ProtocolError::NonZeroReserved("DataHeader.reserved"));
+        }
+        let packet_seq = u64::from_be_bytes(buf[4..12].try_into().unwrap());
+        let flow_id = u32::from_be_bytes(buf[12..16].try_into().unwrap());
+        let flow_seq = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+        Ok(Self {
+            kind,
+            flags,
+            reserved,
+            packet_seq,
+            flow_id,
+            flow_seq,
+        })
+    }
+}
+
+/// Encode a complete data frame (24-byte header + IP payload) for QUIC DATAGRAM.
+/// No TCP length prefix is added.
+pub fn encode_data_datagram(
+    header: &DataHeader,
+    ip_payload: &[u8],
+    max_inner_mtu: u16,
+) -> Result<Bytes, ProtocolError> {
+    let limit = usize::from(max_inner_mtu);
+    if ip_payload.len() > limit {
+        return Err(ProtocolError::FrameTooLarge {
+            size: ip_payload.len(),
+            limit,
+        });
+    }
+    let mut buf = BytesMut::with_capacity(DATA_HEADER_LEN + ip_payload.len());
+    let mut hdr = [0u8; DATA_HEADER_LEN];
+    header.encode(&mut hdr);
+    buf.put_slice(&hdr);
+    buf.put_slice(ip_payload);
+    Ok(buf.freeze())
+}
+
+/// Decode a data frame (24-byte header + IP payload), enforcing `max_inner_mtu`.
+pub fn decode_data_frame(
+    buf: &[u8],
+    max_inner_mtu: u16,
+) -> Result<(DataHeader, &[u8]), ProtocolError> {
+    let limit = DATA_HEADER_LEN + usize::from(max_inner_mtu);
+    if buf.len() > limit {
+        return Err(ProtocolError::FrameTooLarge {
+            size: buf.len(),
+            limit,
+        });
+    }
+    let header = DataHeader::decode(buf)?;
+    let payload = &buf[DATA_HEADER_LEN..];
+    if payload.is_empty() {
+        return Err(ProtocolError::Truncated {
+            expected: DATA_HEADER_LEN + 1,
+            actual: buf.len(),
+        });
+    }
+    Ok((header, payload))
+}
+
+/// Encode a control frame: `[kind=2: u8][version: u8][reserved=0: u16][cbor_payload]`.
+pub fn encode_control_frame(cbor_payload: &[u8]) -> Result<Bytes, ProtocolError> {
+    let total = CONTROL_HEADER_LEN + cbor_payload.len();
+    if total > MAX_CONTROL_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge {
+            size: total,
+            limit: MAX_CONTROL_FRAME_LEN,
+        });
+    }
+    let mut buf = BytesMut::with_capacity(total);
+    buf.put_u8(FrameKind::Control as u8);
+    buf.put_u8(PROTOCOL_VERSION);
+    buf.put_u16(0);
+    buf.put_slice(cbor_payload);
+    Ok(buf.freeze())
+}
+
+/// Decode a control frame header and return the CBOR payload slice.
+pub fn decode_control_frame(buf: &[u8]) -> Result<&[u8], ProtocolError> {
+    if buf.len() > MAX_CONTROL_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge {
+            size: buf.len(),
+            limit: MAX_CONTROL_FRAME_LEN,
+        });
+    }
+    if buf.len() < CONTROL_HEADER_LEN {
+        return Err(ProtocolError::Truncated {
+            expected: CONTROL_HEADER_LEN,
+            actual: buf.len(),
+        });
+    }
+    let kind = FrameKind::try_from(buf[0])?;
+    if kind != FrameKind::Control {
+        return Err(ProtocolError::InvalidFrameKind(buf[0]));
+    }
+    let version = buf[1];
+    if version != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion(version));
+    }
+    let reserved = u16::from_be_bytes([buf[2], buf[3]]);
+    if reserved != 0 {
+        return Err(ProtocolError::NonZeroReserved("ControlHeader.reserved"));
+    }
+    Ok(&buf[CONTROL_HEADER_LEN..])
+}
+
+/// Wrap any already-encoded frame with a 2-byte big-endian TCP length prefix.
+pub fn wrap_tcp_frame(frame: &[u8], max_frame_len: usize) -> Result<Bytes, ProtocolError> {
+    if frame.is_empty() {
+        return Err(ProtocolError::Truncated {
+            expected: 1,
+            actual: 0,
+        });
+    }
+    if frame.len() > max_frame_len || frame.len() > usize::from(u16::MAX) {
+        return Err(ProtocolError::FrameTooLarge {
+            size: frame.len(),
+            limit: max_frame_len.min(usize::from(u16::MAX)),
+        });
+    }
+    let mut buf = BytesMut::with_capacity(2 + frame.len());
+    buf.put_u16(frame.len() as u16);
+    buf.put_slice(frame);
+    Ok(buf.freeze())
+}
+
+/// Validate a TCP u16 length prefix BEFORE allocating a receive buffer.
+pub fn validate_tcp_frame_len(len: u16, max_inner_mtu: u16) -> Result<usize, ProtocolError> {
+    let n = usize::from(len);
+    let max_allowed = MAX_CONTROL_FRAME_LEN.max(DATA_HEADER_LEN + usize::from(max_inner_mtu));
+    if n == 0 {
+        return Err(ProtocolError::Truncated {
+            expected: 1,
+            actual: 0,
+        });
+    }
+    if n > max_allowed {
+        return Err(ProtocolError::FrameTooLarge {
+            size: n,
+            limit: max_allowed,
+        });
+    }
+    Ok(n)
+}

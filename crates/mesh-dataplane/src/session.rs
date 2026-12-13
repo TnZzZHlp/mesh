@@ -1,0 +1,1188 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use bytes::{BufMut, Bytes, BytesMut};
+use mesh_protocol::{
+    CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM, CAP_TCP_FRAMED, ControlMessage, DATA_HEADER_LEN,
+    DataHeader, DeliveryReport, FLAG_INTERACTIVE, FLAG_REORDER_ELIGIBLE, FlowKey, IPPROTO_TCP,
+    NodeId, PROTOCOL_VERSION, ParsedIpv4, PeerHello, ProbePing, ProbePong, RootKeyFingerprint,
+    decode_data_frame, parse_ipv4,
+};
+use mesh_transport::{
+    QUIC_DGRAM_BUF_BYTES, QuicPeerConn, TcpPeerConn, TcpPeerSender, TransportError,
+};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::path::{PathDiagnostic, PathIdentity, PathState, PathStats, TransportKind};
+use crate::reorder::ReorderBuffer;
+use crate::scheduler::{EedScheduler, SchedulerConfig, SchedulingMode};
+
+/// Sender handle for an attached transport path (QUIC or TCP/RelayTcp).
+#[derive(Clone)]
+pub enum PathSender {
+    Quic(Arc<QuicPeerConn>),
+    Tcp(TcpPeerSender),
+}
+
+impl PathSender {
+    #[inline]
+    pub fn send_data(&self, frame: Bytes) -> Result<(), TransportError> {
+        match self {
+            PathSender::Quic(q) => q.send_data(frame),
+            PathSender::Tcp(t) => t.try_send_data(frame),
+        }
+    }
+
+    pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), TransportError> {
+        match self {
+            PathSender::Quic(q) => q.send_control(msg).await,
+            PathSender::Tcp(t) => t.send_control(msg).await,
+        }
+    }
+
+    /// Approximate bytes currently buffered in the underlying transport send queue.
+    #[inline]
+    pub fn queued_bytes_approx(&self) -> usize {
+        match self {
+            PathSender::Quic(q) => {
+                QUIC_DGRAM_BUF_BYTES.saturating_sub(q.datagram_send_buffer_space())
+            }
+            PathSender::Tcp(t) => t.queued_bytes_approx(),
+        }
+    }
+
+    /// True if the underlying transport send queue is near capacity (> 75% full).
+    #[inline]
+    pub fn is_congested(&self) -> bool {
+        match self {
+            PathSender::Quic(q) => q.datagram_send_buffer_space() < QUIC_DGRAM_BUF_BYTES / 4,
+            PathSender::Tcp(t) => t.queue_len_approx() > (t.queue_cap() * 3) / 4,
+        }
+    }
+}
+
+/// TX-side hot-path state: contiguous `path_stats` slice and reusable `tx_slab` enable
+/// zero-allocation per-packet framing and EED scheduling.
+struct TxState {
+    queue_sample: Option<(Instant, u8)>,
+    peer_boot_epoch: Option<u64>,
+    inner_mtu: u16,
+    next_packet_seq: u64,
+    next_flow_id: u32,
+    flow_ids: mesh_protocol::packet_map::PacketMap<FlowKey, (u32, u64)>,
+    fragment_flow_seq: u64,
+    scheduler: EedScheduler,
+    /// Reusable 256 KiB slab for zero-malloc per-packet frame creation (`split().freeze()`).
+    tx_slab: BytesMut,
+    /// Parallel contiguous arrays: `path_stats[i]` corresponds to `path_senders[i]`.
+    path_stats: Vec<PathStats>,
+    path_senders: Vec<PathIo>,
+}
+
+struct PathIo {
+    sender: PathSender,
+    rx: Arc<PathRxCounters>,
+}
+
+#[derive(Default)]
+struct PathRxCounters {
+    bytes: AtomicU64,
+    packets: AtomicU64,
+}
+
+impl PathRxCounters {
+    fn record(&self, bytes: u64, packets: u64) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.packets.fetch_add(packets, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Default)]
+struct RxHandlers {
+    sink: Option<FastRxSink>,
+    batch_sink: Option<FastRxBatchSink>,
+    forward: Option<ForwardRxHandler>,
+}
+
+struct RxLoop {
+    updates: watch::Receiver<RxHandlers>,
+    handlers: RxHandlers,
+    ready: Vec<Bytes>,
+    decoded: Vec<(Option<(u32, u64)>, Bytes)>,
+}
+
+impl RxLoop {
+    fn new(mut updates: watch::Receiver<RxHandlers>) -> Self {
+        let handlers = updates.borrow_and_update().clone();
+        Self {
+            updates,
+            handlers,
+            ready: Vec::with_capacity(64),
+            decoded: Vec::with_capacity(64),
+        }
+    }
+}
+
+type BatchWrite<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+pub type FastRxBatchSink =
+    Arc<dyn for<'a> Fn(NodeId, &'a mut Vec<Bytes>) -> Option<BatchWrite<'a>> + Send + Sync>;
+
+/// Optional synchronous zero-hop RX sink (returns `true` if packet was delivered directly to TUN,
+/// or `false` to fall back to the async `inbound_ip_tx` channel).
+pub type FastRxSink = Arc<dyn Fn(NodeId, &[u8]) -> bool + Send + Sync>;
+pub type ForwardRxHandler = Arc<dyn Fn(NodeId, Bytes) + Send + Sync>;
+
+/// Logical session with a single peer across multiple heterogeneous paths (QUIC, TCP, RelayTcp).
+/// Split TX/RX locks (`std::sync::Mutex`) eliminate async mutex overhead and TX/RX contention.
+pub struct PeerSession {
+    peer_node_id: NodeId,
+    local_node_id: NodeId,
+    local_boot_epoch: u64,
+    network_uuid: [u8; 16],
+    root_fingerprint: RootKeyFingerprint,
+    probe_interval: watch::Sender<Duration>,
+    paths_closed: watch::Sender<()>,
+    next_path_id: AtomicU64,
+    tx: Arc<StdMutex<TxState>>,
+    rx: Arc<StdMutex<ReorderBuffer>>,
+    probes: Arc<StdMutex<HashMap<u64, HashMap<u64, Instant>>>>,
+    handlers: watch::Sender<RxHandlers>,
+    inbound_ip_tx: mpsc::Sender<(NodeId, Bytes)>,
+}
+
+#[derive(Default)]
+pub struct IpBatch<'a> {
+    peer: Option<Arc<PeerSession>>,
+    packets: Vec<(&'a [u8], ParsedIpv4)>,
+}
+
+impl<'a> IpBatch<'a> {
+    pub fn push(&mut self, peer: &Arc<PeerSession>, pkt: &'a [u8], parsed: ParsedIpv4) -> usize {
+        let mut dropped = 0;
+        if !self.peer.as_ref().is_some_and(|p| Arc::ptr_eq(p, peer)) {
+            dropped = self.flush();
+            self.peer = Some(peer.clone());
+        }
+        self.packets.push((pkt, parsed));
+        dropped
+    }
+
+    pub fn flush(&mut self) -> usize {
+        let Some(peer) = self.peer.take() else {
+            return 0;
+        };
+        let dropped = self.packets.len() - peer.send_ip_batch(&self.packets);
+        self.packets.clear();
+        dropped
+    }
+}
+
+impl PeerSession {
+    pub fn new(
+        local_node_id: NodeId,
+        local_boot_epoch: u64,
+        peer_node_id: NodeId,
+        network_uuid: [u8; 16],
+        root_fingerprint: RootKeyFingerprint,
+        inner_mtu: u16,
+        scheduler_cfg: SchedulerConfig,
+        inbound_ip_tx: mpsc::Sender<(NodeId, Bytes)>,
+    ) -> Arc<Self> {
+        let session = Arc::new(Self {
+            local_node_id,
+            local_boot_epoch,
+            network_uuid,
+            root_fingerprint,
+            probe_interval: watch::Sender::new(Duration::from_secs(1)),
+            paths_closed: watch::Sender::new(()),
+            peer_node_id,
+            next_path_id: AtomicU64::new(1),
+            tx: Arc::new(StdMutex::new(TxState {
+                queue_sample: None,
+                peer_boot_epoch: None,
+                inner_mtu,
+                next_packet_seq: 1,
+                next_flow_id: 1,
+                flow_ids: mesh_protocol::packet_map::PacketMap::with_capacity_and_hasher(
+                    256,
+                    Default::default(),
+                ),
+                fragment_flow_seq: 0,
+                scheduler: EedScheduler::new(scheduler_cfg),
+                tx_slab: BytesMut::with_capacity(256 * 1024),
+                path_stats: Vec::with_capacity(8),
+                path_senders: Vec::with_capacity(8),
+            })),
+            rx: Arc::new(StdMutex::new(ReorderBuffer::default())),
+            probes: Arc::new(StdMutex::new(HashMap::new())),
+            handlers: watch::channel(RxHandlers::default()).0,
+            inbound_ip_tx,
+        });
+
+        // Periodic reorder-buffer expiry flusher (every 5ms)
+        let weak = Arc::downgrade(&session);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(5));
+            loop {
+                interval.tick().await;
+                let Some(sess) = weak.upgrade() else { break };
+                let flushed = {
+                    let mut rb = sess.rx.lock().unwrap();
+                    rb.flush_expired(Instant::now())
+                };
+                for pkt in flushed {
+                    let _ = sess.inbound_ip_tx.send((peer_node_id, pkt)).await;
+                }
+            }
+        });
+
+        session
+    }
+
+    pub async fn peer_node_id(&self) -> NodeId {
+        self.peer_node_id
+    }
+
+    pub async fn set_scheduling_mode(&self, mode: SchedulingMode) {
+        self.tx.lock().unwrap().scheduler.set_mode(mode);
+    }
+
+    pub fn set_fast_rx_batch_sink(&self, sink: FastRxBatchSink) {
+        self.handlers.send_modify(|h| h.batch_sink = Some(sink));
+    }
+
+    pub fn set_fast_rx_sink(&self, sink: FastRxSink) {
+        self.handlers.send_modify(|h| h.sink = Some(sink));
+    }
+
+    /// Perform PeerHello handshake over a newly authenticated QUIC path and attach it to this session.
+    pub async fn attach_quic_path(
+        self: &Arc<Self>,
+        conn: QuicPeerConn,
+        identity: PathIdentity,
+    ) -> Result<u64, TransportError> {
+        let generation = self.paths_closed.subscribe();
+        let peer_id = conn.peer_node_id();
+        let (expected_peer, inner_mtu) = {
+            let st = self.tx.lock().unwrap();
+            (self.peer_node_id, st.inner_mtu)
+        };
+        if peer_id != expected_peer {
+            return Err(TransportError::PeerIdentityMismatch {
+                expected: expected_peer.to_hex(),
+                actual: peer_id.to_hex(),
+            });
+        }
+
+        let max_payload = conn.max_inner_payload();
+        if max_payload < usize::from(inner_mtu) {
+            return Err(TransportError::MtuTooSmall {
+                usable: max_payload,
+                required: usize::from(inner_mtu),
+            });
+        }
+
+        let hello = self.build_peer_hello(inner_mtu);
+        conn.send_control(&ControlMessage::PeerHello(hello)).await?;
+        let remote_msg = conn.recv_control().await?;
+        self.validate_peer_hello(remote_msg, peer_id)?;
+
+        // Simultaneous-dial deduplication keyed by (local_ip, remote_ip, Quic) so multi-NIC
+        // paths to the same remote IP remain distinct while duplicate dials on the same pair drop.
+        {
+            let st = self.tx.lock().unwrap();
+            let req_local_ip = identity.local_addr.map(|a| a.ip());
+            if st.path_stats.iter().any(|p| {
+                p.state != PathState::Down
+                    && p.identity.transport == TransportKind::Quic
+                    && p.identity.remote_addr.ip() == identity.remote_addr.ip()
+                    && p.identity.local_addr.map(|a| a.ip()) == req_local_ip
+            }) {
+                debug!(%peer_id, ?identity, "deduplicating simultaneous QUIC path on same (local_ip, remote_ip)");
+                conn.close("duplicate path");
+                return Ok(0);
+            }
+        }
+
+        let path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
+        let conn = Arc::new(conn);
+        let now = Instant::now();
+        let mut stats = PathStats::new(path_id, identity.clone(), max_payload, now);
+        let rx = Arc::new(PathRxCounters::default());
+        stats.record_probe_rtt(conn.rtt().max(Duration::from_micros(200)), now);
+
+        {
+            let mut st = self.tx.lock().unwrap();
+            if generation.has_changed().unwrap_or(true) {
+                return Err(TransportError::Closed(
+                    "paths reset during handshake".into(),
+                ));
+            }
+            st.path_stats.push(stats);
+            st.path_senders.push(PathIo {
+                sender: PathSender::Quic(conn.clone()),
+                rx: rx.clone(),
+            });
+            st.queue_sample = None;
+        }
+        info!(%peer_id, path_id, ?identity, "attached QUIC path to PeerSession");
+
+        self.spawn_quic_path_loops(path_id, conn, inner_mtu, rx);
+        Ok(path_id)
+    }
+
+    /// Perform PeerHello handshake over a newly authenticated TCP/TLS (or relayed) path and attach it.
+    pub async fn attach_tcp_path(
+        self: &Arc<Self>,
+        mut conn: TcpPeerConn,
+        identity: PathIdentity,
+    ) -> Result<u64, TransportError> {
+        let generation = self.paths_closed.subscribe();
+        let peer_id = conn.peer_node_id();
+        let (expected_peer, inner_mtu) = {
+            let st = self.tx.lock().unwrap();
+            (self.peer_node_id, st.inner_mtu)
+        };
+        if peer_id != expected_peer {
+            return Err(TransportError::PeerIdentityMismatch {
+                expected: expected_peer.to_hex(),
+                actual: peer_id.to_hex(),
+            });
+        }
+
+        let hello = self.build_peer_hello(inner_mtu);
+        conn.send_control(&ControlMessage::PeerHello(hello)).await?;
+        let remote_msg = conn.recv_control().await?;
+        self.validate_peer_hello(remote_msg, peer_id)?;
+
+        // Simultaneous-dial deduplication keyed by (local_ip, remote_ip, transport, relay_node_id)
+        {
+            let st = self.tx.lock().unwrap();
+            let req_local_ip = identity.local_addr.map(|a| a.ip());
+            if st.path_stats.iter().any(|p| {
+                p.state != PathState::Down
+                    && p.identity.transport == identity.transport
+                    && p.identity.remote_addr.ip() == identity.remote_addr.ip()
+                    && p.identity.local_addr.map(|a| a.ip()) == req_local_ip
+                    && p.identity.relay_node_id == identity.relay_node_id
+            }) {
+                debug!(%peer_id, ?identity, "deduplicating simultaneous TCP/Relay path");
+                return Ok(0);
+            }
+        }
+
+        let (sender, receiver) = conn.split();
+        let path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let mut stats = PathStats::new(path_id, identity.clone(), usize::from(inner_mtu), now);
+        let rx = Arc::new(PathRxCounters::default());
+        stats.state = PathState::Healthy;
+
+        {
+            let mut st = self.tx.lock().unwrap();
+            if generation.has_changed().unwrap_or(true) {
+                return Err(TransportError::Closed(
+                    "paths reset during handshake".into(),
+                ));
+            }
+            st.path_stats.push(stats);
+            st.path_senders.push(PathIo {
+                sender: PathSender::Tcp(sender.clone()),
+                rx: rx.clone(),
+            });
+            st.queue_sample = None;
+        }
+        info!(%peer_id, path_id, ?identity, "attached TCP/TLS path to PeerSession");
+
+        self.spawn_tcp_path_loops(path_id, generation, receiver, inner_mtu, rx);
+        Ok(path_id)
+    }
+
+    /// Route an outbound IPv4 packet through the zero-allocation EED scheduler onto the best healthy path.
+    #[inline]
+    pub async fn send_ip_packet(&self, ip_pkt: &[u8]) -> Result<u64, TransportError> {
+        let parsed = parse_ipv4(ip_pkt)?;
+        self.send_ip_packet_parsed(ip_pkt, &parsed).await
+    }
+
+    pub async fn send_ip_packet_parsed(
+        &self,
+        ip_pkt: &[u8],
+        parsed: &ParsedIpv4,
+    ) -> Result<u64, TransportError> {
+        self.send_scheduled(|st| Self::prepare_ip(st, ip_pkt, parsed))
+    }
+
+    fn prepare_ip(
+        st: &mut TxState,
+        ip_pkt: &[u8],
+        parsed: &ParsedIpv4,
+    ) -> Result<(Bytes, u32, bool, bool), TransportError> {
+        let inner_mtu = st.inner_mtu;
+
+        let (flow_id, flow_seq, flags) = if parsed.is_fragment || parsed.flow_key.is_none() {
+            let seq = st.fragment_flow_seq;
+            st.fragment_flow_seq += 1;
+            let f = if parsed.is_interactive_hint {
+                FLAG_INTERACTIVE
+            } else {
+                0
+            };
+            (0u32, seq, f)
+        } else {
+            let fk = parsed.flow_key.unwrap();
+            let next_fid = st.next_flow_id;
+            let (fid, fseq, inserted) = {
+                let mut inserted = false;
+                let entry = st.flow_ids.entry(fk).or_insert_with(|| {
+                    inserted = true;
+                    (next_fid, 0)
+                });
+                let fid = entry.0;
+                let fseq = entry.1;
+                entry.1 += 1;
+                (fid, fseq, inserted)
+            };
+            if inserted {
+                st.next_flow_id = st.next_flow_id.wrapping_add(1).max(1);
+            }
+
+            let mut f = 0u8;
+            if parsed.is_interactive_hint {
+                f |= FLAG_INTERACTIVE;
+            }
+            if parsed.proto == IPPROTO_TCP {
+                f |= FLAG_REORDER_ELIGIBLE;
+            }
+            (fid, fseq, f)
+        };
+
+        let pkt_seq = st.next_packet_seq;
+        st.next_packet_seq += 1;
+        let hdr = DataHeader::new(flags, pkt_seq, flow_id, flow_seq);
+        let wire_bytes = DATA_HEADER_LEN + ip_pkt.len();
+        if ip_pkt.len() > usize::from(inner_mtu) {
+            return Err(TransportError::Protocol(
+                mesh_protocol::ProtocolError::FrameTooLarge {
+                    size: ip_pkt.len(),
+                    limit: usize::from(inner_mtu),
+                },
+            ));
+        }
+        if st.tx_slab.capacity() < wire_bytes {
+            st.tx_slab = BytesMut::with_capacity(256 * 1024);
+        }
+        let mut hdr_bytes = [0u8; DATA_HEADER_LEN];
+        hdr.encode(&mut hdr_bytes);
+        st.tx_slab.put_slice(&hdr_bytes);
+        st.tx_slab.put_slice(ip_pkt);
+        let frame = st.tx_slab.split().freeze();
+
+        Ok((
+            frame,
+            flow_id,
+            hdr.is_interactive(),
+            hdr.is_reorder_eligible(),
+        ))
+    }
+
+    pub fn send_ip_batch(&self, packets: &[(&[u8], ParsedIpv4)]) -> usize {
+        let mut sent = 0;
+        for chunk in packets.chunks(128) {
+            let mut groups: Vec<(u64, PathSender, Vec<Bytes>)> = Vec::new();
+            let now = Instant::now();
+            {
+                let mut st = self.tx.lock().unwrap();
+                for (pkt, parsed) in chunk {
+                    let size = if groups.is_empty() {
+                        chunk.len() as u8
+                    } else {
+                        0
+                    };
+                    if let Ok(frame) = Self::prepare_ip(&mut st, pkt, parsed)
+                        && let Ok((id, sender, frame)) = Self::schedule(&mut st, frame, now, size)
+                    {
+                        if let Some((_, _, frames)) = groups.iter_mut().find(|g| g.0 == id) {
+                            frames.push(frame);
+                        } else {
+                            let mut frames = Vec::with_capacity(chunk.len());
+                            frames.push(frame);
+                            groups.push((id, sender.clone(), frames));
+                        }
+                    }
+                }
+            }
+            for (id, sender, frames) in groups {
+                let count = frames.len();
+                let failure = match sender {
+                    PathSender::Tcp(t) => match t.try_send_batch(frames) {
+                        Ok(()) => {
+                            sent += count;
+                            None
+                        }
+                        Err(err) => Some(err),
+                    },
+                    PathSender::Quic(q) => {
+                        let mut failure = None;
+                        for frame in frames {
+                            match q.send_data(frame) {
+                                Ok(()) => sent += 1,
+                                Err(err)
+                                    if matches!(
+                                        failure,
+                                        None | Some(TransportError::QueueFull)
+                                    ) =>
+                                {
+                                    failure = Some(err)
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        failure
+                    }
+                };
+                if let Some(err) = failure {
+                    Self::record_failure(&mut self.tx.lock().unwrap(), id, &err, now);
+                }
+            }
+        }
+        sent
+    }
+
+    pub fn set_forward_rx_handler(&self, handler: ForwardRxHandler) {
+        self.handlers.send_modify(|h| h.forward = Some(handler));
+    }
+
+    pub async fn best_direct_link_metric(&self) -> Option<(f32, f32, f32)> {
+        self.tx
+            .lock()
+            .unwrap()
+            .path_stats
+            .iter()
+            .filter(|p| {
+                p.state != PathState::Down && p.identity.transport != TransportKind::RelayTcp
+            })
+            .min_by(|a, b| {
+                (a.srtt_us + a.loss_rate * 300000.).total_cmp(&(b.srtt_us + b.loss_rate * 300000.))
+            })
+            .map(|p| {
+                (
+                    (p.srtt_us / 1000.) as f32,
+                    p.loss_rate as f32,
+                    (p.effective_rate_bps * 8. / 1e6) as f32,
+                )
+            })
+    }
+
+    pub async fn has_usable_direct_path(&self) -> bool {
+        self.best_direct_link_metric().await.is_some()
+    }
+
+    pub async fn send_raw_frame(
+        &self,
+        frame: Bytes,
+        is_interactive: bool,
+    ) -> Result<u64, TransportError> {
+        self.send_scheduled(|_| Ok((frame, 0, is_interactive, false)))
+    }
+
+    fn send_scheduled(
+        &self,
+        prepare: impl FnOnce(&mut TxState) -> Result<(Bytes, u32, bool, bool), TransportError>,
+    ) -> Result<u64, TransportError> {
+        let now = Instant::now();
+        let (id, sender, frame) = {
+            let mut st = self.tx.lock().unwrap();
+            let frame = prepare(&mut st)?;
+            let (id, sender, frame) = Self::schedule(&mut st, frame, now, 1)?;
+            (id, sender.clone(), frame)
+        };
+        sender.send_data(frame).inspect_err(|err| {
+            Self::record_failure(&mut self.tx.lock().unwrap(), id, err, now);
+        })?;
+        Ok(id)
+    }
+
+    fn record_failure(st: &mut TxState, id: u64, err: &TransportError, now: Instant) {
+        if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == id) {
+            if matches!(err, TransportError::QueueFull) {
+                p.record_backpressure(Duration::from_millis(2), now);
+            } else {
+                p.mark_down();
+            }
+        }
+    }
+
+    fn schedule(
+        st: &mut TxState,
+        (frame, flow_id, interactive, reorder): (Bytes, u32, bool, bool),
+        now: Instant,
+        batch_size: u8,
+    ) -> Result<(u64, &PathSender, Bytes), TransportError> {
+        let wire_bytes = frame.len();
+        // Reflect actual transport queue depth into `reserved_until` / `writable_at` before scheduling
+        let sample_queues = match &mut st.queue_sample {
+            _ if batch_size == 0 => false,
+            Some((at, n))
+                if n.saturating_add(batch_size) <= 16
+                    && now.duration_since(*at) < Duration::from_micros(100) =>
+            {
+                *n += batch_size;
+                false
+            }
+            _ => {
+                st.queue_sample = Some((now, batch_size));
+                true
+            }
+        };
+        if sample_queues {
+            for i in 0..st.path_stats.len() {
+                if st.path_stats[i].state == PathState::Down {
+                    continue;
+                }
+                let sender = &st.path_senders[i].sender;
+                let queued = sender.queued_bytes_approx();
+                let congested = match sender {
+                    PathSender::Quic(_) => queued >= QUIC_DGRAM_BUF_BYTES * 3 / 4,
+                    PathSender::Tcp(t) => t.queue_len_approx() >= t.queue_cap() * 3 / 4,
+                };
+                if congested {
+                    st.queue_sample = None;
+                }
+                st.path_stats[i].observe_queue(queued, congested, now);
+            }
+        }
+
+        let TxState {
+            ref mut scheduler,
+            ref mut path_stats,
+            ref path_senders,
+            ..
+        } = *st;
+
+        let Some(decision) =
+            scheduler.select_path(path_stats, wire_bytes, flow_id, interactive, reorder, now)
+        else {
+            return Err(TransportError::Closed("no healthy path available".into()));
+        };
+
+        let sender = &path_senders[decision.path_idx].sender;
+        Ok((decision.path_id, sender, frame))
+    }
+
+    pub async fn diagnostics(&self) -> Vec<PathDiagnostic> {
+        let now = Instant::now();
+        let st = self.tx.lock().unwrap();
+        st.path_stats
+            .iter()
+            .zip(&st.path_senders)
+            .map(|(p, io)| PathDiagnostic {
+                path_id: p.path_id,
+                identity: p.identity.clone(),
+                state: p.state,
+                rtt_ms: p.srtt_us / 1000.0,
+                jitter_ms: p.rtt_var_us / 1000.0,
+                effective_mbps: (p.effective_rate_bps * 8.0) / 1_000_000.0,
+                loss_rate: p.loss_rate,
+                queue_delay_ms: p.queue_delay_ms(now),
+                max_inner_payload: p.max_inner_payload,
+                tx_bytes: p.tx_bytes,
+                rx_bytes: io.rx.bytes.load(Ordering::Relaxed),
+                tx_packets: p.tx_packets,
+                rx_packets: io.rx.packets.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+
+    pub async fn mark_path_down(&self, path_id: u64) {
+        let mut st = self.tx.lock().unwrap();
+        if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == path_id) {
+            p.mark_down();
+        }
+    }
+
+    pub fn set_probe_interval(&self, interval: Duration) {
+        let interval = interval.max(Duration::from_millis(5));
+        self.probe_interval.send_if_modified(|old| {
+            let changed = *old != interval;
+            *old = interval;
+            changed
+        });
+    }
+
+    pub async fn close_all_paths(&self, reason: &str) {
+        let mut st = self.tx.lock().unwrap();
+        self.paths_closed.send_replace(());
+        self.probes.lock().unwrap().clear();
+        for p in st.path_stats.iter_mut() {
+            p.mark_down();
+        }
+        for s in st.path_senders.iter() {
+            if let PathSender::Quic(q) = &s.sender {
+                q.close(reason);
+            }
+        }
+        st.path_stats.clear();
+        st.path_senders.clear();
+    }
+
+    pub async fn total_switches(&self) -> u64 {
+        self.tx.lock().unwrap().scheduler.total_switches
+    }
+
+    pub async fn has_active_path_to(&self, addr: SocketAddr, transport: TransportKind) -> bool {
+        let st = self.tx.lock().unwrap();
+        st.path_stats.iter().any(|p| {
+            p.state != PathState::Down
+                && p.identity.transport == transport
+                && p.identity.remote_addr.ip() == addr.ip()
+        })
+    }
+
+    pub async fn has_active_path_matching(
+        &self,
+        local_ip: Option<std::net::IpAddr>,
+        remote_ip: std::net::IpAddr,
+        transport: TransportKind,
+        relay_node_id: Option<NodeId>,
+    ) -> bool {
+        let st = self.tx.lock().unwrap();
+        st.path_stats.iter().any(|p| {
+            p.state != PathState::Down
+                && p.identity.transport == transport
+                && p.identity.remote_addr.ip() == remote_ip
+                && p.identity.local_addr.map(|a| a.ip()) == local_ip
+                && p.identity.relay_node_id == relay_node_id
+        })
+    }
+
+    pub async fn active_path_count(&self) -> usize {
+        let st = self.tx.lock().unwrap();
+        st.path_stats
+            .iter()
+            .filter(|p| p.state != PathState::Down)
+            .count()
+    }
+
+    fn build_peer_hello(&self, inner_mtu: u16) -> PeerHello {
+        PeerHello {
+            protocol_version: PROTOCOL_VERSION,
+            network_uuid: self.network_uuid,
+            root_fingerprint: self.root_fingerprint,
+            node_id: self.local_node_id,
+            boot_epoch: self.local_boot_epoch,
+            conn_nonce: rand::random(),
+            capabilities: CAP_QUIC_DATAGRAM | CAP_TCP_FRAMED | CAP_PER_PACKET_SCHED,
+            max_recv_payload: inner_mtu,
+        }
+    }
+
+    fn validate_peer_hello(
+        &self,
+        msg: ControlMessage,
+        tls_peer_id: NodeId,
+    ) -> Result<(), TransportError> {
+        let ControlMessage::PeerHello(hello) = msg else {
+            return Err(TransportError::Tls(
+                "expected PeerHello as first control message".into(),
+            ));
+        };
+        if hello.network_uuid != self.network_uuid
+            || hello.root_fingerprint != self.root_fingerprint
+        {
+            return Err(TransportError::Tls("PeerHello network mismatch".into()));
+        }
+        if hello.node_id != tls_peer_id {
+            return Err(TransportError::PeerIdentityMismatch {
+                expected: tls_peer_id.to_hex(),
+                actual: hello.node_id.to_hex(),
+            });
+        }
+        let mut st = self.tx.lock().unwrap();
+        match st.peer_boot_epoch {
+            None => {
+                st.peer_boot_epoch = Some(hello.boot_epoch);
+            }
+            Some(existing) if existing != hello.boot_epoch => {
+                info!(%tls_peer_id, old_epoch = existing, new_epoch = hello.boot_epoch, "peer boot epoch changed, resetting session state");
+                st.peer_boot_epoch = Some(hello.boot_epoch);
+                st.path_stats.clear();
+                st.path_senders.clear();
+                *self.rx.lock().unwrap() = ReorderBuffer::default();
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    fn spawn_quic_path_loops(
+        self: &Arc<Self>,
+        path_id: u64,
+        conn: Arc<QuicPeerConn>,
+        inner_mtu: u16,
+        rx: Arc<PathRxCounters>,
+    ) {
+        let mut state = RxLoop::new(self.handlers.subscribe());
+        let sess = self.clone();
+        let c_data = conn.clone();
+        tokio::spawn(async move {
+            let mut frames = Vec::with_capacity(64);
+            loop {
+                match c_data.recv_data().await {
+                    Ok(dgram) => {
+                        frames.push(dgram);
+                        while frames.len() < 64 {
+                            let mut next = std::pin::pin!(c_data.recv_data());
+                            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                            let std::task::Poll::Ready(Ok(frame)) = next.as_mut().poll(&mut cx)
+                            else {
+                                break;
+                            };
+                            frames.push(frame);
+                        }
+                        sess.handle_inbound_batch(
+                            path_id,
+                            frames.drain(..),
+                            inner_mtu,
+                            &mut state,
+                            &rx,
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        debug!(path_id, error = %e, "quic data recv ended");
+                        sess.mark_path_down(path_id).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let sess_c = self.clone();
+        let c_ctrl = conn.clone();
+        tokio::spawn(async move {
+            loop {
+                match c_ctrl.recv_control().await {
+                    Ok(msg) => {
+                        sess_c.handle_control_msg(path_id, msg).await;
+                    }
+                    Err(e) => {
+                        debug!(path_id, error = %e, "quic ctrl recv ended");
+                        sess_c.mark_path_down(path_id).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        self.spawn_probe_and_report_loop(path_id);
+    }
+
+    fn spawn_tcp_path_loops(
+        self: &Arc<Self>,
+        path_id: u64,
+        mut generation: watch::Receiver<()>,
+        mut receiver: mesh_transport::TcpPeerReceiver,
+        inner_mtu: u16,
+        rx: Arc<PathRxCounters>,
+    ) {
+        let mut state = RxLoop::new(self.handlers.subscribe());
+        let sess = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = generation.changed() => break,
+                    maybe_data = receiver.data_rx.recv_batch() => {
+                        match maybe_data {
+                            Some(frames) => {
+                                sess.handle_inbound_batch(path_id, frames, inner_mtu, &mut state, &rx).await;
+                            },
+                            None => {
+                                sess.mark_path_down(path_id).await;
+                                break;
+                            }
+                        }
+                    }
+                    maybe_ctrl = receiver.ctrl_rx.recv() => {
+                        match maybe_ctrl {
+                            Some(msg) => sess.handle_control_msg(path_id, msg).await,
+                            None => {
+                                sess.mark_path_down(path_id).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        self.spawn_probe_and_report_loop(path_id);
+    }
+
+    /// 200ms receiver delivery feedback + 1s active RTT probe loop.
+    fn spawn_probe_and_report_loop(self: &Arc<Self>, path_id: u64) {
+        let weak = Arc::downgrade(self);
+        let mut cadence = self.probe_interval.subscribe();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(*cadence.borrow_and_update() / 5);
+            let mut tick_count: u64 = 0;
+            let mut probe_seq: u64 = 1;
+            let mut previous_quic = None;
+            let mut last_rx_bytes: u64 = 0;
+            let mut last_rx_pkts: u64 = 0;
+            let mut last_report_time = Instant::now();
+
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    changed = cadence.changed() => {
+                        if changed.is_err() { break; }
+                        interval = tokio::time::interval(*cadence.borrow_and_update() / 5);
+                        tick_count = 0;
+                        continue;
+                    }
+                }
+                tick_count += 1;
+                let Some(sess) = weak.upgrade() else { break };
+                let now = Instant::now();
+                let do_probe = tick_count % 5 == 1;
+
+                let (sender, report_opt, is_down) = {
+                    let mut st = sess.tx.lock().unwrap();
+                    let Some(idx) = st.path_stats.iter().position(|p| p.path_id == path_id) else {
+                        break;
+                    };
+                    if st.path_stats[idx].state == PathState::Down {
+                        break;
+                    }
+                    if let PathSender::Quic(q) = &st.path_senders[idx].sender {
+                        let sample = q.path_stats();
+                        if let Some(prev) = previous_quic.replace(sample) {
+                            st.path_stats[idx].observe_quic(prev, sample);
+                        }
+                    }
+                    if do_probe {
+                        let mut probes_map = sess.probes.lock().unwrap();
+                        let entry = probes_map.entry(path_id).or_default();
+                        let stale: Vec<u64> = entry
+                            .iter()
+                            .filter(|(_, ts)| {
+                                now.saturating_duration_since(**ts) > Duration::from_secs(2)
+                            })
+                            .map(|(&id, _)| id)
+                            .collect();
+                        for id in stale {
+                            entry.remove(&id);
+                            st.path_stats[idx].record_probe_failure();
+                        }
+                        if st.path_stats[idx].state != PathState::Down {
+                            entry.insert(probe_seq, now);
+                        }
+                    }
+                    let down = st.path_stats[idx].state == PathState::Down;
+                    let rx_b = st.path_senders[idx].rx.bytes.load(Ordering::Relaxed);
+                    let rx_p = st.path_senders[idx].rx.packets.load(Ordering::Relaxed);
+                    let delta_bytes = rx_b.saturating_sub(last_rx_bytes);
+                    let delta_pkts = rx_p.saturating_sub(last_rx_pkts);
+                    last_rx_bytes = rx_b;
+                    last_rx_pkts = rx_p;
+                    let win_us = now.saturating_duration_since(last_report_time).as_micros() as u64;
+                    last_report_time = now;
+
+                    let report = if delta_pkts > 0 && win_us > 0 {
+                        Some(DeliveryReport {
+                            window_us: win_us,
+                            delivered_bytes: delta_bytes,
+                            delivered_packets: delta_pkts,
+                            lost_packets: 0,
+                            max_packet_seq: rx_p,
+                        })
+                    } else {
+                        None
+                    };
+                    (st.path_senders[idx].sender.clone(), report, down)
+                };
+
+                if is_down {
+                    break;
+                }
+                if do_probe {
+                    let ping = ControlMessage::ProbePing(ProbePing {
+                        probe_id: probe_seq,
+                        tx_mono_us: 0,
+                    });
+                    probe_seq += 1;
+                    if sender.send_control(&ping).await.is_err() {
+                        sess.mark_path_down(path_id).await;
+                        break;
+                    }
+                }
+                if let Some(rep) = report_opt {
+                    let _ = sender
+                        .send_control(&ControlMessage::DeliveryReport(rep))
+                        .await;
+                }
+            }
+        });
+    }
+
+    #[inline]
+    async fn handle_inbound_batch(
+        &self,
+        path_id: u64,
+        frames: impl IntoIterator<Item = Bytes>,
+        inner_mtu: u16,
+        state: &mut RxLoop,
+        rx: &PathRxCounters,
+    ) {
+        if state.updates.has_changed().unwrap_or(false) {
+            state.handlers = state.updates.borrow_and_update().clone();
+        }
+        let peer_id = self.peer_node_id;
+        let (mut bytes, mut packets) = (0, 0);
+        let mut reorder = false;
+        for frame in frames {
+            let len = frame.len() as u64;
+            if frame.first() == Some(&(mesh_protocol::FrameKind::Forward as u8)) {
+                if let Some(forward) = &state.handlers.forward {
+                    forward(peer_id, frame);
+                }
+            } else {
+                let (hdr, payload) = match decode_data_frame(&frame, inner_mtu) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(path_id, error = %e, "dropped malformed data frame");
+                        continue;
+                    }
+                };
+                let start = mesh_protocol::DATA_HEADER_LEN;
+                let key = hdr
+                    .is_reorder_eligible()
+                    .then_some((hdr.flow_id, hdr.flow_seq));
+                reorder |= key.is_some();
+                state
+                    .decoded
+                    .push((key, frame.slice(start..start + payload.len())));
+            }
+            bytes += len;
+            packets += 1;
+        }
+        rx.record(bytes, packets);
+        {
+            let mut buffer = reorder.then(|| self.rx.lock().unwrap());
+            for (key, payload) in state.decoded.drain(..) {
+                if let (Some((flow, seq)), Some(rb)) = (key, buffer.as_mut()) {
+                    rb.push_into(flow, seq, payload, None, &mut state.ready);
+                } else {
+                    state.ready.push(payload);
+                }
+            }
+        }
+        if state.ready.len() > 1
+            && let Some(sink) = &state.handlers.batch_sink
+        {
+            let handled = if let Some(write) = sink(peer_id, &mut state.ready) {
+                write.await;
+                true
+            } else {
+                false
+            };
+            if handled {
+                state.ready.clear();
+                return;
+            }
+        }
+        for pkt in state.ready.drain(..) {
+            if let Some(sink) = &state.handlers.sink
+                && sink(peer_id, &pkt)
+            {
+                continue;
+            }
+            let _ = self.inbound_ip_tx.send((peer_id, pkt)).await;
+        }
+    }
+
+    async fn handle_control_msg(&self, path_id: u64, msg: ControlMessage) {
+        match msg {
+            ControlMessage::ProbePing(ping) => {
+                let sender = {
+                    let st = self.tx.lock().unwrap();
+                    st.path_stats
+                        .iter()
+                        .position(|p| p.path_id == path_id)
+                        .map(|i| st.path_senders[i].sender.clone())
+                };
+                if let Some(s) = sender {
+                    let pong = ControlMessage::ProbePong(ProbePong {
+                        probe_id: ping.probe_id,
+                        echo_tx_mono_us: ping.tx_mono_us,
+                        rx_mono_us: 0,
+                    });
+                    let _ = s.send_control(&pong).await;
+                }
+            }
+            ControlMessage::ProbePong(pong) => {
+                let now = Instant::now();
+                let sent_at = {
+                    let mut pm = self.probes.lock().unwrap();
+                    pm.get_mut(&path_id).and_then(|m| m.remove(&pong.probe_id))
+                };
+                if let Some(sent_at) = sent_at {
+                    let rtt = now.saturating_duration_since(sent_at);
+                    let mut st = self.tx.lock().unwrap();
+                    if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == path_id) {
+                        p.record_probe_rtt(rtt, now);
+                    }
+                }
+            }
+            ControlMessage::DeliveryReport(rep) => {
+                let now = Instant::now();
+                let mut st = self.tx.lock().unwrap();
+                if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == path_id) {
+                    p.apply_delivery_report(
+                        rep.window_us,
+                        rep.delivered_bytes,
+                        rep.delivered_packets,
+                        rep.lost_packets,
+                        now,
+                    );
+                }
+                let active = st
+                    .path_stats
+                    .iter()
+                    .filter(|p| p.state != PathState::Down);
+                let jitter_us = if active.clone().nth(1).is_some() {
+                    active
+                        .map(|p| (p.srtt_us - p.min_rtt_us + 4.0 * p.rtt_var_us) as u64)
+                        .max()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                drop(st);
+                self.rx
+                    .lock()
+                    .unwrap()
+                    .set_path_jitter(Duration::from_micros(jitter_us));
+            }
+            ControlMessage::GoAway { reason } => {
+                info!(path_id, %reason, "received GoAway on path");
+                self.mark_path_down(path_id).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn default_scheduler_config() -> SchedulerConfig {
+    SchedulerConfig {
+        mode: SchedulingMode::PerPacket,
+        reorder_budget: Duration::from_millis(15),
+        max_queue_delay: Duration::from_millis(150),
+    }
+}

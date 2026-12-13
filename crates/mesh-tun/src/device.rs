@@ -1,8 +1,12 @@
 use std::collections::BTreeSet;
+use std::io;
 use std::net::Ipv4Addr;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::process::Command;
 use std::sync::Mutex;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
+#[cfg(target_os = "linux")]
+use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
 use ipnet::Ipv4Net;
 use mesh_protocol::DEFAULT_INNER_MTU;
@@ -41,10 +45,86 @@ impl TunConfig {
     }
 }
 
-/// Cross-platform L3 TUN wrapper (Linux TUN / Windows Wintun via tun-rs)
-/// with strict route ownership tracking.
+pub struct RecvBatch {
+    #[cfg(target_os = "linux")]
+    original: Vec<u8>,
+    buffers: Vec<Vec<u8>>,
+    sizes: Vec<usize>,
+    pending: std::ops::Range<usize>,
+}
+
+impl RecvBatch {
+    fn new(mtu: u16, offload: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        let count = if offload { IDEAL_BATCH_SIZE } else { 64 };
+        #[cfg(not(target_os = "linux"))]
+        let count = {
+            let _ = offload;
+            64
+        };
+        Self {
+            #[cfg(target_os = "linux")]
+            original: if offload {
+                vec![0; 65535 + VIRTIO_NET_HDR_LEN]
+            } else {
+                Vec::new()
+            },
+            buffers: vec![vec![0; usize::from(mtu).max(4096)]; count],
+            sizes: vec![0; count],
+            pending: 0..0,
+        }
+    }
+
+    pub fn packets(&mut self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let range = std::mem::take(&mut self.pending);
+        range.map(|i| &self.buffers[i][..self.sizes[i]])
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_one(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let i = self.pending.start;
+        let n = self.sizes[i];
+        if n > buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "short TUN buffer",
+            ));
+        }
+        buf[..n].copy_from_slice(&self.buffers[i][..n]);
+        self.pending.start += 1;
+        Ok(n)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct GroWriter {
+    table: GROTable,
+    buffers: Vec<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+fn framed<'a>(
+    pkt: &[u8],
+    stack: &'a mut [u8; VIRTIO_NET_HDR_LEN + 2048],
+) -> std::borrow::Cow<'a, [u8]> {
+    let len = VIRTIO_NET_HDR_LEN + pkt.len();
+    if len <= stack.len() {
+        stack[VIRTIO_NET_HDR_LEN..len].copy_from_slice(pkt);
+        std::borrow::Cow::Borrowed(&stack[..len])
+    } else {
+        let mut buf = Vec::with_capacity(len);
+        buf.resize(VIRTIO_NET_HDR_LEN, 0);
+        buf.extend_from_slice(pkt);
+        std::borrow::Cow::Owned(buf)
+    }
+}
+
 pub struct MeshTun {
     dev: AsyncDevice,
+    offload_enabled: bool,
+    reader: AsyncMutex<RecvBatch>,
+    #[cfg(target_os = "linux")]
+    writer: AsyncMutex<Option<GroWriter>>,
     name: String,
     local_ip: Ipv4Addr,
     mtu: u16,
@@ -65,11 +145,27 @@ impl MeshTun {
             check_local_route_conflict(overlay_cidr, Some(&cfg.name))?;
         }
 
-        let dev = DeviceBuilder::new()
-            .name(&cfg.name)
-            .ipv4(cfg.virtual_ip, cfg.prefix_len, None)
-            .mtu(cfg.mtu)
-            .build_async()
+        let builder = || {
+            DeviceBuilder::new()
+                .name(&cfg.name)
+                .ipv4(cfg.virtual_ip, cfg.prefix_len, None)
+                .mtu(cfg.mtu)
+        };
+        #[cfg(target_os = "linux")]
+        let result = match builder().offload(true).build_async() {
+            Ok(dev) if dev.tcp_gso() => {
+                tracing::info!(udp_gso = dev.udp_gso(), "enabled TUN offload");
+                Ok((dev, true))
+            }
+            attempt => {
+                drop(attempt);
+                warn!("TUN offload unavailable, retrying without virtio header");
+                builder().build_async().map(|dev| (dev, false))
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result = builder().build_async().map(|dev| (dev, false));
+        let (dev, offload_enabled) = result
             .map_err(|e| TunError::Device(format!("failed to create TUN '{}': {e}", cfg.name)))?;
 
         let actual_name = dev.name().unwrap_or_else(|_| cfg.name.clone());
@@ -89,6 +185,10 @@ impl MeshTun {
 
         Ok(Self {
             dev,
+            offload_enabled,
+            reader: AsyncMutex::new(RecvBatch::new(cfg.mtu, offload_enabled)),
+            #[cfg(target_os = "linux")]
+            writer: AsyncMutex::new(None),
             name: actual_name,
             local_ip: cfg.virtual_ip,
             mtu: cfg.mtu,
@@ -112,6 +212,10 @@ impl MeshTun {
         TunConfig::new("external", virtual_ip, prefix_len).network_cidr()?;
         Ok(Self {
             dev: unsafe { AsyncDevice::from_fd(fd.into_raw_fd())? },
+            offload_enabled: false,
+            reader: AsyncMutex::new(RecvBatch::new(mtu, false)),
+            #[cfg(target_os = "linux")]
+            writer: AsyncMutex::new(None),
             name: "external".into(),
             local_ip: virtual_ip,
             prefix_len,
@@ -136,23 +240,117 @@ impl MeshTun {
         self.mtu
     }
 
+    pub fn offload_enabled(&self) -> bool {
+        self.offload_enabled
+    }
+
+    pub async fn recv_batch(&self) -> io::Result<MutexGuard<'_, RecvBatch>> {
+        let mut reader = self.reader.lock().await;
+        let batch = &mut *reader;
+        while batch.pending.is_empty() {
+            #[cfg(target_os = "linux")]
+            if self.offload_enabled {
+                let count = self
+                    .dev
+                    .recv_multiple(&mut batch.original, &mut batch.buffers, &mut batch.sizes, 0)
+                    .await?;
+                if batch.sizes[..count]
+                    .iter()
+                    .all(|&n| n <= usize::from(self.mtu))
+                {
+                    batch.pending = 0..count;
+                }
+                continue;
+            }
+            batch.sizes[0] = self.dev.recv(&mut batch.buffers[0]).await?;
+            batch.pending = 0..1;
+            for i in 1..batch.buffers.len() {
+                let Ok(n) = self.dev.try_recv(&mut batch.buffers[i]) else {
+                    break;
+                };
+                batch.sizes[i] = n;
+                batch.pending.end += 1;
+            }
+        }
+        Ok(reader)
+    }
+
+    pub async fn send_batch(&self, packets: &[bytes::Bytes]) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.offload_enabled {
+            let mut writer = self.writer.lock().await;
+            let GroWriter { table, buffers } = writer.get_or_insert_with(|| GroWriter {
+                table: GROTable::new(),
+                buffers: Vec::new(),
+            });
+            for chunk in packets.chunks(IDEAL_BATCH_SIZE) {
+                if buffers.len() < chunk.len() {
+                    buffers.resize_with(chunk.len(), || {
+                        Vec::with_capacity(65535 + 2 * VIRTIO_NET_HDR_LEN)
+                    });
+                }
+                for (buf, pkt) in buffers.iter_mut().zip(chunk) {
+                    buf.clear();
+                    buf.resize(VIRTIO_NET_HDR_LEN, 0);
+                    buf.extend_from_slice(pkt);
+                }
+                self.dev
+                    .send_multiple(table, &mut buffers[..chunk.len()], VIRTIO_NET_HDR_LEN)
+                    .await?;
+            }
+            return Ok(());
+        }
+        for pkt in packets {
+            self.dev.send(pkt).await?;
+        }
+        Ok(())
+    }
+
     pub async fn recv(&self, buf: &mut [u8]) -> Result<usize, TunError> {
+        #[cfg(target_os = "linux")]
+        if self.offload_enabled {
+            return Ok(self.recv_batch().await?.take_one(buf)?);
+        }
         Ok(self.dev.recv(buf).await?)
     }
 
     /// Synchronous non-blocking read from TUN for batch-draining the kernel ring per wakeup.
     #[inline]
     pub fn try_recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if self.offload_enabled {
+            let mut read = std::pin::pin!(self.recv_batch());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            return match read.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(batch) => batch?.take_one(buf),
+                std::task::Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+            };
+        }
         self.dev.try_recv(buf)
     }
 
     pub async fn send(&self, pkt: &[u8]) -> Result<usize, TunError> {
+        #[cfg(target_os = "linux")]
+        if self.offload_enabled {
+            return Ok(self
+                .dev
+                .send(&framed(pkt, &mut [0; VIRTIO_NET_HDR_LEN + 2048]))
+                .await?
+                .saturating_sub(VIRTIO_NET_HDR_LEN));
+        }
         Ok(self.dev.send(pkt).await?)
     }
 
     /// Synchronous non-blocking write to TUN for zero-hop RX fast path.
     #[inline]
     pub fn try_send(&self, pkt: &[u8]) -> std::io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if self.offload_enabled {
+            return Ok(self
+                .dev
+                .try_send(&framed(pkt, &mut [0; VIRTIO_NET_HDR_LEN + 2048]))?
+                .saturating_sub(VIRTIO_NET_HDR_LEN));
+        }
         self.dev.try_send(pkt)
     }
 
