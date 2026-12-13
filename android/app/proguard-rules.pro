@@ -1,0 +1,8 @@
+-keep class com.sun.jna.** { *; }
+-dontwarn java.awt.Component
+-dontwarn java.awt.GraphicsEnvironment
+-dontwarn java.awt.HeadlessException
+-dontwarn java.awt.Window
+-keep class uniffi.mesh_android_ffi.** { *; }
+-keep class androidx.camera.camera2.Camera2Config$DefaultProvider { *; }
+-keep class com.google.zxing.qrcode.QRCodeReader { *; }

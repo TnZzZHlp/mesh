@@ -23,6 +23,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    buildTypes.getByName("release") {
+        isMinifyEnabled = true
+        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
     val credentials = listOf("MESH_KEYSTORE_PATH", "MESH_KEYSTORE_PASSWORD", "MESH_KEY_ALIAS", "MESH_KEY_PASSWORD")
         .map { System.getenv(it) }
     if (credentials.all { !it.isNullOrBlank() }) {

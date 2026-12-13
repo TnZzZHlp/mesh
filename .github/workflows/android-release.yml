@@ -1,0 +1,95 @@
+name: Android release
+
+on:
+  push:
+    tags: ['v*', 'android-v*']
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'android/**'
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/android-release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: '29.0.14206865'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - run: cargo install cargo-ndk --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: cargo test --workspace --locked
+      - run: android/scripts/build-rust.sh --release
+      - run: ./gradlew :app:testDebugUnitTest :app:lintDebug
+        working-directory: android
+      - name: Sign release
+        id: sign
+        if: github.event_name != 'pull_request'
+        working-directory: android
+        env:
+          MESH_KEYSTORE_BASE64: ${{ secrets.MESH_KEYSTORE_BASE64 }}
+          MESH_KEYSTORE_PASSWORD: ${{ secrets.MESH_KEYSTORE_PASSWORD }}
+          MESH_KEY_ALIAS: ${{ secrets.MESH_KEY_ALIAS }}
+          MESH_KEY_PASSWORD: ${{ secrets.MESH_KEY_PASSWORD }}
+          MESH_KEYSTORE_PATH: ${{ runner.temp }}/mesh-release.keystore
+        run: |
+          if [[ -z "$MESH_KEYSTORE_BASE64" || -z "$MESH_KEYSTORE_PASSWORD" || -z "$MESH_KEY_ALIAS" || -z "$MESH_KEY_PASSWORD" ]]; then
+            echo '::warning::Signing credentials incomplete; checking Debug only'
+            exit 0
+          fi
+          umask 077
+          printf '%s' "$MESH_KEYSTORE_BASE64" | base64 --decode > "$MESH_KEYSTORE_PATH"
+          unset MESH_KEYSTORE_BASE64
+          ./gradlew --no-daemon :app:assembleRelease
+          echo 'signed=true' >> "$GITHUB_OUTPUT"
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/mesh-release.keystore"
+      - if: steps.sign.outputs.signed != 'true'
+        working-directory: android
+        run: ./gradlew :app:assembleDebug
+      - name: Verify signature and native libraries
+        working-directory: android/app/build/outputs/apk
+        env:
+          VARIANT: ${{ steps.sign.outputs.signed == 'true' && 'release' || 'debug' }}
+        run: |
+          cd "$VARIANT"
+          apk="app-$VARIANT.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -Z1 "$apk" | grep -Fx "lib/$abi/libmesh_android_ffi.so"
+          done
+          sha256sum "$apk" > "$apk.sha256"
+      - uses: actions/upload-artifact@v4
+        if: steps.sign.outputs.signed == 'true'
+        with:
+          name: mesh-android-release
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/apk/release/app-release.apk.sha256
+          if-no-files-found: error
