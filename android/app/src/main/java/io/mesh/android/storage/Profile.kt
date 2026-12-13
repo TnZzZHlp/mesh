@@ -15,5 +15,7 @@ data class Profile(
     val dnsEnabled: Boolean = false,
     val dnsUpstreams: List<String> = emptyList(),
     val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.EXCLUDE,
-    val splitTunnelPackages: Set<String> = emptySet()
+    val splitTunnelPackages: Set<String> = emptySet(),
+    val nodeId: String = "",
+    val requestId: String = ""
 )

@@ -1,0 +1,112 @@
+package io.mesh.android.ui
+
+import io.mesh.android.storage.Profile
+import io.mesh.android.storage.SplitTunnelMode
+import kotlinx.serialization.json.*
+import java.net.InetAddress
+import java.net.URLDecoder
+import java.security.MessageDigest
+
+private const val alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+private const val joinPrefix = "mesh://join?"
+const val selfPackage = "io.mesh.android"
+
+private fun networkId(input: String): String {
+    val value = input.trim()
+    require(value.startsWith("mesh1-") || value.startsWith("MESH1-")) { "请输入 NetworkId 或入网 URI" }
+    val digits = value.drop(6).filterNot { it == '-' || it.isWhitespace() }
+        .uppercase().replace('O', '0').replace('I', '1').replace('L', '1')
+    require(digits.length == 136 && digits.all { it in alphabet }) { "NetworkId 长度或字符错误" }
+    val bytes = ByteArray(85)
+    digits.forEachIndexed { index, digit ->
+        val code = alphabet.indexOf(digit)
+        repeat(5) { bit ->
+            val pos = index * 5 + bit
+            bytes[pos / 8] = (bytes[pos / 8].toInt() * 2 + ((code shr (4 - bit)) and 1)).toByte()
+        }
+    }
+    val hash = MessageDigest.getInstance("SHA-256")
+    hash.update("mesh-netid-checksum-v1".toByteArray())
+    hash.update(bytes, 0, 81)
+    require(bytes[0].toInt() == 1 && hash.digest().take(4) == bytes.takeLast(4)) { "NetworkId 版本或校验和错误" }
+    return "mesh1-" + digits.chunked(8).joinToString("-")
+}
+
+private fun literal(ip: String): InetAddress? {
+    if (':' in ip) {
+        if (!ip.matches(Regex("[0-9a-fA-F:.]+"))) return null
+    } else {
+        val parts = ip.split('.')
+        if (parts.size != 4 || parts.any { it.toIntOrNull() !in 0..255 || it.toInt().toString() != it }) return null
+    }
+    return runCatching { InetAddress.getByName(ip) }.getOrNull()
+}
+
+fun validDns(ip: String) = literal(ip)?.run {
+    !isAnyLocalAddress && !isMulticastAddress && hostAddress != "169.254.203.53"
+} == true
+
+private fun endpoint(input: String): String {
+    val address = input.removePrefix("mesh://").removePrefix("https://").removePrefix("http://").substringBefore('/')
+    val host = address.substringBeforeLast(':')
+    val port = address.substringAfterLast(':')
+    require(':' in address && port.matches(Regex("[0-9]{1,5}")) && port.toInt() in 1..65535 &&
+        (if (':' in host) host.startsWith('[') && host.endsWith(']') else '[' !in host) &&
+        literal(host.removeSurrounding("[", "]")) != null) { "Bootstrap 格式应为 IP:端口 或 [IPv6]:端口" }
+    return address
+}
+
+data class Invite(val id: String, val bootstrap: String?) {
+    val uri get() = bootstrap?.let { "${joinPrefix}network_id=$id&bootstrap=$it" } ?: id
+}
+
+fun parseInvite(input: String, address: String = ""): Invite {
+    val raw = input.trim()
+    var id: String? = null
+    var bootstrap: String? = null
+    if (raw.startsWith(joinPrefix)) {
+        for (pair in raw.drop(joinPrefix.length).split('&')) {
+            val value = URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8")
+            when (URLDecoder.decode(pair.substringBefore('='), "UTF-8")) {
+                "network_id", "networkId", "network", "id" -> {
+                    require(id == null) { "NetworkId 重复" }
+                    id = value
+                }
+                "bootstrap", "bootstrap_addr" -> {
+                    require(bootstrap == null) { "Bootstrap 重复" }
+                    bootstrap = endpoint(value)
+                }
+            }
+        }
+    } else id = raw
+    if (address.isNotBlank()) {
+        require(bootstrap == null) { "URI 已包含 Bootstrap" }
+        bootstrap = endpoint(address.trim())
+    }
+    return Invite(networkId(id.orEmpty()), bootstrap)
+}
+
+fun validateManifest(data: String): String {
+    val obj = Json.parseToJsonElement(data).jsonObject
+    for ((name, size) in mapOf("root_pubkey" to 32, "signature" to 64, "payload_cbor" to null)) {
+        val values = obj[name]?.jsonArray
+        require(!values.isNullOrEmpty() && (size == null || values.size == size) &&
+            values.all { !it.jsonPrimitive.isString && it.jsonPrimitive.intOrNull in 0..255 }) {
+            "清单字段无效：$name"
+        }
+    }
+    return data
+}
+
+data class InstalledApp(val label: String, val pkg: String)
+
+fun filterApps(apps: List<InstalledApp>, query: String) = apps.filter {
+    it.pkg != selfPackage && (it.label.contains(query, true) || it.pkg.contains(query, true))
+}
+
+fun Profile.checked(): Profile {
+    val packages = splitTunnelPackages - selfPackage
+    require(splitTunnelMode != SplitTunnelMode.INCLUDE || packages.isNotEmpty()) { "白名单至少选择一个应用" }
+    require(dnsUpstreams.size <= 8 && dnsUpstreams.all(::validDns)) { "DNS 上游无效，最多 8 个 IP" }
+    return copy(splitTunnelPackages = packages)
+}

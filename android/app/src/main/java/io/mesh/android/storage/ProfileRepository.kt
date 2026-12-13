@@ -21,6 +21,17 @@ class ProfileRepository(private val root: File, private val cipher: CipherProvid
     init {
         check(root.mkdirs() || root.isDirectory)
         wipe()
+        wipe(root.resolve("joining"))
+    }
+
+    fun <T> joining(block: (File) -> T): T {
+        val dir = root.resolve("joining")
+        Files.createDirectory(dir.toPath(), permissions("rwx------"))
+        return try {
+            block(dir)
+        } finally {
+            wipe(dir)
+        }
     }
 
     private fun file(id: String): File {
@@ -62,6 +73,9 @@ class ProfileRepository(private val root: File, private val cipher: CipherProvid
     @Synchronized
     fun list(): List<Profile> = checkNotNull(root.listFiles())
         .filter { it.extension == "enc" }.map { read(it.nameWithoutExtension).profile }.sortedBy { it.name }
+
+    @Synchronized
+    fun profile(id: String): Profile = read(id).profile
 
     @Synchronized
     fun add(profile: Profile, identityPem: String, networkJson: String) {
@@ -110,7 +124,7 @@ class ProfileRepository(private val root: File, private val cipher: CipherProvid
         file.writeText(contents)
     }
 
-    private fun wipe() {
+    private fun wipe(runtime: File = this.runtime) {
         if (!runtime.exists()) return
         val failures = checkNotNull(runtime.listFiles()).mapNotNull { file ->
             runCatching { erase(file) }.exceptionOrNull()

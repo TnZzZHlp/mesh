@@ -18,6 +18,7 @@ import uniffi.mesh_android_ffi.startTunnel
 
 class MeshVpnService : VpnService() {
     companion object {
+        const val ACTION_APPLY = "io.mesh.android.APPLY"
         const val ACTION_STOP = "io.mesh.android.STOP"
         const val EXTRA_PROFILE_ID = "profileId"
         private const val CHANNEL = "mesh.vpn"
@@ -29,6 +30,17 @@ class MeshVpnService : VpnService() {
     private var current: Connection? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_APPLY) {
+            worker.post {
+                val connection = current
+                if (connection == null) {
+                    stopSelfResult(startId)
+                } else {
+                    connection.applySettings(startId)
+                }
+            }
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_STOP) {
             worker.post {
                 disconnect()
@@ -90,9 +102,9 @@ class MeshVpnService : VpnService() {
 
     private inner class Connection(
         val session: ProfileRepository.Session,
-        private val startId: Int
+        private var startId: Int
     ) : AndroidPlatformCallback, AutoCloseable {
-        private val profile = session.profile
+        private var profile = session.profile
         private lateinit var config: TunnelConfig
         private lateinit var handle: MeshAndroidHandle
         private var monitor: SystemMonitor? = null
@@ -126,9 +138,29 @@ class MeshVpnService : VpnService() {
 
         private val tick = Runnable { enqueue(::refresh) }
 
+        fun applySettings(id: Int) {
+            startId = id
+            try {
+                val next = AndroidProfiles.get(applicationContext).profile(profile.id)
+                handle.setDnsConfig(next.dnsEnabled, next.dnsUpstreams)
+                if (profile.dnsEnabled != next.dnsEnabled ||
+                    profile.splitTunnelMode != next.splitTunnelMode ||
+                    profile.splitTunnelPackages != next.splitTunnelPackages) {
+                    handle.replaceTunFd(establishFd(next, config, subnets))
+                }
+                profile = next.copy(allowRelay = profile.allowRelay)
+                refresh()
+            } catch (error: Throwable) {
+                fail(id, error)
+            }
+        }
+
         private fun refresh() {
+            worker.removeCallbacks(tick)
             session.checkpoint()
-            TunnelStateHolder.publish(TunnelState(TunnelStatus.RUNNING, profile, handle.getDiagnostics()))
+            TunnelStateHolder.publish(TunnelState(
+                TunnelStatus.RUNNING, profile, handle.getDiagnostics(), subnets, monitor?.idle == true
+            ))
             worker.postDelayed(tick, 5000)
         }
 
@@ -136,7 +168,7 @@ class MeshVpnService : VpnService() {
             if (subnets.toSet() != this.subnets.toSet()) {
                 handle.replaceTunFd(establishFd(profile, config, subnets))
                 this.subnets = subnets
-                session.checkpoint()
+                refresh()
             }
         }
 

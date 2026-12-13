@@ -26,8 +26,12 @@ internal class SystemMonitor(
         handle.notifyNetworkChange()
     }
 
+    var idle = false
+        private set
+
     private fun updatePower() {
-        handle.setPowerMode(idleMode(power.isInteractive, power.isDeviceIdleMode))
+        idle = idleMode(power.isInteractive, power.isDeviceIdleMode)
+        handle.setPowerMode(idle)
     }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
