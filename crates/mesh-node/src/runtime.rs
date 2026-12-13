@@ -1,0 +1,627 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use ipnet::Ipv4Net;
+use mesh_control::ControlClient;
+use mesh_dataplane::{PeerSession, SchedulerConfig, SchedulingMode};
+use mesh_protocol::{
+    CandidateTransport, DeviceIdentity, EndpointCandidate, NetworkId, NetworkSnapshot, NodeId,
+    SnapshotVerifierState,
+};
+use mesh_transport::{
+    ALPN_MESH_DATA, ALPN_MESH_RELAY, ALPN_MESH_RELAY_INNER, MemberCertBundle, QuicTransport,
+    TcpPeerListener, build_client_config, build_server_config,
+};
+use mesh_tun::{MeshTun, RoutingTable, TunConfig, validate_subnet_routes};
+use rustls::pki_types::CertificateDer;
+use tokio::sync::{RwLock, mpsc};
+use tracing::{debug, info, warn};
+
+use crate::{NodeNetworkState, NodePlatform, PowerMode, diagnostics::Diagnostics};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinSet;
+
+pub struct NodeConfig {
+    pub allow_relay: bool,
+    pub identity_path: PathBuf,
+    pub state_path: PathBuf,
+    pub tun_name: String,
+    pub quic_port: u16,
+    pub tcp_port: u16,
+    pub poll_secs: u64,
+    pub advertise_ip: Option<IpAddr>,
+    pub per_flow_fallback: bool,
+    pub skip_conflict_check: bool,
+}
+
+#[derive(Clone)]
+pub struct NodeRuntimeHandle {
+    pub(crate) diagnostics: Diagnostics,
+    power: watch::Sender<PowerMode>,
+    network: watch::Sender<()>,
+    stop: watch::Sender<bool>,
+    replace: mpsc::Sender<(MeshTun, oneshot::Sender<Result<()>>)>,
+    done: watch::Receiver<Option<Result<(), String>>>,
+}
+
+impl NodeRuntimeHandle {
+    pub fn set_power_mode(&self, mode: PowerMode) {
+        self.power.send_if_modified(|old| {
+            let changed = *old != mode;
+            *old = mode;
+            changed
+        });
+    }
+    pub fn notify_network_change(&self) {
+        self.network.send_replace(());
+    }
+    pub async fn replace_tun(&self, tun: MeshTun) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.replace
+            .send((tun, tx))
+            .await
+            .map_err(|_| anyhow!("node stopped"))?;
+        rx.await?
+    }
+    pub async fn wait(&self) -> Result<()> {
+        let mut done = self.done.clone();
+        let result = done
+            .wait_for(Option::is_some)
+            .await
+            .context("node task terminated")?
+            .clone()
+            .unwrap();
+        result.map_err(anyhow::Error::msg)
+    }
+    pub async fn shutdown(&self) -> Result<()> {
+        self.stop.send_replace(true);
+        self.wait().await
+    }
+}
+
+pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<NodeRuntimeHandle> {
+    let pem = std::fs::read_to_string(&args.identity_path)
+        .with_context(|| format!("read identity {}", args.identity_path.display()))?;
+    let identity = DeviceIdentity::from_pkcs8_pem(&pem)?;
+    let local_node_id = identity.node_id();
+    let boot_epoch: u64 = rand::random();
+
+    let mut state = NodeNetworkState::load(&args.state_path)?;
+    let network_id = NetworkId::decode(&state.network_id)?;
+    let uuid_hex = hex::encode(network_id.network_uuid);
+    let spki = state.spki_sha256()?;
+    let client = ControlClient::new(state.control_addr, spki)?;
+
+    // Obtain or load operational member cert bundle (via CSR if not yet cached)
+    let (cert_bundle, virtual_ip) = if let (Some(leaf_hex), Some(ca_hex), Some(ip)) = (
+        state.leaf_cert_der_hex.as_ref(),
+        state.ca_cert_der_hex.as_ref(),
+        state.virtual_ip,
+    ) {
+        let (_, leaf_key_der) = mesh_transport::create_member_csr_pem(&identity)?;
+        (
+            MemberCertBundle {
+                node_id: local_node_id,
+                ca_cert_der: CertificateDer::from(hex::decode(ca_hex)?),
+                leaf_cert_der: CertificateDer::from(hex::decode(leaf_hex)?),
+                leaf_key_der,
+            },
+            ip,
+        )
+    } else {
+        info!("requesting member certificate via CSR from controller");
+        let (bundle, ip) = client
+            .issue_or_renew_credentials(&uuid_hex, &identity)
+            .await
+            .context("credential issuance failed (has this node been approved?)")?;
+        state.virtual_ip = Some(ip);
+        state.leaf_cert_der_hex = Some(hex::encode(bundle.leaf_cert_der.as_ref()));
+        state.ca_cert_der_hex = Some(hex::encode(bundle.ca_cert_der.as_ref()));
+        state.save(&args.state_path)?;
+        (bundle, ip)
+    };
+
+    // Fetch initial signed snapshot (or fall back to cached snapshot if controller is offline)
+    let mut verifier_state = SnapshotVerifierState {
+        max_revision: state.max_revision,
+        last_payload_cbor: state
+            .cached_snapshot
+            .as_ref()
+            .map(|s| s.payload_cbor.clone()),
+    };
+    let now = Utc::now().timestamp();
+    let initial_snapshot = match client.get_snapshot(&uuid_hex).await {
+        Ok(signed) => {
+            let verified = signed.verify(&network_id.key(), now, Some(&mut verifier_state))?;
+            state.max_revision = verifier_state.max_revision;
+            state.cached_snapshot = Some(signed);
+            state.save(&args.state_path)?;
+            verified
+        }
+        Err(e) => {
+            warn!(error = %e, "controller unreachable on startup; trying cached snapshot");
+            let cached = state
+                .cached_snapshot
+                .as_ref()
+                .ok_or_else(|| anyhow!("controller unreachable and no cached snapshot"))?;
+            cached.verify(&network_id.key(), now, Some(&mut verifier_state))?
+        }
+    };
+
+    if initial_snapshot.member_by_node_id(&local_node_id).is_none() {
+        return Err(anyhow!(
+            "this node is not an active member in the current snapshot"
+        ));
+    }
+
+    let overlay_net: Ipv4Net = initial_snapshot.network_cidr.parse()?;
+    let inner_mtu = initial_snapshot.inner_mtu;
+
+    // Open L3 TUN device
+    let mut tun_cfg = TunConfig::new(&args.tun_name, virtual_ip, overlay_net.prefix_len());
+    tun_cfg.mtu = inner_mtu;
+    tun_cfg.skip_conflict_check = args.skip_conflict_check;
+    let tun = Arc::new((platform.open_tun)(&tun_cfg)?);
+    ensure_tun(&tun, &tun_cfg)?;
+
+    // Build initial routing table & reconcile approved subnet routes
+    let initial_rt = build_routing_table(overlay_net, &initial_snapshot)?;
+    let mut applied_routes = None;
+    let mut reconcile = move |tun: &MeshTun, snapshot: &NetworkSnapshot| {
+        let desired = extract_subnet_set(overlay_net, snapshot);
+        if applied_routes.as_ref() == Some(&desired) {
+            return;
+        }
+        match platform.routes.reconcile(tun, &desired) {
+            Ok(()) => applied_routes = Some(desired),
+            Err(e) => {
+                applied_routes = None;
+                warn!(error = %e, "failed to reconcile subnet routes");
+            }
+        }
+    };
+    reconcile(&tun, &initial_snapshot);
+    let routing_table = Arc::new(RwLock::new(initial_rt));
+    let current_snapshot = Arc::new(RwLock::new(initial_snapshot.clone()));
+    let policy_issued_at = Arc::new(AtomicI64::new(initial_snapshot.issued_at));
+    let policy_revision = Arc::new(AtomicU64::new(initial_snapshot.revision));
+    let policy_expired = Arc::new(AtomicBool::new(false));
+    let datagram_drops = Arc::new(AtomicU64::new(0));
+
+    let server_tls = build_server_config(&cert_bundle, ALPN_MESH_DATA)?;
+    let client_tls = build_client_config(&cert_bundle, ALPN_MESH_DATA)?;
+    let relay_outer_tls = build_client_config(&cert_bundle, ALPN_MESH_RELAY)?;
+    let relay_inner_cli_tls = build_client_config(&cert_bundle, ALPN_MESH_RELAY_INNER)?;
+    let relay_inner_srv_tls = build_server_config(&cert_bundle, ALPN_MESH_RELAY_INNER)?;
+
+    let (tun_tx, tun_rx) = watch::channel(tun);
+    let tun_tx = Arc::new(tun_tx);
+    let bind_server = server_tls.clone();
+    let bind_client = client_tls.clone();
+    let bind = move || {
+        let server_tls = bind_server.clone();
+        let client_tls = bind_client.clone();
+        async move {
+            // Start dual-stack [::] QUIC & TCP listeners (accepts BOTH IPv4 and IPv6; falls back to 0.0.0.0 if IPv6 disabled)
+            let quic_bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), args.quic_port);
+            let quic_bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), args.quic_port);
+            let quic_ep = Arc::new(
+                QuicTransport::bind(quic_bind_v6, server_tls.clone(), client_tls.clone()).or_else(
+                    |_| QuicTransport::bind(quic_bind_v4, server_tls.clone(), client_tls.clone()),
+                )?,
+            );
+
+            let tcp_bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), args.tcp_port);
+            let tcp_bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), args.tcp_port);
+            let tcp_listener =
+                match TcpPeerListener::bind(tcp_bind_v6, server_tls.clone(), inner_mtu).await {
+                    Ok(l) => l,
+                    Err(_) => {
+                        TcpPeerListener::bind(tcp_bind_v4, server_tls.clone(), inner_mtu).await?
+                    }
+                };
+            info!(
+                %virtual_ip,
+                quic_listen = %quic_ep.local_addr()?,
+                tcp_listen = %tcp_listener.local_addr()?,
+                mtu = inner_mtu,
+                "dynamic mesh daemon started (dual-stack IPv4/IPv6, TLS 1.3 + X25519MLKEM768)"
+            );
+
+            Ok::<_, anyhow::Error>((quic_ep, tcp_listener))
+        }
+    };
+    let listeners = bind().await?;
+    let (inbound_tx, inbound_rx) = mpsc::channel::<(NodeId, bytes::Bytes)>(4096);
+    let sched_mode = if args.per_flow_fallback {
+        SchedulingMode::PerFlowFallback
+    } else {
+        SchedulingMode::PerPacket
+    };
+    let sessions: Arc<RwLock<HashMap<NodeId, Arc<PeerSession>>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+
+    // Ensure PeerSessions exist for all active peers in snapshot
+    let fast_sink = crate::packets::make_dynamic_fast_sink(
+        Arc::downgrade(&tun_tx),
+        routing_table.clone(),
+        policy_expired.clone(),
+        datagram_drops.clone(),
+    );
+    let allow_relay = args.allow_relay;
+    let vip_to_node = Arc::new(RwLock::new(crate::forwarding::members(&initial_snapshot)));
+    let topology_router = Arc::new(RwLock::new(mesh_dataplane::TopologyRouter::new(
+        local_node_id,
+        virtual_ip,
+    )));
+    let forward_rx = crate::forwarding::Forwarder {
+        local: virtual_ip,
+        mtu: inner_mtu,
+        allow_relay,
+        expired: policy_expired.clone(),
+        members: vip_to_node.clone(),
+        sessions: Arc::downgrade(&sessions),
+        fast_sink: Some(fast_sink.clone()),
+        inbound: inbound_tx.clone(),
+    }
+    .start();
+    sync_peer_sessions(
+        &sessions,
+        &initial_snapshot,
+        local_node_id,
+        boot_epoch,
+        sched_mode,
+        &inbound_tx,
+        &fast_sink,
+        &forward_rx,
+    )
+    .await;
+
+    let diagnostics = Diagnostics {
+        local_node_id,
+        local_ip: virtual_ip,
+        mtu: inner_mtu,
+        policy_issued_at: policy_issued_at.clone(),
+        policy_expired: policy_expired.clone(),
+        datagram_drops: datagram_drops.clone(),
+        sessions: sessions.clone(),
+        snapshot: current_snapshot.clone(),
+        topology: topology_router.clone(),
+    };
+
+    let (power, mut modes) = watch::channel(PowerMode::Active);
+    let mut probe_modes = modes.clone();
+    let (expiry, mut deadlines) = watch::channel(initial_snapshot.expires_at);
+    let (network, mut changes) = watch::channel(());
+    let (stop, mut stopped) = watch::channel(false);
+    let (replace, mut replacements) = mpsc::channel::<(MeshTun, oneshot::Sender<Result<()>>)>(1);
+    let (finished, done) = watch::channel(None);
+    let handle = NodeRuntimeHandle {
+        diagnostics: diagnostics.clone(),
+        power,
+        network,
+        stop,
+        replace,
+        done,
+    };
+
+    let worker = async move {
+        let result: Result<()> = async {
+            let inbound = crate::packets::inbound(tun_rx.clone(), inbound_rx, &routing_table, &diagnostics);
+            let outbound = crate::packets::outbound(
+                tun_rx,
+                &routing_table,
+                &policy_revision,
+                &diagnostics,
+                platform.interceptor.as_deref(),
+            );
+            let discovery = crate::discovery::Discovery {
+                sessions: &sessions,
+                local_node_id,
+                inner_mtu,
+                client: &client,
+                uuid: &uuid_hex,
+                tls: &client_tls,
+                server_tls: &server_tls,
+                relay_outer: &relay_outer_tls,
+                relay_client: &relay_inner_cli_tls,
+                relay_server: &relay_inner_srv_tls,
+            };
+            let probes = async {
+                while probe_modes.changed().await.is_ok() {
+                    let mode = *probe_modes.borrow_and_update();
+                    for session in sessions.read().await.values() {
+                        session.set_probe_interval(mode.probe_interval());
+                    }
+                }
+            };
+            let enforce_expiry = async {
+                loop {
+                    let deadline = *deadlines.borrow_and_update();
+                    let remaining = deadline.saturating_sub(Utc::now().timestamp());
+                    if remaining < 0 {
+                        policy_expired.store(true, Ordering::Relaxed);
+                        if deadlines.changed().await.is_err() { break; }
+                    } else {
+                        tokio::select! {
+                            _ = deadlines.changed() => {},
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(remaining as u64 + 1)) => {},
+                        }
+                    }
+                }
+            };
+            let reconfigure = async {
+                while let Some((tun, ack)) = replacements.recv().await {
+                    let result = ensure_tun(&tun, &tun_cfg).map(|()| {
+                        tun_tx.send_replace(Arc::new(tun));
+                    });
+                    let _ = ack.send(result);
+                }
+            };
+            let mut verifier = verifier_state;
+            let mut saved_state = state;
+            let adv_ip = args.advertise_ip;
+            let mut control = async |quic_ep: &Arc<QuicTransport>, actual_quic_port: u16, actual_tcp_port: u16| {
+                let mut pending = JoinSet::new();
+                let mut cached_topology_reports = Vec::new();
+                let mut interval = tokio::time::interval(modes.borrow_and_update().poll_interval(args.poll_secs));
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {},
+                        changed = modes.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let mode = *modes.borrow_and_update();
+                            interval = tokio::time::interval(mode.poll_interval(args.poll_secs));
+                            if mode == PowerMode::Idle {
+                                interval.reset();
+                            }
+                            continue;
+                        }
+                        Some(_) = pending.join_next(), if !pending.is_empty() => continue,
+                    }
+                    let local_phys_ips = adv_ip
+                        .map(|ip| vec![ip])
+                        .unwrap_or_else(|| platform.interfaces.addresses(&args.tun_name));
+                    let now = Utc::now().timestamp();
+
+                    // 1. Publish own local physical candidates (excluding loopback & own TUN)
+                    let own_cands =
+                        discover_local_candidates(local_phys_ips.clone(), actual_quic_port, actual_tcp_port, now);
+                    if let Err(e) = client.put_endpoints(&uuid_hex, local_node_id, own_cands, 60).await {
+                        debug!(error = %e, "put_endpoints failed (controller may be offline)");
+                    }
+
+                    // 2. Poll signed snapshot & enforce anti-rollback / revocation / expiry
+                    match client.get_snapshot(&uuid_hex).await {
+                        Ok(signed) => match signed.verify(&network_id.key(), Utc::now().timestamp(), Some(&mut verifier)) {
+                            Ok(new_snap) => {
+                                policy_issued_at.store(new_snap.issued_at, Ordering::Relaxed);
+                                expiry.send_replace(new_snap.expires_at);
+                                policy_expired.store(false, Ordering::Relaxed);
+                                saved_state.max_revision = verifier.max_revision;
+                                saved_state.cached_snapshot = Some(signed);
+                                let _ = saved_state.save(&args.state_path);
+
+                                if new_snap.member_by_node_id(&local_node_id).is_none() {
+                                    warn!("THIS NODE WAS REVOKED! Tearing down all sessions & routes.");
+                                    policy_expired.store(true, Ordering::Relaxed);
+
+                                    return;
+                                }
+
+                                sync_peer_sessions(
+                                    &sessions,
+                                    &new_snap,
+                                    local_node_id,
+                                    boot_epoch,
+                                    sched_mode,
+                                    &inbound_tx,
+                                    &fast_sink,
+                                    &forward_rx,
+                                )
+                                .await;
+                                if let Ok(new_rt) = build_routing_table(overlay_net, &new_snap) {
+                                    *routing_table.write().await = new_rt;
+                                }
+                                let current = tun_tx.borrow().clone();
+                                reconcile(&current, &new_snap);
+                                let mode = *modes.borrow();
+                                for session in sessions.read().await.values() {
+                                    session.set_probe_interval(mode.probe_interval());
+                                }
+                                let members = crate::forwarding::members(&new_snap);
+                                if *vip_to_node.read().await != members {
+                                    *vip_to_node.write().await = members;
+                                }
+                                *current_snapshot.write().await = new_snap;
+                                policy_revision.fetch_add(1, Ordering::Release);
+                            }
+                            Err(e) => warn!(error = %e, "rejected invalid/rollback snapshot"),
+                        },
+                        Err(e) => debug!(error = %e, "snapshot poll failed"),
+                    }
+
+                    crate::forwarding::refresh_topology(
+                        &client,
+                        &uuid_hex,
+                        local_node_id,
+                        allow_relay,
+                        &sessions,
+                        &vip_to_node,
+                        &topology_router,
+                        &mut cached_topology_reports,
+                    )
+                    .await;
+                    policy_revision.fetch_add(1, Ordering::Release);
+
+                    discovery.direct(&mut pending, quic_ep, &local_phys_ips).await;
+                    discovery.relays(&mut pending, &current_snapshot, &identity).await;
+                }
+            };
+            let transport = async {
+                let mut first = Some(listeners);
+
+                loop {
+                    let (quic_ep, tcp_listener) = match first.take() {
+                        Some(pair) => pair,
+                        None => bind().await?,
+                    };
+                    let actual_quic_port = quic_ep.local_addr()?.port();
+                    let actual_tcp_port = tcp_listener.local_addr()?.port();
+                    {
+                        tokio::select! {
+                            _ = crate::discovery::accept(&quic_ep, &tcp_listener, &sessions, inner_mtu) => unreachable!(),
+                            _ = control(&quic_ep, actual_quic_port, actual_tcp_port) => return Ok::<(), anyhow::Error>(()),
+                            changed = changes.changed() => {
+                                if changed.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    drop(quic_ep);
+                    drop(tcp_listener);
+                    for session in sessions.read().await.values() {
+                        session.close_all_paths("network changed").await;
+                    }
+                    policy_revision.fetch_add(1, Ordering::Release);
+                }
+            };
+            tokio::select! {
+                _ = stopped.changed() => Ok(()),
+                _ = probes => Ok(()),
+                _ = enforce_expiry => Ok(()),
+                _ = reconfigure => Ok(()),
+                _ = inbound => Ok(()),
+                result = outbound => result,
+                result = transport => result,
+            }
+        }
+        .await;
+        policy_expired.store(true, Ordering::Relaxed);
+        for (_, session) in sessions.write().await.drain() {
+            session.close_all_paths("node stopped").await;
+        }
+        tun_tx.borrow().cleanup_owned_routes();
+        drop(tun_tx);
+        finished.send_replace(Some(result.map_err(|e| format!("{e:#}"))));
+    };
+    tokio::spawn(worker);
+    Ok(handle)
+}
+fn ensure_tun(tun: &MeshTun, cfg: &TunConfig) -> Result<()> {
+    anyhow::ensure!(
+        tun.local_ip() == cfg.virtual_ip
+            && tun.prefix_len() == cfg.prefix_len
+            && tun.mtu() == cfg.mtu,
+        "TUN parameters do not match node policy"
+    );
+    Ok(())
+}
+
+async fn sync_peer_sessions(
+    sessions: &RwLock<HashMap<NodeId, Arc<PeerSession>>>,
+    snapshot: &NetworkSnapshot,
+    local_node_id: NodeId,
+    boot_epoch: u64,
+    sched_mode: SchedulingMode,
+    inbound_tx: &mpsc::Sender<(NodeId, bytes::Bytes)>,
+    fast_sink: &mesh_dataplane::FastRxSink,
+    forward_rx: &mesh_dataplane::ForwardRxHandler,
+) {
+    let active_ids: HashSet<NodeId> = snapshot
+        .members
+        .iter()
+        .map(|m| m.node_id)
+        .filter(|id| *id != local_node_id)
+        .collect();
+
+    // Remove & close sessions for revoked peers
+    let to_remove: Vec<NodeId> = {
+        let map = sessions.read().await;
+        map.keys()
+            .filter(|id| !active_ids.contains(id))
+            .copied()
+            .collect()
+    };
+    for revoked_id in to_remove {
+        if let Some(sess) = sessions.write().await.remove(&revoked_id) {
+            info!(%revoked_id, "peer revoked; closing all paths immediately");
+            sess.close_all_paths("peer revoked").await;
+        }
+    }
+
+    // Add sessions for new active peers
+    let mut map = sessions.write().await;
+    for peer_id in active_ids {
+        map.entry(peer_id).or_insert_with(|| {
+            let sess = PeerSession::new(
+                local_node_id,
+                boot_epoch,
+                peer_id,
+                snapshot.network_uuid,
+                snapshot.root_fingerprint,
+                snapshot.inner_mtu,
+                SchedulerConfig {
+                    mode: sched_mode,
+                    ..Default::default()
+                },
+                inbound_tx.clone(),
+            );
+            sess.set_fast_rx_sink(fast_sink.clone());
+            sess.set_forward_rx_handler(forward_rx.clone());
+            sess
+        });
+    }
+}
+
+fn build_routing_table(overlay_net: Ipv4Net, snapshot: &NetworkSnapshot) -> Result<RoutingTable> {
+    let members = snapshot.members.iter().map(|m| (m.virtual_ip, m.node_id));
+    let validated = validate_subnet_routes(overlay_net, &snapshot.routes)?;
+    let subnets = validated
+        .into_iter()
+        .map(|(net, gw, _)| (net, gw))
+        .collect();
+    Ok(RoutingTable::new(members, subnets))
+}
+
+fn extract_subnet_set(overlay_net: Ipv4Net, snapshot: &NetworkSnapshot) -> BTreeSet<Ipv4Net> {
+    validate_subnet_routes(overlay_net, &snapshot.routes)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(net, _, _)| net)
+        .collect()
+}
+
+fn discover_local_candidates(
+    ips: Vec<IpAddr>,
+    quic_port: u16,
+    tcp_port: u16,
+    now: i64,
+) -> Vec<EndpointCandidate> {
+    let mut out = Vec::new();
+    for ip in ips.into_iter().take(6) {
+        out.push(EndpointCandidate {
+            addr: SocketAddr::new(ip, quic_port),
+            transport: CandidateTransport::Quic,
+            relay_node_id: None,
+            ttl_secs: 60,
+            observed_at: now,
+        });
+        out.push(EndpointCandidate {
+            addr: SocketAddr::new(ip, tcp_port),
+            transport: CandidateTransport::Tcp,
+            relay_node_id: None,
+            ttl_secs: 60,
+            observed_at: now,
+        });
+    }
+    out
+}

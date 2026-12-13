@@ -1,0 +1,168 @@
+use super::*;
+use std::time::Duration;
+
+#[test]
+fn injected_interfaces_replace_link_addresses() {
+    let links = InjectedInterfaces::default();
+    let old = "192.0.2.1".parse().unwrap();
+    let new = "2001:db8::1".parse().unwrap();
+    links.update(vec![old]);
+    assert_eq!(links.addresses("tun0"), [old]);
+    links.update(vec![new]);
+    assert_eq!(links.addresses("tun0"), [new]);
+    links.update(vec![]);
+    assert!(links.addresses("tun0").is_empty());
+}
+
+#[test]
+fn idle_slows_polling_and_probing() {
+    let active = PowerMode::default();
+    assert_eq!(active.poll_interval(1), Duration::from_secs(2));
+    assert_eq!(active.poll_interval(5), Duration::from_secs(5));
+    assert_eq!(active.probe_interval(), Duration::from_secs(1));
+    assert!(PowerMode::Idle.poll_interval(5) > active.poll_interval(5));
+    assert!(PowerMode::Idle.probe_interval() > active.probe_interval());
+}
+
+#[test]
+fn control_address_preserves_ipv6_and_rejects_missing_ports() {
+    assert_eq!(
+        parse_control_addr("mesh://[::1]:19401/path").unwrap(),
+        "[::1]:19401".parse().unwrap()
+    );
+    assert!(parse_control_addr("https://127.0.0.1").is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Result<()> {
+    use chrono::Utc;
+    use mesh_protocol::{
+        DEFAULT_INNER_MTU, DeviceIdentity, MemberRecord, MemberRole, NetworkId, NetworkSnapshot,
+        RootKeyFingerprint, SignedSnapshot, SignerDelegation,
+    };
+    use mesh_tun::MeshTun;
+    use std::{
+        fs,
+        os::{fd::IntoRawFd, unix::net::UnixDatagram},
+        sync::Arc,
+    };
+    struct Echo;
+    impl PacketInterceptor for Echo {
+        fn intercept(&self, packet: &[u8]) -> Option<bytes::Bytes> {
+            (packet == b"query").then(|| bytes::Bytes::from_static(b"reply"))
+        }
+    }
+    let member = DeviceIdentity::generate();
+    let root = DeviceIdentity::generate();
+    let fp = RootKeyFingerprint::from_verifying_key(&root.verifying_key());
+    let network = NetworkId::new_random(fp, [0; 32]);
+    let now = Utc::now().timestamp();
+    let delegation = SignerDelegation::create(
+        root.signing_key(),
+        network.network_uuid,
+        member.public_key_bytes(),
+        "snapshot-signer",
+        now - 1,
+        now + 3600,
+    )?;
+    let ip = "10.203.0.11".parse()?;
+    let other = DeviceIdentity::generate();
+    let snapshot = NetworkSnapshot {
+        version: 1,
+        network_uuid: network.network_uuid,
+        root_fingerprint: fp,
+        revision: 7,
+        issued_at: now,
+        expires_at: now + 600,
+        inner_mtu: DEFAULT_INNER_MTU,
+        network_cidr: "10.203.0.0/24".into(),
+        members: vec![
+            MemberRecord {
+                node_id: member.node_id(),
+                ed25519_pubkey: member.public_key_bytes(),
+                virtual_ip: ip,
+                roles: vec![MemberRole::Member],
+                nickname: None,
+            },
+            MemberRecord {
+                node_id: other.node_id(),
+                ed25519_pubkey: other.public_key_bytes(),
+                virtual_ip: "10.203.0.12".parse()?,
+                roles: vec![MemberRole::Member],
+                nickname: None,
+            },
+        ],
+        routes: vec![],
+        relays: vec![],
+    };
+    let cert = mesh_transport::NetworkCa::generate("offline")?.issue_member_cert(&member)?;
+    let state = NodeNetworkState {
+        network_id: network.encode(),
+        control_addr: "127.0.0.1:0".parse()?,
+        control_cert_spki_sha256_hex: "00".repeat(32),
+        virtual_ip: Some(ip),
+        leaf_cert_der_hex: Some(hex::encode(cert.leaf_cert_der)),
+        ca_cert_der_hex: Some(hex::encode(cert.ca_cert_der)),
+        cached_snapshot: Some(SignedSnapshot::sign(
+            &snapshot,
+            member.signing_key(),
+            delegation,
+        )?),
+        max_revision: 7,
+    };
+    let dir = std::env::temp_dir().join(format!("mesh-node-{}", member.node_id()));
+    let state_path = dir.join("network.json");
+    let identity_path = dir.join("identity.pem");
+    state.save(&state_path)?;
+    assert_eq!(NodeNetworkState::load(&state_path)?.max_revision, 7);
+    fs::write(&identity_path, member.to_pkcs8_pem()?)?;
+    let config = NodeConfig {
+        allow_relay: false,
+        identity_path,
+        state_path,
+        tun_name: "vpn".into(),
+        quic_port: 0,
+        tcp_port: 0,
+        poll_secs: 5,
+        advertise_ip: None,
+        per_flow_fallback: false,
+        skip_conflict_check: false,
+    };
+    let pair = move || -> anyhow::Result<_> {
+        let (device, peer) = UnixDatagram::pair()?;
+        peer.set_nonblocking(true)?;
+        let tun = unsafe { MeshTun::from_raw_fd(device.into_raw_fd(), ip, 24, DEFAULT_INNER_MTU) }?;
+        Ok((tun, tokio::net::UnixDatagram::from_std(peer)?))
+    };
+    let (tun, peer) = pair()?;
+    let platform = NodePlatform {
+        open_tun: Box::new(move |_| Ok(tun)),
+        interceptor: Some(Arc::new(Echo)),
+        interfaces: Arc::new(InjectedInterfaces::default()),
+        ..Default::default()
+    };
+    let handle = start_node(config, platform).await?;
+    assert_eq!(handle.snapshot().await["revision"], 7);
+    let session = handle.diagnostics.sessions.read().await[&other.node_id()].clone();
+    let exchange = async |peer: tokio::net::UnixDatagram| -> anyhow::Result<()> {
+        peer.send(b"query").await?;
+        let mut buf = [0; 32];
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut buf)).await??;
+        assert_eq!(&buf[..n], b"reply");
+        Ok(())
+    };
+    exchange(peer).await?;
+    handle.set_power_mode(PowerMode::Idle);
+    handle.notify_network_change();
+    let (tun, peer) = pair()?;
+    handle.replace_tun(tun).await?;
+    assert!(Arc::ptr_eq(
+        &session,
+        &handle.diagnostics.sessions.read().await[&other.node_id()]
+    ));
+    exchange(peer).await?;
+    tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await??;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

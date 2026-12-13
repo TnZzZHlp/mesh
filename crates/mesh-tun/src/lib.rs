@@ -1,0 +1,114 @@
+pub mod device;
+pub mod error;
+pub mod routes;
+
+pub use device::{MeshTun, TunConfig};
+pub use error::TunError;
+pub use routes::{
+    OwnedRouteTracker, RoutingTable, check_local_route_conflict, networks_overlap,
+    validate_subnet_routes,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_protocol::{DeviceIdentity, RouteRecord};
+    use std::net::Ipv4Addr;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_fd_packet_io_and_ownership() {
+        use std::os::{fd::IntoRawFd, unix::net::UnixStream};
+        let (device, peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ip = Ipv4Addr::new(10, 20, 0, 1);
+        let tun = unsafe { MeshTun::from_raw_fd(device.into_raw_fd(), ip, 24, 1280) }.unwrap();
+        assert_eq!(
+            (tun.local_ip(), tun.prefix_len(), tun.mtu()),
+            (ip, 24, 1280)
+        );
+        tun.reconcile_subnet_routes(&["192.0.2.0/24".parse().unwrap()].into())
+            .unwrap();
+        let mut buf = [0; 3];
+        assert_eq!(
+            tun.try_recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        peer.write_all(b"abcdef").await.unwrap();
+        assert_eq!(tun.recv(&mut buf).await.unwrap(), 3);
+        assert_eq!(&buf, b"abc");
+        assert_eq!(tun.try_recv(&mut buf).unwrap(), 3);
+        assert_eq!(&buf, b"def");
+        assert_eq!(tun.send(b"one").await.unwrap(), 3);
+        assert_eq!(tun.try_send(b"two").unwrap(), 3);
+        let mut output = [0; 6];
+        peer.read_exact(&mut output).await.unwrap();
+        assert_eq!(&output, b"onetwo");
+        drop(tun);
+        assert_eq!(peer.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn routing_table_lpm_and_source_acl() {
+        let a = DeviceIdentity::from_secret_bytes([1u8; 32]).node_id();
+        let b = DeviceIdentity::from_secret_bytes([2u8; 32]).node_id();
+        let gw = DeviceIdentity::from_secret_bytes([3u8; 32]).node_id();
+
+        let rt = RoutingTable::new(
+            [
+                (Ipv4Addr::new(10, 203, 0, 11), a),
+                (Ipv4Addr::new(10, 203, 0, 141), b),
+                (Ipv4Addr::new(10, 203, 0, 69), gw),
+            ],
+            vec![("192.168.50.0/24".parse().unwrap(), gw)],
+        );
+
+        assert_eq!(rt.lookup(Ipv4Addr::new(10, 203, 0, 141)), Some(b));
+        assert_eq!(rt.lookup(Ipv4Addr::new(192, 168, 50, 42)), Some(gw));
+        assert_eq!(rt.lookup(Ipv4Addr::new(8, 8, 8, 8)), None);
+
+        // Source ACL checks
+        assert!(rt.is_source_authorized(&a, Ipv4Addr::new(10, 203, 0, 11)));
+        assert!(!rt.is_source_authorized(&a, Ipv4Addr::new(10, 203, 0, 141)));
+        assert!(!rt.is_source_authorized(&a, Ipv4Addr::new(192, 168, 50, 10)));
+        assert!(rt.is_source_authorized(&gw, Ipv4Addr::new(192, 168, 50, 10)));
+    }
+
+    #[test]
+    fn route_validation_rejects_default_and_overlaps() {
+        let gw1 = DeviceIdentity::from_secret_bytes([10u8; 32]).node_id();
+        let gw2 = DeviceIdentity::from_secret_bytes([11u8; 32]).node_id();
+        let overlay: ipnet::Ipv4Net = "10.203.0.0/24".parse().unwrap();
+
+        // Default route forbidden
+        let res = validate_subnet_routes(
+            overlay,
+            &[RouteRecord {
+                cidr: "0.0.0.0/0".into(),
+                gateway_node_id: gw1,
+                snat_enabled: false,
+            }],
+        );
+        assert!(res.is_err());
+
+        // Overlapping routes from different gateways forbidden
+        let res2 = validate_subnet_routes(
+            overlay,
+            &[
+                RouteRecord {
+                    cidr: "192.168.10.0/24".into(),
+                    gateway_node_id: gw1,
+                    snat_enabled: false,
+                },
+                RouteRecord {
+                    cidr: "192.168.10.0/25".into(),
+                    gateway_node_id: gw2,
+                    snat_enabled: false,
+                },
+            ],
+        );
+        assert!(matches!(res2, Err(TunError::OverlappingRoute { .. })));
+    }
+}

@@ -1,0 +1,285 @@
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::process::Command;
+use std::sync::Mutex;
+
+use ipnet::Ipv4Net;
+use mesh_protocol::DEFAULT_INNER_MTU;
+use tracing::warn;
+use tun_rs::AsyncDevice;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tun_rs::DeviceBuilder;
+
+use crate::error::TunError;
+use crate::routes::{OwnedRouteTracker, check_local_route_conflict};
+
+#[derive(Debug, Clone)]
+pub struct TunConfig {
+    pub name: String,
+    pub virtual_ip: Ipv4Addr,
+    pub prefix_len: u8,
+    pub mtu: u16,
+    pub skip_conflict_check: bool,
+}
+
+impl TunConfig {
+    pub fn new(name: impl Into<String>, virtual_ip: Ipv4Addr, prefix_len: u8) -> Self {
+        Self {
+            name: name.into(),
+            virtual_ip,
+            prefix_len,
+            mtu: DEFAULT_INNER_MTU,
+            skip_conflict_check: false,
+        }
+    }
+
+    pub fn network_cidr(&self) -> Result<Ipv4Net, TunError> {
+        Ipv4Net::new(self.virtual_ip, self.prefix_len)
+            .map(|n| n.trunc())
+            .map_err(|e| TunError::Device(format!("invalid cidr: {e}")))
+    }
+}
+
+/// Cross-platform L3 TUN wrapper (Linux TUN / Windows Wintun via tun-rs)
+/// with strict route ownership tracking.
+pub struct MeshTun {
+    dev: AsyncDevice,
+    name: String,
+    local_ip: Ipv4Addr,
+    mtu: u16,
+    owned_routes: Option<Mutex<OwnedRouteTracker>>,
+    prefix_len: u8,
+}
+
+impl MeshTun {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn open(_: &TunConfig) -> Result<Self, TunError> {
+        Err(TunError::Device("platform-provided TUN fd required".into()))
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn open(cfg: &TunConfig) -> Result<Self, TunError> {
+        let overlay_cidr = cfg.network_cidr()?;
+        if !cfg.skip_conflict_check {
+            check_local_route_conflict(overlay_cidr, Some(&cfg.name))?;
+        }
+
+        let dev = DeviceBuilder::new()
+            .name(&cfg.name)
+            .ipv4(cfg.virtual_ip, cfg.prefix_len, None)
+            .mtu(cfg.mtu)
+            .build_async()
+            .map_err(|e| TunError::Device(format!("failed to create TUN '{}': {e}", cfg.name)))?;
+
+        let actual_name = dev.name().unwrap_or_else(|_| cfg.name.clone());
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("ip")
+                .args(["link", "set", "dev", &actual_name, "txqueuelen", "2000"])
+                .status();
+        }
+        tracing::info!(
+            iface = %actual_name,
+            ip = %cfg.virtual_ip,
+            prefix = cfg.prefix_len,
+            mtu = cfg.mtu,
+            "opened L3 TUN interface"
+        );
+
+        Ok(Self {
+            dev,
+            name: actual_name,
+            local_ip: cfg.virtual_ip,
+            mtu: cfg.mtu,
+            owned_routes: Some(Mutex::new(OwnedRouteTracker::default())),
+            prefix_len: cfg.prefix_len,
+        })
+    }
+
+    #[cfg(unix)]
+    pub unsafe fn from_raw_fd(
+        fd: std::os::fd::RawFd,
+        virtual_ip: Ipv4Addr,
+        prefix_len: u8,
+        mtu: u16,
+    ) -> Result<Self, TunError> {
+        use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+        if fd < 0 {
+            return Err(TunError::Device("invalid TUN fd".into()));
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        TunConfig::new("external", virtual_ip, prefix_len).network_cidr()?;
+        Ok(Self {
+            dev: unsafe { AsyncDevice::from_fd(fd.into_raw_fd())? },
+            name: "external".into(),
+            local_ip: virtual_ip,
+            prefix_len,
+            mtu,
+            owned_routes: None,
+        })
+    }
+
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn local_ip(&self) -> Ipv4Addr {
+        self.local_ip
+    }
+
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    pub async fn recv(&self, buf: &mut [u8]) -> Result<usize, TunError> {
+        Ok(self.dev.recv(buf).await?)
+    }
+
+    /// Synchronous non-blocking read from TUN for batch-draining the kernel ring per wakeup.
+    #[inline]
+    pub fn try_recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.dev.try_recv(buf)
+    }
+
+    pub async fn send(&self, pkt: &[u8]) -> Result<usize, TunError> {
+        Ok(self.dev.send(pkt).await?)
+    }
+
+    /// Synchronous non-blocking write to TUN for zero-hop RX fast path.
+    #[inline]
+    pub fn try_send(&self, pkt: &[u8]) -> std::io::Result<usize> {
+        self.dev.try_send(pkt)
+    }
+
+    /// Reconcile OS routes for approved subnet CIDRs, checking local conflicts first
+    /// and only mutating routes owned by this tool.
+    pub fn reconcile_subnet_routes(&self, desired: &BTreeSet<Ipv4Net>) -> Result<(), TunError> {
+        let Some(routes) = &self.owned_routes else {
+            return Ok(());
+        };
+        let mut tracker = routes.lock().unwrap();
+        let (to_add, to_remove) = tracker.diff(desired);
+        for net in to_remove {
+            if let Err(e) = delete_os_route(&self.name, net) {
+                warn!(iface = %self.name, cidr = %net, error = %e, "failed to delete owned route");
+            }
+            tracker.mark_removed(net);
+        }
+        for net in to_add {
+            check_local_route_conflict(net, Some(&self.name))?;
+            install_os_route(&self.name, net)?;
+            tracker.mark_added(net);
+        }
+        Ok(())
+    }
+
+    /// Remove every subnet route installed by this daemon (never touching default or foreign routes).
+    pub fn cleanup_owned_routes(&self) {
+        let Some(routes) = &self.owned_routes else {
+            return;
+        };
+        let mut tracker = routes.lock().unwrap();
+        let all: Vec<Ipv4Net> = tracker.owned_routes().iter().copied().collect();
+        for net in all {
+            if let Err(e) = delete_os_route(&self.name, net) {
+                warn!(iface = %self.name, cidr = %net, error = %e, "failed to clean up owned route");
+            }
+            tracker.mark_removed(net);
+        }
+    }
+}
+
+impl Drop for MeshTun {
+    fn drop(&mut self) {
+        self.cleanup_owned_routes();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
+    let status = Command::new("ip")
+        .args(["route", "replace", &cidr.to_string(), "dev", iface])
+        .status()
+        .map_err(|e| TunError::RouteCommand(format!("spawn ip route replace: {e}")))?;
+    if !status.success() {
+        return Err(TunError::RouteCommand(format!(
+            "ip route replace {cidr} dev {iface} exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn delete_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
+    let status = Command::new("ip")
+        .args(["route", "del", &cidr.to_string(), "dev", iface])
+        .status()
+        .map_err(|e| TunError::RouteCommand(format!("spawn ip route del: {e}")))?;
+    if !status.success() {
+        return Err(TunError::RouteCommand(format!(
+            "ip route del {cidr} dev {iface} exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn install_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
+    let status = Command::new("netsh")
+        .args([
+            "interface",
+            "ipv4",
+            "add",
+            "route",
+            &cidr.to_string(),
+            iface,
+            "store=active",
+        ])
+        .status()
+        .map_err(|e| TunError::RouteCommand(format!("spawn netsh add route: {e}")))?;
+    if !status.success() {
+        return Err(TunError::RouteCommand(format!(
+            "netsh add route {cidr} {iface} exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn delete_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
+    let status = Command::new("netsh")
+        .args([
+            "interface",
+            "ipv4",
+            "delete",
+            "route",
+            &cidr.to_string(),
+            iface,
+            "store=active",
+        ])
+        .status()
+        .map_err(|e| TunError::RouteCommand(format!("spawn netsh delete route: {e}")))?;
+    if !status.success() {
+        return Err(TunError::RouteCommand(format!(
+            "netsh delete route {cidr} {iface} exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn install_os_route(_iface: &str, _cidr: Ipv4Net) -> Result<(), TunError> {
+    Err(TunError::RouteCommand(
+        "OS route installation only implemented for Linux and Windows in v0.1".into(),
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn delete_os_route(_iface: &str, _cidr: Ipv4Net) -> Result<(), TunError> {
+    Ok(())
+}

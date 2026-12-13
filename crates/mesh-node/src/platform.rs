@@ -1,0 +1,111 @@
+use anyhow::Result;
+use ipnet::Ipv4Net;
+use mesh_tun::{MeshTun, TunConfig};
+use std::{
+    collections::BTreeSet,
+    net::IpAddr,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+pub trait NetworkInterfaceProvider: Send + Sync {
+    fn addresses(&self, own_tun: &str) -> Vec<IpAddr>;
+}
+pub struct SystemInterfaces;
+impl NetworkInterfaceProvider for SystemInterfaces {
+    fn addresses(&self, own_tun: &str) -> Vec<IpAddr> {
+        let mut ips: Vec<IpAddr> = Vec::new();
+        if let Ok(ifaces) = if_addrs::get_if_addrs() {
+            for iface in ifaces {
+                if iface.is_loopback()
+                    || iface.name == own_tun
+                    || iface.name.starts_with("zt")
+                    || iface.name.starts_with("veth")
+                    || iface.name.starts_with("docker")
+                    || iface.name.starts_with("podman")
+                {
+                    continue;
+                }
+                let ip = iface.ip();
+                match ip {
+                    IpAddr::V4(v4) if v4.is_link_local() => continue,
+                    IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => continue,
+                    _ => {}
+                }
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+        ips
+    }
+}
+#[derive(Default)]
+pub struct InjectedInterfaces(RwLock<Vec<IpAddr>>);
+impl InjectedInterfaces {
+    pub fn update(&self, ips: Vec<IpAddr>) {
+        *self.0.write().unwrap() = ips;
+    }
+}
+impl NetworkInterfaceProvider for InjectedInterfaces {
+    fn addresses(&self, _: &str) -> Vec<IpAddr> {
+        self.0.read().unwrap().clone()
+    }
+}
+
+pub trait RouteReconciler: Send + Sync {
+    fn reconcile(&self, tun: &MeshTun, desired: &BTreeSet<Ipv4Net>) -> Result<()>;
+}
+pub struct SystemRoutes;
+impl RouteReconciler for SystemRoutes {
+    fn reconcile(&self, tun: &MeshTun, desired: &BTreeSet<Ipv4Net>) -> Result<()> {
+        Ok(tun.reconcile_subnet_routes(desired)?)
+    }
+}
+impl<F: Fn(&BTreeSet<Ipv4Net>) -> Result<()> + Send + Sync> RouteReconciler for F {
+    fn reconcile(&self, _: &MeshTun, desired: &BTreeSet<Ipv4Net>) -> Result<()> {
+        self(desired)
+    }
+}
+
+pub trait PacketInterceptor: Send + Sync {
+    fn intercept(&self, packet: &[u8]) -> Option<bytes::Bytes>;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PowerMode {
+    #[default]
+    Active,
+    Idle,
+}
+impl PowerMode {
+    pub fn poll_interval(self, secs: u64) -> Duration {
+        Duration::from_secs(secs.max(match self {
+            Self::Active => 2,
+            Self::Idle => 20,
+        }))
+    }
+    pub fn probe_interval(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Active => 1,
+            Self::Idle => 5,
+        })
+    }
+}
+
+pub struct NodePlatform {
+    pub interfaces: Arc<dyn NetworkInterfaceProvider>,
+    pub routes: Arc<dyn RouteReconciler>,
+    pub interceptor: Option<Arc<dyn PacketInterceptor>>,
+    pub open_tun: Box<dyn FnOnce(&TunConfig) -> Result<MeshTun> + Send>,
+}
+impl Default for NodePlatform {
+    fn default() -> Self {
+        Self {
+            interfaces: Arc::new(SystemInterfaces),
+            routes: Arc::new(SystemRoutes),
+            interceptor: None,
+            open_tun: Box::new(|config| Ok(MeshTun::open(config)?)),
+        }
+    }
+}

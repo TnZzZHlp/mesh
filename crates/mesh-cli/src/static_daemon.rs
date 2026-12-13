@@ -1,0 +1,496 @@
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use mesh_dataplane::{
+    AddressFamily, PathDiagnostic, PathIdentity, PeerSession, SchedulerConfig, SchedulingMode,
+    TransportKind,
+};
+use mesh_protocol::{
+    parse_ipv4, DeviceIdentity, NodeId, RootKeyFingerprint, DEFAULT_INNER_MTU,
+};
+use mesh_transport::{
+    build_client_config, build_server_config, connect_tcp_peer, MemberCertBundle, NetworkCa,
+    QuicTransport, TcpPeerListener, ALPN_MESH_DATA,
+};
+use mesh_tun::{MeshTun, RoutingTable, TunConfig};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, RwLock};
+use tracing::{debug, info, warn};
+
+/// Static peer configuration for M0 cross-platform bring-up & netns testing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaticPeerConfig {
+    pub nickname: String,
+    pub node_id: NodeId,
+    pub virtual_ip: Ipv4Addr,
+    pub quic_addr: Option<SocketAddr>,
+    pub tcp_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub subnets: Vec<String>,
+}
+
+/// Static M0 daemon config file (JSON).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaticDaemonConfig {
+    pub tun_name: String,
+    pub virtual_ip: Ipv4Addr,
+    pub prefix_len: u8,
+    #[serde(default = "default_mtu")]
+    pub mtu: u16,
+    pub quic_listen: SocketAddr,
+    pub tcp_listen: SocketAddr,
+    #[serde(default = "default_admin_listen")]
+    pub admin_listen: SocketAddr,
+    #[serde(default)]
+    pub skip_conflict_check: bool,
+    #[serde(default)]
+    pub per_flow_fallback: bool,
+    pub ca_cert_pem: String,
+    pub ca_key_pem: String,
+    pub identity_key_path: PathBuf,
+    pub peers: Vec<StaticPeerConfig>,
+}
+
+fn default_mtu() -> u16 {
+    DEFAULT_INNER_MTU
+}
+
+fn default_admin_listen() -> SocketAddr {
+    "127.0.0.1:19400".parse().unwrap()
+}
+
+#[derive(Clone)]
+struct AdminState {
+    local_node_id: NodeId,
+    local_ip: Ipv4Addr,
+    mtu: u16,
+    sessions: Arc<RwLock<HashMap<NodeId, Arc<PeerSession>>>>,
+    peer_meta: Arc<HashMap<NodeId, StaticPeerConfig>>,
+}
+
+pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
+    let key_pem = std::fs::read_to_string(&cfg.identity_key_path)
+        .with_context(|| format!("read identity key {:?}", cfg.identity_key_path))?;
+    let identity = DeviceIdentity::from_pkcs8_pem(&key_pem)?;
+    let local_node_id = identity.node_id();
+    let boot_epoch: u64 = rand::random();
+    let net_uuid = [0x01u8; 16];
+    let root_fp = RootKeyFingerprint([0x02u8; 32]);
+
+    let ca = NetworkCa::from_pem(&cfg.ca_cert_pem, &cfg.ca_key_pem)?;
+    let cert_bundle: MemberCertBundle = ca.issue_member_cert(&identity)?;
+    let server_tls = build_server_config(&cert_bundle, ALPN_MESH_DATA)?;
+    let client_tls = build_client_config(&cert_bundle, ALPN_MESH_DATA)?;
+
+    // Build routing table (overlay members + approved subnets)
+    let mut members_map = vec![(cfg.virtual_ip, local_node_id)];
+    let mut subnet_routes = Vec::new();
+    let mut peer_meta_map = HashMap::new();
+    for p in &cfg.peers {
+        members_map.push((p.virtual_ip, p.node_id));
+        peer_meta_map.insert(p.node_id, p.clone());
+        for cidr_s in &p.subnets {
+            let net: ipnet::Ipv4Net = cidr_s.parse()?;
+            subnet_routes.push((net, p.node_id));
+        }
+    }
+    let routing_table = Arc::new(RoutingTable::new(members_map, subnet_routes));
+
+    // Open L3 TUN device
+    let mut tun_cfg = TunConfig::new(&cfg.tun_name, cfg.virtual_ip, cfg.prefix_len);
+    tun_cfg.mtu = cfg.mtu;
+    tun_cfg.skip_conflict_check = cfg.skip_conflict_check;
+    let tun = Arc::new(MeshTun::open(&tun_cfg)?);
+
+    // Channel from all PeerSessions -> TUN writer (with source-IP ACL check)
+    let (inbound_tx, mut inbound_rx) = mpsc::channel::<(NodeId, bytes::Bytes)>(4096);
+
+    // Create PeerSessions for each configured peer
+    let sched_mode = if cfg.per_flow_fallback {
+        SchedulingMode::PerFlowFallback
+    } else {
+        SchedulingMode::PerPacket
+    };
+    let sessions: Arc<RwLock<HashMap<NodeId, Arc<PeerSession>>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+    {
+        let tun_fast = tun.clone();
+        let rt_fast = routing_table.clone();
+        let fast_sink: Arc<dyn Fn(NodeId, &[u8]) -> bool + Send + Sync> =
+            Arc::new(move |from_peer, pkt| {
+                let Ok(parsed) = parse_ipv4(pkt) else {
+                    return true; // drop malformed
+                };
+                if !rt_fast.is_source_authorized(&from_peer, parsed.src_ip) {
+                    return true; // drop spoofed
+                }
+                tun_fast.try_send(pkt).is_ok()
+            });
+        let mut map = sessions.write().await;
+        for p in &cfg.peers {
+            let sess = PeerSession::new(
+                local_node_id,
+                boot_epoch,
+                p.node_id,
+                net_uuid,
+                root_fp,
+                cfg.mtu,
+                SchedulerConfig {
+                    mode: sched_mode,
+                    ..Default::default()
+                },
+                inbound_tx.clone(),
+            );
+            sess.set_fast_rx_sink(fast_sink.clone());
+            map.insert(p.node_id, sess);
+        }
+    }
+
+    // Start QUIC listener
+    let quic_ep = Arc::new(QuicTransport::bind(
+        cfg.quic_listen,
+        server_tls.clone(),
+        client_tls.clone(),
+    )?);
+    info!(addr = %quic_ep.local_addr()?, "QUIC transport listening (TLS 1.3 + X25519MLKEM768)");
+    {
+        let q = quic_ep.clone();
+        let sessions_q = sessions.clone();
+        let mtu = cfg.mtu;
+        tokio::spawn(async move {
+            loop {
+                match q.accept(mtu).await {
+                    Ok(conn) => {
+                        let peer_id = conn.peer_node_id();
+                        let remote = conn.remote_addr();
+                        if let Some(sess) = sessions_q.read().await.get(&peer_id).cloned() {
+                            tokio::spawn(async move {
+                                if let Err(e) = sess
+                                    .attach_quic_path(
+                                        conn,
+                                        PathIdentity {
+                                            transport: TransportKind::Quic,
+                                            family: AddressFamily::from_addr(remote),
+                                            local_addr: None,
+                                            remote_addr: remote,
+                                            relay_node_id: None,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    warn!(%peer_id, error = %e, "failed to attach accepted QUIC path");
+                                }
+                            });
+                        } else {
+                            warn!(%peer_id, "rejected QUIC connection from unknown peer");
+                        }
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "QUIC accept error");
+                    }
+                }
+            }
+        });
+    }
+
+    // Start TCP/TLS listener
+    let tcp_listener = TcpPeerListener::bind(cfg.tcp_listen, server_tls.clone(), cfg.mtu).await?;
+    info!(addr = %tcp_listener.local_addr()?, "TCP/TLS transport listening (TLS 1.3 + X25519MLKEM768)");
+    {
+        let sessions_t = sessions.clone();
+        tokio::spawn(async move {
+            loop {
+                match tcp_listener.accept().await {
+                    Ok((conn, remote)) => {
+                        let peer_id = conn.peer_node_id();
+                        if let Some(sess) = sessions_t.read().await.get(&peer_id).cloned() {
+                            tokio::spawn(async move {
+                                if let Err(e) = sess
+                                    .attach_tcp_path(
+                                        conn,
+                                        PathIdentity {
+                                            transport: TransportKind::Tcp,
+                                            family: AddressFamily::from_addr(remote),
+                                            local_addr: None,
+                                            remote_addr: remote,
+                                            relay_node_id: None,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    warn!(%peer_id, error = %e, "failed to attach accepted TCP path");
+                                }
+                            });
+                        } else {
+                            warn!(%peer_id, "rejected TCP connection from unknown peer");
+                        }
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "TCP accept error");
+                    }
+                }
+            }
+        });
+    }
+
+    // Dial configured peers (smaller NodeId dials immediately; larger NodeId staggers 1.5s
+    // to prevent simultaneous-dial race while still supporting asymmetric NAT)
+    for peer in cfg.peers.clone() {
+        let sess_opt = sessions.read().await.get(&peer.node_id).cloned();
+        let Some(sess) = sess_opt else { continue };
+        let stagger = if local_node_id > peer.node_id {
+            Duration::from_millis(1500)
+        } else {
+            Duration::ZERO
+        };
+
+        if let Some(q_addr) = peer.quic_addr {
+            let q = quic_ep.clone();
+            let s = sess.clone();
+            let peer_id = peer.node_id;
+            let mtu = cfg.mtu;
+            tokio::spawn(async move {
+                if !stagger.is_zero() {
+                    tokio::time::sleep(stagger).await;
+                }
+                for attempt in 1..=20 {
+                    if s.has_active_path_to(q_addr, TransportKind::Quic).await {
+                        break;
+                    }
+                    match q.connect(q_addr, peer_id, mtu).await {
+                        Ok(conn) => {
+                            if let Err(e) = s
+                                .attach_quic_path(
+                                    conn,
+                                    PathIdentity {
+                                        transport: TransportKind::Quic,
+                                        family: AddressFamily::from_addr(q_addr),
+                                        local_addr: None,
+                                        remote_addr: q_addr,
+                                        relay_node_id: None,
+                                    },
+                                )
+                                .await
+                            {
+                                warn!(%peer_id, error = %e, "attach dialed QUIC failed");
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            debug!(%peer_id, attempt, error = %e, "QUIC dial retry");
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some(t_addr) = peer.tcp_addr {
+            let tls = client_tls.clone();
+            let s = sess.clone();
+            let peer_id = peer.node_id;
+            let mtu = cfg.mtu;
+            tokio::spawn(async move {
+                if !stagger.is_zero() {
+                    tokio::time::sleep(stagger).await;
+                }
+                for attempt in 1..=20 {
+                    if s.has_active_path_to(t_addr, TransportKind::Tcp).await {
+                        break;
+                    }
+                    match connect_tcp_peer(t_addr, peer_id, tls.clone(), mtu).await {
+                        Ok(conn) => {
+                            if let Err(e) = s
+                                .attach_tcp_path(
+                                    conn,
+                                    PathIdentity {
+                                        transport: TransportKind::Tcp,
+                                        family: AddressFamily::from_addr(t_addr),
+                                        local_addr: None,
+                                        remote_addr: t_addr,
+                                        relay_node_id: None,
+                                    },
+                                )
+                                .await
+                            {
+                                warn!(%peer_id, error = %e, "attach dialed TCP failed");
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            debug!(%peer_id, attempt, error = %e, "TCP dial retry");
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // Start local loopback-only admin & Prometheus metrics HTTP server
+    let admin_state = AdminState {
+        local_node_id,
+        local_ip: cfg.virtual_ip,
+        mtu: cfg.mtu,
+        sessions: sessions.clone(),
+        peer_meta: Arc::new(peer_meta_map),
+    };
+    let admin_app = Router::new()
+        .route("/admin/peers", get(admin_peers))
+        .route("/metrics", get(admin_metrics))
+        .with_state(admin_state);
+    let admin_listener = tokio::net::TcpListener::bind(cfg.admin_listen).await?;
+    info!(addr = %cfg.admin_listen, "local admin/metrics API listening");
+    tokio::spawn(async move {
+        let _ = axum::serve(admin_listener, admin_app).await;
+    });
+
+    // Inbound peer -> TUN writer loop (enforces source-IP ACL before injecting into TUN!)
+    let tun_w = tun.clone();
+    let rt_in = routing_table.clone();
+    tokio::spawn(async move {
+        while let Some((from_peer, pkt)) = inbound_rx.recv().await {
+            match parse_ipv4(&pkt) {
+                Ok(parsed) => {
+                    if !rt_in.is_source_authorized(&from_peer, parsed.src_ip) {
+                        warn!(
+                            %from_peer,
+                            src_ip = %parsed.src_ip,
+                            "dropped spoofed packet: peer not authorized for source IP"
+                        );
+                        continue;
+                    }
+                    if let Err(e) = tun_w.send(&pkt).await {
+                        debug!(error = %e, "tun send error");
+                    }
+                }
+                Err(e) => {
+                    debug!(%from_peer, error = %e, "dropped non-IPv4 inbound packet");
+                }
+            }
+        }
+    });
+
+    // Outbound TUN reader -> EED PeerSession scheduler loop (zero-lock, zero-select! hot path with try_recv batch drain)
+    let static_sessions: HashMap<NodeId, Arc<PeerSession>> = sessions.read().await.clone();
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("received Ctrl-C, shutting down mesh daemon cleanly");
+            sd.store(true, std::sync::atomic::Ordering::Relaxed);
+            std::process::exit(0);
+        });
+    }
+    let mut buf = vec![0u8; 4096];
+    let mut cached_dst: Option<(Ipv4Addr, Arc<PeerSession>)> = None;
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let first_n = tun.recv(&mut buf).await?;
+        let mut n = first_n;
+        let mut batch_count = 0usize;
+        loop {
+            let pkt = &buf[..n];
+            if let Ok(parsed) = parse_ipv4(pkt) {
+                let sess_opt = match &cached_dst {
+                    Some((ip, s)) if *ip == parsed.dst_ip => Some(s),
+                    _ => {
+                        if let Some(nh) = routing_table.lookup(parsed.dst_ip)
+                            && nh != local_node_id
+                            && let Some(s) = static_sessions.get(&nh)
+                        {
+                            cached_dst = Some((parsed.dst_ip, s.clone()));
+                            cached_dst.as_ref().map(|(_, s)| s)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(sess) = sess_opt {
+                    let _ = sess.send_ip_packet(pkt).await;
+                }
+            }
+            batch_count += 1;
+            if batch_count >= 64 {
+                break;
+            }
+            match tun.try_recv(&mut buf) {
+                Ok(next_n) => n = next_n,
+                Err(_) => break,
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct PeerAdminView {
+    nickname: String,
+    node_id: String,
+    virtual_ip: String,
+    paths: Vec<PathDiagnostic>,
+}
+
+async fn admin_peers(State(st): State<AdminState>) -> Json<serde_json::Value> {
+    let sessions = st.sessions.read().await;
+    let mut peers = Vec::new();
+    for (nid, sess) in sessions.iter() {
+        let meta = st.peer_meta.get(nid);
+        peers.push(PeerAdminView {
+            nickname: meta
+                .map(|m| m.nickname.clone())
+                .unwrap_or_else(|| nid.short_hex()),
+            node_id: nid.to_hex(),
+            virtual_ip: meta
+                .map(|m| m.virtual_ip.to_string())
+                .unwrap_or_default(),
+            paths: sess.diagnostics().await,
+        });
+    }
+    Json(serde_json::json!({
+        "local_node_id": st.local_node_id.to_hex(),
+        "local_ip": st.local_ip.to_string(),
+        "mtu": st.mtu,
+        "peers": peers
+    }))
+}
+
+async fn admin_metrics(State(st): State<AdminState>) -> String {
+    let sessions = st.sessions.read().await;
+    let mut out = String::new();
+    out.push_str("# TYPE mesh_path_rx_bytes counter\n");
+    out.push_str("# TYPE mesh_path_rtt_ms gauge\n");
+    out.push_str("# TYPE mesh_path_queue_delay_ms gauge\n");
+    for sess in sessions.values() {
+        for p in sess.diagnostics().await {
+            let proto = format!("{:?}", p.identity.transport).to_lowercase();
+            let fam = format!("{:?}", p.identity.family).to_lowercase();
+            out.push_str(&format!(
+                "mesh_path_rx_bytes{{path_id=\"{}\",proto=\"{}\",family=\"{}\"}} {}\n",
+                p.path_id, proto, fam, p.rx_bytes
+            ));
+            out.push_str(&format!(
+                "mesh_path_rtt_ms{{path_id=\"{}\",proto=\"{}\",family=\"{}\"}} {:.3}\n",
+                p.path_id, proto, fam, p.rtt_ms
+            ));
+            out.push_str(&format!(
+                "mesh_path_queue_delay_ms{{path_id=\"{}\",proto=\"{}\",family=\"{}\"}} {:.3}\n",
+                p.path_id, proto, fam, p.queue_delay_ms
+            ));
+        }
+    }
+    out
+}

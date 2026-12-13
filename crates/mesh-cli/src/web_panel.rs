@@ -1,0 +1,715 @@
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::header::{COOKIE, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use mesh_control::ControlStore;
+use mesh_protocol::{MemberRole, NodeId};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use tracing::info;
+use uuid::Uuid;
+use webauthn_rs::prelude::*;
+
+mod assets;
+mod management;
+use management::*;
+
+const SESSION_COOKIE_NAME: &str = "mesh_session";
+const SESSION_TTL_SECS: i64 = 86400;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredPasskeyRecord {
+    id: String,
+    label: String,
+    created_at: i64,
+    passkey: Passkey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredPasskeys {
+    user_id: Uuid,
+    credentials: Vec<StoredPasskeyRecord>,
+}
+
+impl StoredPasskeys {
+    fn load_or_new(path: &Path) -> Self {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
+        {
+            return parsed;
+        }
+        Self {
+            user_id: Uuid::new_v4(),
+            credentials: Vec::new(),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+struct PendingReg {
+    state: PasskeyRegistration,
+    label: String,
+    expires_at: i64,
+}
+
+struct PendingAuth {
+    state: PasskeyAuthentication,
+    expires_at: i64,
+}
+
+#[derive(Clone)]
+struct WebState {
+    webauthn: Arc<Webauthn>,
+    rp_id: String,
+    rp_origin: String,
+    passkeys_path: PathBuf,
+    db_path: PathBuf,
+    daemon_admin: SocketAddr,
+    passkeys: Arc<Mutex<StoredPasskeys>>,
+    pending_regs: Arc<Mutex<HashMap<String, PendingReg>>>,
+    pending_auths: Arc<Mutex<HashMap<String, PendingAuth>>>,
+    sessions: Arc<Mutex<HashMap<String, i64>>>,
+}
+
+impl WebState {
+    fn is_setup_required(&self) -> bool {
+        self.passkeys.lock().unwrap().credentials.is_empty()
+    }
+
+    fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+        let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn is_authenticated(&self, headers: &HeaderMap) -> bool {
+        if self.is_setup_required() {
+            return false;
+        }
+        let Some(token) = Self::extract_session_token(headers) else {
+            return false;
+        };
+        let now = Utc::now().timestamp();
+        let mut map = self.sessions.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        map.get(&token).map(|exp| *exp > now).unwrap_or(false)
+    }
+
+    fn issue_session_cookie(&self) -> HeaderValue {
+        let mut bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut bytes);
+        let token = hex::encode(bytes);
+        let exp = Utc::now().timestamp() + SESSION_TTL_SECS;
+        self.sessions.lock().unwrap().insert(token.clone(), exp);
+        let cookie = format!(
+            "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SECS}"
+        );
+        HeaderValue::from_str(&cookie).unwrap()
+    }
+
+    fn require_auth(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+        if self.is_setup_required() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "Passkey binding required before accessing admin panel",
+                    "setup_required": true
+                })),
+            ));
+        }
+        if !self.is_authenticated(headers) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "Passkey authentication required" })),
+            ));
+        }
+        Ok(())
+    }
+
+    fn store(&self) -> Result<ControlStore, ApiError> {
+        ControlStore::open(&self.db_path).map_err(internal)
+    }
+
+    fn open_store(&self, query: NetworkQuery) -> Result<(ControlStore, String), ApiError> {
+        let store = self.store()?;
+        let uuid = query.resolve(&store)?;
+        Ok((store, uuid))
+    }
+}
+
+pub struct WebPanelArgs {
+    pub listen: SocketAddr,
+    pub rp_id: String,
+    pub rp_origin: String,
+    pub data_dir: PathBuf,
+    pub daemon_admin: SocketAddr,
+    pub static_dir: Option<PathBuf>,
+}
+
+pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
+    std::fs::create_dir_all(&args.data_dir)?;
+    let rp_origin_url = Url::parse(&args.rp_origin)
+        .with_context(|| format!("invalid rp_origin '{}'", args.rp_origin))?;
+    let webauthn = WebauthnBuilder::new(&args.rp_id, &rp_origin_url)
+        .context("WebauthnBuilder init failed")?
+        .rp_name("Mesh Control Panel")
+        .build()
+        .context("Webauthn build failed")?;
+
+    let passkeys_path = args.data_dir.join("passkeys.json");
+    let db_path = args.data_dir.join("control.db");
+    let stored = StoredPasskeys::load_or_new(&passkeys_path);
+    let setup_required = stored.credentials.is_empty();
+
+    let state = WebState {
+        webauthn: Arc::new(webauthn),
+        rp_id: args.rp_id.clone(),
+        rp_origin: args.rp_origin.clone(),
+        passkeys_path,
+        db_path,
+        daemon_admin: args.daemon_admin,
+        passkeys: Arc::new(Mutex::new(stored)),
+        pending_regs: Arc::new(Mutex::new(HashMap::new())),
+        pending_auths: Arc::new(Mutex::new(HashMap::new())),
+        sessions: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    let api_router = Router::new()
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/register/start", post(auth_register_start))
+        .route("/api/auth/register/finish", post(auth_register_finish))
+        .route("/api/auth/login/start", post(auth_login_start))
+        .route("/api/auth/login/finish", post(auth_login_finish))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/passkeys/{id}", axum::routing::delete(delete_passkey))
+        .route("/api/networks", get(list_networks).post(create_network))
+        .route("/api/routes/update", post(update_route))
+        .route("/api/routes/delete", post(delete_route))
+        .route("/api/members/{node}/update", post(update_member))
+        .route("/api/overview", get(api_overview))
+        .route("/api/members", get(api_members))
+        .route("/api/members/{node}/approve", post(api_member_approve))
+        .route("/api/members/{node}/revoke", post(api_member_revoke))
+        .route("/api/peers", get(api_peers))
+        .route("/api/routes/approve", post(api_route_approve))
+        .with_state(state);
+
+    let app = api_router.fallback_service(get(assets::serve).with_state(args.static_dir.clone()));
+
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    println!("============================================================");
+    println!("  Mesh Web Panel (Vue 3 + Mandatory Passkey / WebAuthn)");
+    println!("============================================================");
+    println!("  URL:            {}", args.rp_origin);
+    println!("  Listen:         {}", args.listen);
+    println!("  RP ID:          {}", args.rp_id);
+    println!("  Data Dir:       {}", args.data_dir.display());
+    println!(
+        "  Static Assets:  {}",
+        args.static_dir
+            .as_deref()
+            .map_or_else(|| "embedded".into(), |path| path.display().to_string())
+    );
+    if setup_required {
+        println!("  Auth Status:    FIRST-TIME SETUP — Passkey binding required!");
+    } else {
+        println!("  Auth Status:    Passkey bound (unlock with hardware/platform Passkey)");
+    }
+    println!("============================================================");
+    info!(listen = %args.listen, rp_origin = %args.rp_origin, "mesh web panel listening");
+
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn auth_status(State(st): State<WebState>, headers: HeaderMap) -> Json<serde_json::Value> {
+    let creds_count = st.passkeys.lock().unwrap().credentials.len();
+    let setup_required = creds_count == 0;
+    let authenticated = st.is_authenticated(&headers);
+    Json(serde_json::json!({
+        "setup_required": setup_required,
+        "authenticated": authenticated,
+        "passkeys_count": creds_count,
+        "rp_id": st.rp_id,
+        "rp_origin": st.rp_origin
+    }))
+}
+
+#[derive(Deserialize)]
+struct RegisterStartReq {
+    label: Option<String>,
+}
+
+async fn auth_register_start(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterStartReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // Allowed ONLY during first-time setup OR when already authenticated with an existing Passkey!
+    if !st.is_setup_required() && !st.is_authenticated(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "A Passkey is already bound. Authenticate first to add a backup Passkey."
+            })),
+        ));
+    }
+
+    let (user_id, exclude_ids) = {
+        let guard = st.passkeys.lock().unwrap();
+        let ex: Vec<CredentialID> = guard
+            .credentials
+            .iter()
+            .map(|c| c.passkey.cred_id().clone())
+            .collect();
+        (guard.user_id, if ex.is_empty() { None } else { Some(ex) })
+    };
+
+    let (ccr, reg_state) = st
+        .webauthn
+        .start_passkey_registration(user_id, "admin", "Mesh Admin", exclude_ids)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("start_passkey_registration: {e}") })),
+            )
+        })?;
+
+    let mut id_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut id_bytes);
+    let reg_id = hex::encode(id_bytes);
+    let label = req
+        .label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Primary Passkey".into());
+    let now = Utc::now().timestamp();
+    {
+        let mut pending = st.pending_regs.lock().unwrap();
+        pending.retain(|_, v| v.expires_at > now);
+        pending.insert(
+            reg_id.clone(),
+            PendingReg {
+                state: reg_state,
+                label,
+                expires_at: now + 300,
+            },
+        );
+    }
+
+    Ok(Json(serde_json::json!({
+        "reg_id": reg_id,
+        "publicKey": ccr.public_key
+    })))
+}
+
+#[derive(Deserialize)]
+struct RegisterFinishReq {
+    reg_id: String,
+    credential: RegisterPublicKeyCredential,
+}
+
+async fn auth_register_finish(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterFinishReq>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    if !st.is_setup_required() && !st.is_authenticated(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Unauthorized Passkey registration" })),
+        ));
+    }
+
+    let pending = st
+        .pending_regs
+        .lock()
+        .unwrap()
+        .remove(&req.reg_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Registration challenge expired or unknown" })),
+            )
+        })?;
+    if Utc::now().timestamp() > pending.expires_at {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Registration challenge expired" })),
+        ));
+    }
+
+    let passkey = st
+        .webauthn
+        .finish_passkey_registration(&req.credential, &pending.state)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Passkey verification failed: {e}") })),
+            )
+        })?;
+
+    let mut rec_id_bytes = [0u8; 8];
+    rand::rng().fill_bytes(&mut rec_id_bytes);
+    let rec = StoredPasskeyRecord {
+        id: hex::encode(rec_id_bytes),
+        label: pending.label.clone(),
+        created_at: Utc::now().timestamp(),
+        passkey,
+    };
+
+    {
+        let mut guard = st.passkeys.lock().unwrap();
+        let mut next = guard.clone();
+        next.credentials.push(rec);
+        next.save(&st.passkeys_path).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("save passkey: {e}") })),
+            )
+        })?;
+        *guard = next;
+    }
+
+    let cookie = st.issue_session_cookie();
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "label": pending.label
+    }))
+    .into_response();
+    resp.headers_mut().insert(SET_COOKIE, cookie);
+    Ok(resp)
+}
+
+async fn auth_login_start(
+    State(st): State<WebState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let allow: Vec<Passkey> = st
+        .passkeys
+        .lock()
+        .unwrap()
+        .credentials
+        .iter()
+        .map(|c| c.passkey.clone())
+        .collect();
+    if allow.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "No Passkey bound yet; bind one first" })),
+        ));
+    }
+
+    let (rcr, auth_state) = st
+        .webauthn
+        .start_passkey_authentication(&allow)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("start_passkey_authentication: {e}") })),
+            )
+        })?;
+
+    let mut id_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut id_bytes);
+    let auth_id = hex::encode(id_bytes);
+    let now = Utc::now().timestamp();
+    {
+        let mut pending = st.pending_auths.lock().unwrap();
+        pending.retain(|_, v| v.expires_at > now);
+        pending.insert(
+            auth_id.clone(),
+            PendingAuth {
+                state: auth_state,
+                expires_at: now + 300,
+            },
+        );
+    }
+
+    Ok(Json(serde_json::json!({
+        "auth_id": auth_id,
+        "publicKey": rcr.public_key
+    })))
+}
+
+#[derive(Deserialize)]
+struct LoginFinishReq {
+    auth_id: String,
+    credential: PublicKeyCredential,
+}
+
+async fn auth_login_finish(
+    State(st): State<WebState>,
+    Json(req): Json<LoginFinishReq>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let pending = st
+        .pending_auths
+        .lock()
+        .unwrap()
+        .remove(&req.auth_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Authentication challenge expired or unknown" })),
+            )
+        })?;
+    if Utc::now().timestamp() > pending.expires_at {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Authentication challenge expired" })),
+        ));
+    }
+
+    let auth_res = st
+        .webauthn
+        .finish_passkey_authentication(&req.credential, &pending.state)
+        .map_err(|e| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": format!("Passkey login failed: {e}") })),
+            )
+        })?;
+
+    // Update stored credential counter (anti-cloning check)
+    {
+        let mut guard = st.passkeys.lock().unwrap();
+        let credential = guard
+            .credentials
+            .iter_mut()
+            .find(|c| c.passkey.cred_id() == auth_res.cred_id())
+            .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Passkey removed"))?;
+        let _ = credential.passkey.update_credential(&auth_res);
+        let _ = guard.save(&st.passkeys_path);
+    }
+
+    let cookie = st.issue_session_cookie();
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(SET_COOKIE, cookie);
+    Ok(resp)
+}
+
+async fn auth_logout(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if let Some(token) = WebState::extract_session_token(&headers) {
+        st.sessions.lock().unwrap().remove(&token);
+    }
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(
+        SET_COOKIE,
+        HeaderValue::from_static("mesh_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+    );
+    resp
+}
+
+async fn api_overview(
+    State(st): State<WebState>,
+    Query(query): Query<NetworkQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.require_auth(&headers)?;
+    let passkeys_meta: Vec<serde_json::Value> = st
+        .passkeys
+        .lock()
+        .unwrap()
+        .credentials
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "label": c.label,
+                "created_at": c.created_at
+            })
+        })
+        .collect();
+
+    let (store, uuid) = st.open_store(query)?;
+    let net_id = store.get_network_id(&uuid).map_err(internal)?;
+    let signed = store.build_signed_snapshot(&uuid).map_err(internal)?;
+    let snap = signed
+        .verify(&net_id.key(), Utc::now().timestamp(), None)
+        .map_err(internal)?;
+    let reqs = store.list_join_requests(&uuid).map_err(internal)?;
+    let pending_count = reqs.iter().filter(|r| r.status == "pending").count();
+
+    Ok(Json(serde_json::json!({
+        "network_id": net_id.encode(),
+        "network_uuid": uuid,
+        "network_cidr": snap.network_cidr,
+        "inner_mtu": snap.inner_mtu,
+        "revision": snap.revision,
+        "tls_kex": "TLS 1.3 + X25519MLKEM768",
+        "active_members": snap.members.len(),
+        "pending_members": pending_count,
+        "routes": snap.routes,
+        "relays": snap.relays,
+        "passkeys": passkeys_meta
+    })))
+}
+
+async fn api_members(
+    State(st): State<WebState>,
+    Query(query): Query<NetworkQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    let net_id = store.get_network_id(&uuid).map_err(internal)?;
+    let signed = store.build_signed_snapshot(&uuid).map_err(internal)?;
+    let snap = signed
+        .verify(&net_id.key(), Utc::now().timestamp(), None)
+        .map_err(internal)?;
+    let reqs = store.list_join_requests(&uuid).map_err(internal)?;
+
+    let mut list = Vec::new();
+    for r in reqs {
+        let active = snap.member_by_node_id(&r.node_id);
+        list.push(serde_json::json!({
+            "node_id": r.node_id.to_hex(),
+            "short_id": r.node_id.short_hex(),
+            "nickname": active.and_then(|m| m.nickname.as_deref()).or(r.nickname.as_deref()),
+            "status": if active.is_some() { "active" } else { r.status.as_str() },
+            "virtual_ip": active.map(|m| m.virtual_ip.to_string()),
+            "roles": active.map(|m| m.roles.clone()).unwrap_or_default(),
+            "created_at": r.created_at
+        }));
+    }
+    Ok(Json(serde_json::json!({ "members": list })))
+}
+
+#[derive(Deserialize)]
+struct ApproveBody {
+    fixed_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    relay: bool,
+}
+
+async fn api_member_approve(
+    State(st): State<WebState>,
+    Query(query): Query<NetworkQuery>,
+    headers: HeaderMap,
+    AxumPath(node_hex): AxumPath<String>,
+    Json(body): Json<ApproveBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    let node_id: NodeId = node_hex.parse().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("invalid node_id: {e}") })),
+        )
+    })?;
+    let mut roles = vec![MemberRole::Member];
+    if body.relay {
+        roles.push(MemberRole::Relay);
+    }
+    let (ip, rev) = store
+        .approve_member(&uuid, &node_id, roles, body.fixed_ip)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "virtual_ip": ip.to_string(),
+        "revision": rev
+    })))
+}
+
+async fn api_member_revoke(
+    State(st): State<WebState>,
+    Query(query): Query<NetworkQuery>,
+    headers: HeaderMap,
+    AxumPath(node_hex): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    let node_id: NodeId = node_hex.parse().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("invalid node_id: {e}") })),
+        )
+    })?;
+    let rev = store.revoke_member(&uuid, &node_id).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "ok": true, "revision": rev })))
+}
+
+async fn api_peers(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.require_auth(&headers)?;
+    match crate::fetch_admin_json(st.daemon_admin, "/admin/peers").await {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Ok(Json(serde_json::json!({
+            "daemon_online": false,
+            "error": e.to_string(),
+            "peers": []
+        }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApproveRouteBody {
+    cidr: String,
+    gateway: NodeId,
+    #[serde(default)]
+    snat: bool,
+}
+
+async fn api_route_approve(
+    State(st): State<WebState>,
+    Query(query): Query<NetworkQuery>,
+    headers: HeaderMap,
+    Json(body): Json<ApproveRouteBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    let rev = store
+        .approve_route(&uuid, &body.cidr, &body.gateway, body.snat)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "ok": true, "revision": rev })))
+}

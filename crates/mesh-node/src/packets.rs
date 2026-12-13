@@ -1,0 +1,186 @@
+use crate::{PacketInterceptor, diagnostics::Diagnostics};
+use anyhow::Result;
+use mesh_dataplane::PeerSession;
+use mesh_protocol::{NodeId, parse_ipv4};
+use mesh_tun::{MeshTun, RoutingTable};
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+use tokio::sync::{RwLock, mpsc, watch};
+use tracing::warn;
+
+pub(crate) async fn inbound(
+    mut tun_in: watch::Receiver<Arc<MeshTun>>,
+    mut inbound_rx: mpsc::Receiver<(NodeId, bytes::Bytes)>,
+    rt_in: &RwLock<RoutingTable>,
+    diag: &Diagnostics,
+) {
+    let exp_in = &diag.policy_expired;
+    let drops_in = &diag.datagram_drops;
+    while let Some((from_peer, pkt)) = inbound_rx.recv().await {
+        if exp_in.load(Ordering::Relaxed) {
+            drops_in.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        match parse_ipv4(&pkt) {
+            Ok(parsed) => {
+                let authorized = rt_in
+                    .read()
+                    .await
+                    .is_source_authorized(&from_peer, parsed.src_ip);
+                if !authorized {
+                    drops_in.fetch_add(1, Ordering::Relaxed);
+                    warn!(%from_peer, src_ip = %parsed.src_ip, "dropped unauthorized source IP");
+                    continue;
+                }
+                loop {
+                    let current = tun_in.borrow_and_update().clone();
+                    tokio::select! {
+                        _ = current.send(&pkt) => break,
+                        _ = tun_in.changed() => continue,
+                    }
+                }
+            }
+            Err(_) => {
+                drops_in.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+pub(crate) async fn outbound(
+    mut tun_rx: watch::Receiver<Arc<MeshTun>>,
+    routing_table: &RwLock<RoutingTable>,
+    policy_revision: &AtomicU64,
+    diag: &Diagnostics,
+    interceptor: Option<&dyn PacketInterceptor>,
+) -> Result<()> {
+    let local_node_id = diag.local_node_id;
+    let virtual_ip = diag.local_ip;
+    let inner_mtu = diag.mtu;
+    let topology_router = &diag.topology;
+    let sessions = &diag.sessions;
+    let policy_expired = &diag.policy_expired;
+    let datagram_drops = &diag.datagram_drops;
+    let mut buf = vec![0u8; 4096];
+    let mut cached_route: Option<(
+        u64,
+        Ipv4Addr,
+        Arc<PeerSession>,
+        Option<mesh_protocol::ForwardHeader>,
+    )> = None;
+    loop {
+        let tun = tun_rx.borrow_and_update().clone();
+        let first_n = tokio::select! {
+            biased;
+            _ = tun_rx.changed() => continue,
+            n = tun.recv(&mut buf) => n?,
+        };
+        let mut n = first_n;
+        let mut batch_count = 0usize;
+        loop {
+            if policy_expired.load(Ordering::Relaxed) {
+                datagram_drops.fetch_add(1, Ordering::Relaxed);
+            } else if let Some(reply) = interceptor.and_then(|hook| hook.intercept(&buf[..n])) {
+                tokio::select! {
+                    _ = tun_rx.changed() => break,
+                    result = tun.send(&reply) => {
+                        if result.is_err() {
+                            datagram_drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else if let Ok(parsed) = parse_ipv4(&buf[..n]) {
+                let cur_rev = policy_revision.load(Ordering::Acquire);
+                let hit = match &cached_route {
+                    Some((r, ip, ..)) if *r == cur_rev && *ip == parsed.dst_ip => true,
+                    _ => false,
+                };
+                if !hit {
+                    let next_hop = routing_table.read().await.lookup(parsed.dst_ip);
+                    cached_route = if let Some(nh) = next_hop
+                        && nh != local_node_id
+                    {
+                        let (nh, header) = topology_router
+                            .read()
+                            .await
+                            .routes()
+                            .get(&nh)
+                            .and_then(|p| {
+                                p.forward_header(virtual_ip)
+                                    .map(|h| (p.next_hop_node_id, Some(h)))
+                            })
+                            .unwrap_or((nh, None));
+                        sessions
+                            .read()
+                            .await
+                            .get(&nh)
+                            .cloned()
+                            .map(|s| (cur_rev, parsed.dst_ip, s, header))
+                    } else {
+                        None
+                    };
+                }
+                if let Some((_, _, sess, header)) = &cached_route {
+                    let failed = match header {
+                        Some(h) => {
+                            match mesh_protocol::encode_forward_frame(h, &buf[..n], inner_mtu) {
+                                Ok(frame) => sess
+                                    .send_raw_frame(frame, parsed.is_interactive_hint)
+                                    .await
+                                    .is_err(),
+                                Err(_) => true,
+                            }
+                        }
+                        None => sess.send_ip_packet(&buf[..n]).await.is_err(),
+                    };
+                    if failed {
+                        datagram_drops.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            batch_count += 1;
+            if batch_count >= 64 {
+                break;
+            }
+            match tun.try_recv(&mut buf) {
+                Ok(next_n) => n = next_n,
+                Err(_) => break,
+            }
+        }
+
+        tokio::task::yield_now().await;
+    }
+}
+
+pub(crate) fn make_dynamic_fast_sink(
+    tun: std::sync::Weak<watch::Sender<Arc<MeshTun>>>,
+    rt: Arc<RwLock<RoutingTable>>,
+    policy_expired: Arc<AtomicBool>,
+    datagram_drops: Arc<AtomicU64>,
+) -> mesh_dataplane::FastRxSink {
+    Arc::new(move |from_peer, pkt| {
+        if policy_expired.load(Ordering::Relaxed) {
+            datagram_drops.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let Ok(parsed) = parse_ipv4(pkt) else {
+            datagram_drops.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        let Ok(guard) = rt.try_read() else {
+            return false; // fall back to async channel if routing table is mid-update
+        };
+        if !guard.is_source_authorized(&from_peer, parsed.src_ip) {
+            datagram_drops.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        drop(guard);
+        tun.upgrade()
+            .is_some_and(|tx| tx.borrow().try_send(pkt).is_ok())
+    })
+}

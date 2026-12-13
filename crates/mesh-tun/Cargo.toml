@@ -1,0 +1,15 @@
+[package]
+name = "mesh-tun"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mesh-protocol.workspace = true
+bytes.workspace = true
+if-addrs.workspace = true
+ipnet.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tun-rs.workspace = true

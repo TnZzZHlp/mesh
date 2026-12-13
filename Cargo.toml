@@ -1,61 +1,69 @@
-[package]
-name = "mesh"
+[workspace]
+resolver = "3"
+members = [
+    "crates/mesh-protocol",
+    "crates/mesh-transport",
+    "crates/mesh-tun",
+    "crates/mesh-dataplane",
+    "crates/mesh-control",
+    "crates/mesh-bootstrap",
+    "crates/mesh-relay",
+    "crates/mesh-node",
+    "crates/mesh-cli",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0 OR MIT"
 
-[dependencies]
+[workspace.dependencies]
+mesh-node = { path = "crates/mesh-node" }
+mesh-protocol = { path = "crates/mesh-protocol" }
+mesh-transport = { path = "crates/mesh-transport" }
+mesh-tun = { path = "crates/mesh-tun" }
+mesh-dataplane = { path = "crates/mesh-dataplane" }
+mesh-control = { path = "crates/mesh-control" }
+mesh-bootstrap = { path = "crates/mesh-bootstrap" }
+mesh-relay = { path = "crates/mesh-relay" }
+
 anyhow = "1.0.102"
-base64 = "0.22.1"
+thiserror = "2.0"
 bytes = "1.11.1"
 clap = { version = "4.5.59", features = ["derive"] }
-crossbeam-queue = "0.3.12"
 dashmap = "6.1.0"
-ed25519-dalek = { version = "2.2.0", features = ["pkcs8"] }
-hostname = "0.4.2"
-quinn = { version = "0.11.9", default-features = false, features = [
-    "runtime-tokio",
-    "rustls-ring",
-] }
-rcgen = "0.14.7"
-rustls = { version = "0.23.38", default-features = false, features = [
-    "std",
-    "ring",
-] }
-rustls-pki-types = { version = "1.14.0", features = ["alloc", "std"] }
-rkyv = { version = "0.8.15", features = ["bytecheck", "bytes-1"] }
+ed25519-dalek = { version = "2.2.0", features = ["pkcs8", "rand_core"] }
 sha2 = "0.11.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
-tokio = { version = "1.52.1", features = [
-    "macros",
-    "rt-multi-thread",
-    "net",
-    "sync",
-    "time",
-    "io-util",
-    "signal",
-    "process",
-] }
-tokio-rustls = "0.26.4"
-tracing = "0.1.44"
-tracing-appender = "0.2.5"
-tracing-subscriber = { version = "0.3.23", features = [
-    "env-filter",
-    "fmt",
-    "std",
-] }
-tun-rs = { version = "2.8.2", features = ["async", "async_framed"] }
-rand = { version = "0.10.0", features = ["std"] }
-if-addrs = "0.15.0"
-ipnet = "2.12.0"
-iptrie = "0.11.1"
-file-rotate = "0.8.0"
+ciborium = "0.2"
 hex = "0.4.3"
+rand = { version = "0.10.0", features = ["std"] }
+ipnet = "2.12.0"
 socket2 = "0.6.3"
+if-addrs = "0.15.0"
+rcgen = { version = "0.14.7", features = ["aws_lc_rs", "x509-parser"] }
 x509-parser = "0.18.1"
 pkcs8 = { version = "0.10.2", features = ["pem"] }
-async-stream = "0.3.6"
-tokio-stream = "0.1.18"
-futures-util = "0.3.32"
-tokio-util = { version = "0.7.18", features = ["rt"] }
-arc-swap = "1.9.1"
+rustls = { version = "0.23.38", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+rustls-pki-types = { version = "1.14.0", features = ["alloc", "std"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
+quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+tokio = { version = "1.52.1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "signal", "process", "fs"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "std", "json"] }
+tun-rs = { version = "2.8.2", features = ["async"] }
+axum = { version = "0.8", features = ["macros"] }
+webauthn-rs = { version = "0.6.3", default-features = false }
+uuid = { version = "1", features = ["v4", "serde"] }
+hyper = { version = "1", features = ["http1", "client", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+http-body-util = "0.1"
+rusqlite = { version = "0.35", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+iroh = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
