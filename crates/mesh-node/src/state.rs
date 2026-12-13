@@ -33,7 +33,20 @@ impl NodeNetworkState {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        let json = serde_json::to_string_pretty(self)?;
+        #[cfg(target_os = "android")]
+        {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            std::fs::File::options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?
+                .write_all(json.as_bytes())?;
+        }
+        #[cfg(not(target_os = "android"))]
+        std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }

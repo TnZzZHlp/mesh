@@ -1,0 +1,16 @@
+build/
+.gradle/
+.kotlin/
+.idea/
+local.properties
+app/src/main/jniLibs/
+app/src/main/generated/
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+*.pfx
+*.store
+.env*
+keystore.properties

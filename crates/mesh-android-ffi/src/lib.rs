@@ -16,14 +16,14 @@ uniffi::setup_scaffolding!();
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum MeshError {
-    #[error("{message}")]
-    Failure { message: String },
+    #[error("{detail}")]
+    Failure { detail: String },
 }
 
 impl From<anyhow::Error> for MeshError {
     fn from(err: anyhow::Error) -> Self {
         Self::Failure {
-            message: format!("{err:#}"),
+            detail: format!("{err:#}"),
         }
     }
 }
@@ -33,7 +33,7 @@ fn runtime() -> Result<&'static Runtime, MeshError> {
     RT.get_or_init(Runtime::new)
         .as_ref()
         .map_err(|e| MeshError::Failure {
-            message: e.to_string(),
+            detail: e.to_string(),
         })
 }
 

@@ -1,0 +1,36 @@
+package io.mesh.android.vpn
+
+import io.mesh.android.storage.SplitTunnelMode
+import java.net.InetAddress
+
+sealed interface AppRules {
+    data class Allowed(val packages: Set<String>) : AppRules
+    data class Disallowed(val packages: Set<String>) : AppRules
+}
+
+fun appRules(mode: SplitTunnelMode, packages: Set<String>, self: String): AppRules =
+    when (mode) {
+        SplitTunnelMode.EXCLUDE -> AppRules.Disallowed(packages + self)
+        SplitTunnelMode.INCLUDE -> {
+            val allowed = packages - self
+            require(allowed.isNotEmpty()) { "Select at least one other application" }
+            AppRules.Allowed(allowed)
+        }
+    }
+
+data class Route(val address: String, val prefix: Int)
+
+fun routes(overlay: String, subnets: List<String>, dns: String?): Set<Route> = buildSet {
+    for (cidr in subnets + overlay) {
+        val (address, prefix) = cidr.split('/', limit = 2)
+        add(Route(address, prefix.toInt()))
+    }
+    if (dns != null) add(Route(dns, 32))
+}
+
+fun idleMode(interactive: Boolean, dozing: Boolean) = !interactive || dozing
+
+fun linkIps(addresses: List<InetAddress>): List<String> = addresses
+    .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress || it.isMulticastAddress }
+    .mapNotNull { it.hostAddress?.substringBefore('%') }
+    .distinct()

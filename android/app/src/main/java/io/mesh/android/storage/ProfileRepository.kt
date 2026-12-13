@@ -1,0 +1,173 @@
+package io.mesh.android.storage
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
+
+@Serializable
+private data class Record(val profile: Profile, val identity: String, val network: String)
+
+class ProfileRepository(private val root: File, private val cipher: CipherProvider) {
+    private val active = root.resolve("active")
+    private val runtime = root.resolve("runtime")
+    private var session: Session? = null
+
+    init {
+        check(root.mkdirs() || root.isDirectory)
+        wipe()
+    }
+
+    private fun file(id: String): File {
+        require(id.matches(Regex("[A-Za-z0-9_-]{1,128}")))
+        return root.resolve("$id.enc")
+    }
+
+    private fun read(id: String): Record {
+        val bytes = cipher.decrypt(id, file(id).readBytes())
+        return Json.decodeFromString<Record>(bytes.decodeToString()).also { check(it.profile.id == id) }
+    }
+
+    private fun write(record: Record) {
+        val id = record.profile.id
+        atomicWrite(file(id), cipher.encrypt(id, Json.encodeToString(record).toByteArray()))
+    }
+
+    private fun atomicWrite(target: File, bytes: ByteArray) {
+        val tmp = root.resolve(target.name + ".tmp")
+        try {
+            tmp.outputStream().use { it.write(bytes); it.fd.sync() }
+            Files.move(tmp.toPath(), target.toPath(), ATOMIC_MOVE)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    var activeProfileId: String?
+        @Synchronized get() = if (active.exists()) cipher.decrypt("active:", active.readBytes()).decodeToString() else null
+        @Synchronized set(value) {
+            if (value == null) {
+                Files.deleteIfExists(active.toPath())
+            } else {
+                check(file(value).isFile)
+                atomicWrite(active, cipher.encrypt("active:", value.toByteArray()))
+            }
+        }
+
+    @Synchronized
+    fun list(): List<Profile> = checkNotNull(root.listFiles())
+        .filter { it.extension == "enc" }.map { read(it.nameWithoutExtension).profile }.sortedBy { it.name }
+
+    @Synchronized
+    fun add(profile: Profile, identityPem: String, networkJson: String) {
+        check(!file(profile.id).exists())
+        require(identityPem.isNotBlank() && networkJson.isNotBlank())
+        write(Record(profile, identityPem, networkJson))
+    }
+
+    @Synchronized
+    fun update(profile: Profile) {
+        val previous = read(profile.id)
+        require(previous.profile.networkId == profile.networkId)
+        write(previous.copy(profile = profile))
+    }
+
+    @Synchronized
+    fun remove(id: String) {
+        check(session?.profile?.id != id)
+        if (activeProfileId == id) activeProfileId = null
+        Files.delete(file(id).toPath())
+    }
+
+    @Synchronized
+    fun open(id: String): Session {
+        check(session == null)
+        val record = read(id)
+        wipe()
+        Files.createDirectory(runtime.toPath(), permissions("rwx------"))
+        try {
+            val current = Session(record.profile, record.network)
+            privateFile(current.identity, record.identity)
+            privateFile(current.network, record.network)
+            session = current
+            return current
+        } catch (e: Throwable) {
+            wipe()
+            throw e
+        }
+    }
+
+    private fun permissions(mode: String) =
+        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(mode))
+
+    private fun privateFile(file: File, contents: String) {
+        Files.createFile(file.toPath(), permissions("rw-------"))
+        file.writeText(contents)
+    }
+
+    private fun wipe() {
+        if (!runtime.exists()) return
+        val failures = checkNotNull(runtime.listFiles()).mapNotNull { file ->
+            runCatching { erase(file) }.exceptionOrNull()
+        }
+        Files.delete(runtime.toPath())
+        failures.firstOrNull()?.let { throw it }
+    }
+
+    private fun erase(file: File) {
+        try {
+            RandomAccessFile(file, "rw").use {
+                val zeros = ByteArray(8192)
+                var left = it.length()
+                while (left > 0) {
+                    val size = minOf(left, zeros.size.toLong()).toInt()
+                    it.write(zeros, 0, size)
+                    left -= size
+                }
+                it.fd.sync()
+            }
+        } finally {
+            Files.delete(file.toPath())
+        }
+    }
+
+    inner class Session internal constructor(val profile: Profile, initial: String) : AutoCloseable {
+        private val sha256 = MessageDigest.getInstance("SHA-256")
+        private var saved = sha256.digest(initial.toByteArray())
+        val identity = runtime.resolve("identity.pem")
+        val network = runtime.resolve("network.json")
+
+        fun identityLoaded() = synchronized(this@ProfileRepository) {
+            check(session === this)
+            erase(identity)
+        }
+
+        fun checkpoint() = synchronized(this@ProfileRepository) {
+            check(session === this)
+            val bytes = network.readBytes()
+            val digest = sha256.digest(bytes)
+            if (!saved.contentEquals(digest)) {
+                val latest = bytes.decodeToString()
+                require(latest.isNotBlank())
+                write(read(profile.id).copy(network = latest))
+                saved = digest
+            }
+        }
+
+        override fun close() = synchronized(this@ProfileRepository) {
+            if (session === this) {
+                try {
+                    checkpoint()
+                } finally {
+                    session = null
+                    wipe()
+                }
+            }
+        }
+    }
+}
