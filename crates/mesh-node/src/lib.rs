@@ -1,3 +1,5 @@
+mod invite;
+pub use invite::{join_uri, parse_invite};
 mod diagnostics;
 mod discovery;
 mod forwarding;

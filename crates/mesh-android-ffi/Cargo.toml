@@ -26,7 +26,6 @@ mesh-tun.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uniffi = { version = "=0.31.2", default-features = false }
-url = "2"
 
 [dev-dependencies]
 chrono.workspace = true

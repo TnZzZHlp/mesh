@@ -9,6 +9,7 @@ name = "mesh"
 path = "src/main.rs"
 
 [dependencies]
+qrcode = { version = "0.14", default-features = false }
 mesh-node.workspace = true
 mesh-protocol.workspace = true
 mesh-transport.workspace = true

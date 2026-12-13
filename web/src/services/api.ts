@@ -1,0 +1,68 @@
+import type { Member, MemberRole, NetworkSummary, Overview, Status, Topology } from '@/types/mesh'
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch('/api/' + path, { credentials: 'same-origin', cache: 'no-store', ...init })
+  const raw = await response.text()
+  let data
+  try { data = JSON.parse(raw) }
+  catch { throw new ApiError(response.status, raw.slice(0, 200) || 'API 无响应') }
+  if (!response.ok) throw new ApiError(response.status, data.error || response.statusText)
+  return data
+}
+
+export function post<T = { ok: boolean }>(path: string, body?: unknown) {
+  return request<T>(path, {
+    method: 'POST',
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+}
+
+export const status = () => request<Status>('auth/status')
+export const peers = () => request<Topology>('peers')
+export const networks = () => request<{ networks: NetworkSummary[] }>('networks')
+export const createNetwork = (cidr: string, inner_mtu?: number) =>
+  post<Pick<NetworkSummary, 'network_uuid'>>('networks', { cidr, inner_mtu })
+export const deletePasskey = (id: string) =>
+  request<{ ok: boolean }>('passkeys/' + encodeURIComponent(id), { method: 'DELETE' })
+
+export interface Invite {
+  network_id: string
+  join_uri: string
+  modules: string[]
+}
+
+export function networkApi(uuid: string) {
+  const query = '?network=' + encodeURIComponent(uuid)
+  const change = (path: string, body?: unknown) => post<{ ok: boolean; revision: number }>(path + query, body)
+  return {
+    onboarding: () => request<Invite>('onboarding' + query),
+    manifest: async () => {
+      const response = await fetch('/api/manifest' + query, { cache: 'no-store' })
+      if (!response.ok) throw new ApiError(response.status, (await response.json()).error)
+      return response.blob()
+    },
+    overview: () => request<Overview>('overview' + query),
+    members: () => request<{ members: Member[] }>('members' + query),
+    approve: (id: string, relay: boolean, fixed_ip?: string) => change('members/' + id + '/approve', { relay, fixed_ip }),
+    revoke: (id: string) => change('members/' + id + '/revoke'),
+    updateMember: (id: string, nickname: string, roles: MemberRole[]) =>
+      change('members/' + id + '/update', { nickname, roles }),
+    deleteRoute: (cidr: string) => change('routes/delete', { cidr }),
+    saveRoute(cidr: string, node: string, snat: boolean, old_cidr?: string) {
+      if (!/^[a-f0-9]{64}$/i.test(node)) throw new Error('请选择有效网关')
+      const gateway = node.match(/../g)!.map(byte => parseInt(byte, 16))
+      return old_cidr
+        ? change('routes/update', { old_cidr, new_cidr: cidr, gateway, snat })
+        : change('routes/approve', { cidr, gateway, snat })
+    },
+  }
+}
+
+export type NetworkApi = ReturnType<typeof networkApi>

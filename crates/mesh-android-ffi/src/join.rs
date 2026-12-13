@@ -1,7 +1,8 @@
 use crate::{MeshError, runtime, validate_paths};
-use anyhow::{Result, ensure};
+use anyhow::Result;
+use mesh_node::parse_invite;
+#[cfg(test)]
 use mesh_protocol::NetworkId;
-use std::net::SocketAddr;
 
 #[derive(uniffi::Record)]
 pub struct JoinResult {
@@ -9,31 +10,6 @@ pub struct JoinResult {
     pub node_id: String,
     pub status: String,
     pub control_addr: String,
-}
-
-fn parse_invite(input: &str) -> Result<(NetworkId, Option<SocketAddr>)> {
-    let Some(query) = input.trim().strip_prefix("mesh://join?") else {
-        return Ok((NetworkId::decode(input)?, None));
-    };
-    let mut network = None;
-    let mut bootstrap = None;
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        match key.as_ref() {
-            "network_id" | "networkId" | "id" | "network" => {
-                ensure!(network.is_none(), "duplicate NetworkId");
-                network = Some(NetworkId::decode(&value)?);
-            }
-            "bootstrap" | "bootstrap_addr" => {
-                ensure!(bootstrap.is_none(), "duplicate bootstrap address");
-                bootstrap = Some(mesh_node::parse_control_addr(&value)?);
-            }
-            _ => {}
-        }
-    }
-    Ok((
-        network.ok_or_else(|| anyhow::anyhow!("missing NetworkId"))?,
-        bootstrap,
-    ))
 }
 
 #[uniffi::export]
@@ -75,6 +51,16 @@ fn invites() {
         [1; 32],
     );
     let id = net.encode();
+    for addr in [
+        None,
+        Some("127.0.0.1:8444".parse().unwrap()),
+        Some("[::1]:8444".parse().unwrap()),
+    ] {
+        assert_eq!(
+            parse_invite(&mesh_node::join_uri(&net, addr)).unwrap(),
+            (net, addr)
+        );
+    }
     assert_eq!(parse_invite(&id).unwrap(), (net, None));
     assert_eq!(
         parse_invite(&format!(

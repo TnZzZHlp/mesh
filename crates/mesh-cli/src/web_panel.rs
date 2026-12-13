@@ -181,7 +181,7 @@ pub struct WebPanelArgs {
     pub static_dir: Option<PathBuf>,
 }
 
-pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
+fn panel_state(args: &WebPanelArgs) -> Result<WebState> {
     std::fs::create_dir_all(&args.data_dir)?;
     let rp_origin_url = Url::parse(&args.rp_origin)
         .with_context(|| format!("invalid rp_origin '{}'", args.rp_origin))?;
@@ -194,7 +194,6 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
     let passkeys_path = args.data_dir.join("passkeys.json");
     let db_path = args.data_dir.join("control.db");
     let stored = StoredPasskeys::load_or_new(&passkeys_path);
-    let setup_required = stored.credentials.is_empty();
 
     let state = WebState {
         webauthn: Arc::new(webauthn),
@@ -209,7 +208,15 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
         sessions: Arc::new(Mutex::new(HashMap::new())),
     };
 
+    Ok(state)
+}
+
+pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
+    let state = panel_state(&args)?;
+    let setup_required = state.is_setup_required();
     let api_router = Router::new()
+        .route("/api/onboarding", get(onboarding))
+        .route("/api/manifest", get(download_manifest))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/register/start", post(auth_register_start))
         .route("/api/auth/register/finish", post(auth_register_finish))

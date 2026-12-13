@@ -34,6 +34,67 @@ impl NetworkQuery {
     }
 }
 
+fn invite_payload(store: &ControlStore, uuid: &str) -> Reply {
+    let network = store.get_network_id(uuid).map_err(internal)?;
+    let uri = mesh_node::join_uri(&network, None);
+    let qr = qrcode::QrCode::new(&uri).map_err(internal)?;
+    let modules: Vec<String> = qr
+        .to_colors()
+        .chunks(qr.width())
+        .map(|row| {
+            row.iter()
+                .map(|color| {
+                    if *color == qrcode::Color::Dark {
+                        '1'
+                    } else {
+                        '0'
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "network_id": network.encode(), "join_uri": uri, "modules": modules
+    })))
+}
+
+pub(super) async fn onboarding(
+    State(st): State<WebState>,
+    Query(query): Query<NetworkQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    Ok((
+        [("cache-control", "no-store")],
+        invite_payload(&store, &uuid)?,
+    )
+        .into_response())
+}
+
+pub(super) async fn download_manifest(
+    State(st): State<WebState>,
+    Query(query): Query<NetworkQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    let signed = crate::onboarding::manifest(&store, &uuid, None)
+        .map_err(internal)?
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "该网络尚未公布可用的控制器地址"))?;
+    Ok((
+        [
+            ("cache-control", "no-store".to_owned()),
+            (
+                "content-disposition",
+                format!("attachment; filename=mesh-{uuid}.json"),
+            ),
+        ],
+        Json(signed),
+    )
+        .into_response())
+}
+
 fn removal_index<'a>(
     mut ids: impl ExactSizeIterator<Item = &'a str>,
     id: &str,
@@ -195,6 +256,64 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(removal_index(["a", "b"].into_iter(), "b").unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn onboarding_requires_session() {
+        let addr = "127.0.0.1:9999".parse().unwrap();
+        let state = panel_state(&WebPanelArgs {
+            listen: addr,
+            daemon_admin: addr,
+            rp_id: "localhost".into(),
+            rp_origin: "http://localhost:9999".into(),
+            static_dir: None,
+            data_dir: std::env::temp_dir().join(Uuid::new_v4().to_string()),
+        })
+        .unwrap();
+        let query = || Query(NetworkQuery { network: None });
+        assert_eq!(
+            onboarding(State(state.clone()), query(), HeaderMap::new())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            download_manifest(State(state.clone()), query(), HeaderMap::new())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        std::fs::remove_dir(state.db_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn onboarding_matches_selected_network() {
+        let store = ControlStore::open_in_memory().unwrap();
+        let first = store.create_network("10.1.0.0/24", None, [1; 32]).unwrap();
+        let second = store.create_network("10.2.0.0/24", None, [2; 32]).unwrap();
+        let uuid = &second.network_uuid_hex;
+        let payload = invite_payload(&store, uuid).unwrap().0;
+        assert_eq!(payload["network_id"], second.network_id.encode());
+        assert_eq!(
+            mesh_node::parse_invite(payload["join_uri"].as_str().unwrap()).unwrap(),
+            (second.network_id, None)
+        );
+        store
+            .set_control_url(uuid, "mesh://192.0.2.1:8443")
+            .unwrap();
+        let signed = crate::onboarding::manifest(&store, uuid, None)
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().timestamp();
+        assert!(signed.verify(&first.network_id.key(), now).is_err());
+        let verified = signed.verify(&second.network_id.key(), now).unwrap();
+        assert_eq!(verified.control_urls, ["mesh://192.0.2.1:8443"]);
+        assert_eq!(
+            verified.control_cert_spki_sha256,
+            store.build_controller_tls(uuid).unwrap().1
+        );
     }
 
     #[test]

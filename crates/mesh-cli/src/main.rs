@@ -1,6 +1,7 @@
 mod dynamic_daemon;
 mod paths;
 mod static_daemon;
+mod onboarding;
 mod web_panel;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -228,6 +229,7 @@ enum IdentityCmd {
 
 #[derive(Subcommand)]
 enum NetworkCmd {
+    Qr(onboarding::QrArgs),
     /// Create a new network in the controller database and print its Network ID
     Create {
         #[arg(long)]
@@ -429,7 +431,7 @@ async fn main() -> Result<()> {
             let adv_url = format!("mesh://{adv_control_addr}");
 
             let (srv_tls, spki) = store.build_controller_tls(&uuid_hex)?;
-            let manifest = store.build_bootstrap_manifest(&uuid_hex, vec![adv_url], spki)?;
+            let manifest = store.build_bootstrap_manifest(&uuid_hex, vec![adv_url.clone()], spki)?;
             let iroh_secret = store.iroh_bootstrap_secret(&uuid_hex)?;
 
             // Start Iroh first-time bootstrap responder and embed its EndpointId into NetworkId
@@ -445,8 +447,9 @@ async fn main() -> Result<()> {
             };
 
             let (_ctrl_addr, _ctrl_handle) =
-                serve_control_rpc(https_listen, srv_tls, store).await?;
+                serve_control_rpc(https_listen, srv_tls, store.clone()).await?;
             let (_bs_addr, _bs_handle) = serve_bootstrap_tcp(bs_listen, manifest).await?;
+            store.set_control_url(&uuid_hex, &adv_url)?;
 
             // Save/update local state so `run_dynamic_daemon` connects directly to local controller
             let local_control_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), control_port);
@@ -625,6 +628,7 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Network { action } => match action {
+            NetworkCmd::Qr(args) => onboarding::print_qr(args)?,
             NetworkCmd::Create { db, cidr, mtu } => {
                 let db_path = db.unwrap_or_else(default_db_path);
                 if let Some(parent) = db_path.parent()
@@ -835,8 +839,9 @@ async fn main() -> Result<()> {
             };
 
             let (ctrl_addr, ctrl_handle) =
-                serve_control_rpc(listen, srv_tls, store).await?;
+                serve_control_rpc(listen, srv_tls, store.clone()).await?;
             let (bs_addr, bs_handle) = serve_bootstrap_tcp(bootstrap_listen, manifest).await?;
+            store.set_control_url(&uuid, &url)?;
 
             info!(
                 %ctrl_addr,

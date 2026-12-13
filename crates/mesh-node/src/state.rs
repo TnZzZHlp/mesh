@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use mesh_bootstrap::{BootstrapSource, fetch_and_verify_bootstrap};
 use mesh_control::ControlClient;
-use mesh_protocol::{DeviceIdentity, NetworkId, NodeId, SignedSnapshot};
+use mesh_protocol::{DeviceIdentity, NodeId, SignedSnapshot};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -69,7 +69,8 @@ pub async fn join_network(
     let pem = std::fs::read_to_string(identity_path)
         .with_context(|| format!("read identity {}", identity_path.display()))?;
     let identity = DeviceIdentity::from_pkcs8_pem(&pem)?;
-    let network_id = NetworkId::decode(network_id_str)?;
+    let (network_id, embedded) = crate::parse_invite(network_id_str)?;
+    let bootstrap_addr = bootstrap_addr.or(embedded.filter(|_| manifest_file.is_none()));
 
     let source = if let Some(addr) = bootstrap_addr {
         BootstrapSource::ManualEndpoint(addr)
