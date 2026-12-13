@@ -84,12 +84,34 @@ impl NodeRuntimeHandle {
     }
 }
 
-pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<NodeRuntimeHandle> {
+pub struct PreparedTunnel {
+    pub virtual_ip: Ipv4Addr,
+    pub prefix_len: u8,
+    pub mtu: u16,
+    pub overlay_cidr: Ipv4Net,
+    pub approved_subnets: BTreeSet<Ipv4Net>,
+}
+
+struct Startup {
+    identity: DeviceIdentity,
+    state: NodeNetworkState,
+    network_id: NetworkId,
+    client: ControlClient,
+    cert_bundle: MemberCertBundle,
+    verifier_state: SnapshotVerifierState,
+    initial_snapshot: NetworkSnapshot,
+    tunnel: PreparedTunnel,
+}
+
+pub async fn prepare_node_tunnel(args: &NodeConfig) -> Result<PreparedTunnel> {
+    Ok(load_startup(args).await?.tunnel)
+}
+
+async fn load_startup(args: &NodeConfig) -> Result<Startup> {
     let pem = std::fs::read_to_string(&args.identity_path)
         .with_context(|| format!("read identity {}", args.identity_path.display()))?;
     let identity = DeviceIdentity::from_pkcs8_pem(&pem)?;
     let local_node_id = identity.node_id();
-    let boot_epoch: u64 = rand::random();
 
     let mut state = NodeNetworkState::load(&args.state_path)?;
     let network_id = NetworkId::decode(&state.network_id)?;
@@ -153,14 +175,56 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         }
     };
 
-    if initial_snapshot.member_by_node_id(&local_node_id).is_none() {
-        return Err(anyhow!(
-            "this node is not an active member in the current snapshot"
-        ));
-    }
-
+    let member = initial_snapshot
+        .member_by_node_id(&local_node_id)
+        .context("this node is not an active member in the current snapshot")?;
+    anyhow::ensure!(
+        member.virtual_ip == virtual_ip,
+        "credential IP differs from snapshot"
+    );
     let overlay_net: Ipv4Net = initial_snapshot.network_cidr.parse()?;
-    let inner_mtu = initial_snapshot.inner_mtu;
+    let tunnel = PreparedTunnel {
+        virtual_ip,
+        prefix_len: overlay_net.prefix_len(),
+        mtu: initial_snapshot.inner_mtu,
+        overlay_cidr: overlay_net.trunc(),
+        approved_subnets: validate_subnet_routes(overlay_net, &initial_snapshot.routes)?
+            .into_iter()
+            .map(|(net, _, _)| net)
+            .collect(),
+    };
+    Ok(Startup {
+        identity,
+        state,
+        network_id,
+        client,
+        cert_bundle,
+        verifier_state,
+        initial_snapshot,
+        tunnel,
+    })
+}
+
+pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<NodeRuntimeHandle> {
+    let Startup {
+        identity,
+        state,
+        network_id,
+        client,
+        cert_bundle,
+        verifier_state,
+        initial_snapshot,
+        tunnel,
+    } = load_startup(&args).await?;
+    let local_node_id = identity.node_id();
+    let boot_epoch: u64 = rand::random();
+    let uuid_hex = hex::encode(network_id.network_uuid);
+    let PreparedTunnel {
+        virtual_ip,
+        overlay_cidr: overlay_net,
+        mtu: inner_mtu,
+        ..
+    } = tunnel;
 
     // Open L3 TUN device
     let mut tun_cfg = TunConfig::new(&args.tun_name, virtual_ip, overlay_net.prefix_len());
@@ -186,6 +250,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         }
     };
     reconcile(&tun, &initial_snapshot);
+    if let Some(hook) = &platform.interceptor {
+        hook.update_members(&initial_snapshot.members);
+    }
     let routing_table = Arc::new(RwLock::new(initial_rt));
     let current_snapshot = Arc::new(RwLock::new(initial_snapshot.clone()));
     let policy_issued_at = Arc::new(AtomicI64::new(initial_snapshot.issued_at));
@@ -313,12 +380,15 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let worker = async move {
         let result: Result<()> = async {
             let inbound = crate::packets::inbound(tun_rx.clone(), inbound_rx, &routing_table, &diagnostics);
+            let (injector, packets) = crate::TunInjector::channel(256);
+            let inject = crate::packets::inject(tun_rx.clone(), packets, &diagnostics);
             let outbound = crate::packets::outbound(
                 tun_rx,
                 &routing_table,
                 &policy_revision,
                 &diagnostics,
                 platform.interceptor.as_deref(),
+                &injector,
             );
             let discovery = crate::discovery::Discovery {
                 sessions: &sessions,
@@ -440,6 +510,11 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                 if *vip_to_node.read().await != members {
                                     *vip_to_node.write().await = members;
                                 }
+                                if let Some(hook) = &platform.interceptor
+                                    && current_snapshot.read().await.members != new_snap.members
+                                {
+                                    hook.update_members(&new_snap.members);
+                                }
                                 *current_snapshot.write().await = new_snap;
                                 policy_revision.fetch_add(1, Ordering::Release);
                             }
@@ -500,6 +575,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 _ = enforce_expiry => Ok(()),
                 _ = reconfigure => Ok(()),
                 _ = inbound => Ok(()),
+                _ = inject => Ok(()),
                 result = outbound => result,
                 result = transport => result,
             }

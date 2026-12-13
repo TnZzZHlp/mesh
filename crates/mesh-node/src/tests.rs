@@ -49,8 +49,11 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
     };
     struct Echo;
     impl PacketInterceptor for Echo {
-        fn intercept(&self, packet: &[u8]) -> Option<bytes::Bytes> {
-            (packet == b"query").then(|| bytes::Bytes::from_static(b"reply"))
+        fn intercept(&self, packet: &[u8], _: &TunInjector) -> InterceptOutcome {
+            match packet {
+                b"query" => InterceptOutcome::Reply(bytes::Bytes::from_static(b"reply")),
+                _ => InterceptOutcome::PassThrough,
+            }
         }
     }
     let member = DeviceIdentity::generate();

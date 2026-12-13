@@ -9,6 +9,7 @@ members = [
     "crates/mesh-bootstrap",
     "crates/mesh-relay",
     "crates/mesh-node",
+    "crates/mesh-android-ffi",
     "crates/mesh-cli",
 ]
 

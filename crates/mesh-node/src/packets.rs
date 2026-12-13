@@ -1,4 +1,4 @@
-use crate::{PacketInterceptor, diagnostics::Diagnostics};
+use crate::{InterceptOutcome, PacketInterceptor, TunInjector, diagnostics::Diagnostics};
 use anyhow::Result;
 use mesh_dataplane::PeerSession;
 use mesh_protocol::{NodeId, parse_ipv4};
@@ -52,12 +52,38 @@ pub(crate) async fn inbound(
     }
 }
 
+pub(crate) async fn inject(
+    mut tun: watch::Receiver<Arc<MeshTun>>,
+    mut packets: mpsc::Receiver<bytes::Bytes>,
+    diag: &Diagnostics,
+) {
+    while let Some(packet) = packets.recv().await {
+        loop {
+            if diag.policy_expired.load(Ordering::Relaxed) {
+                break;
+            }
+            let current = tun.borrow_and_update().clone();
+            tokio::select! {
+                biased;
+                _ = tun.changed() => continue,
+                result = current.send(&packet) => {
+                    if result.is_err() {
+                        diag.datagram_drops.fetch_add(1, Ordering::Relaxed);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn outbound(
     mut tun_rx: watch::Receiver<Arc<MeshTun>>,
     routing_table: &RwLock<RoutingTable>,
     policy_revision: &AtomicU64,
     diag: &Diagnostics,
     interceptor: Option<&dyn PacketInterceptor>,
+    injector: &TunInjector,
 ) -> Result<()> {
     let local_node_id = diag.local_node_id;
     let virtual_ip = diag.local_ip;
@@ -85,14 +111,14 @@ pub(crate) async fn outbound(
         loop {
             if policy_expired.load(Ordering::Relaxed) {
                 datagram_drops.fetch_add(1, Ordering::Relaxed);
-            } else if let Some(reply) = interceptor.and_then(|hook| hook.intercept(&buf[..n])) {
-                tokio::select! {
-                    _ = tun_rx.changed() => break,
-                    result = tun.send(&reply) => {
-                        if result.is_err() {
-                            datagram_drops.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+            } else if let Some(outcome) =
+                interceptor.map(|hook| hook.intercept(&buf[..n], injector))
+                && !matches!(outcome, InterceptOutcome::PassThrough)
+            {
+                if let InterceptOutcome::Reply(reply) = outcome
+                    && injector.try_inject(reply).is_err()
+                {
+                    datagram_drops.fetch_add(1, Ordering::Relaxed);
                 }
             } else if let Ok(parsed) = parse_ipv4(&buf[..n]) {
                 let cur_rev = policy_revision.load(Ordering::Acquire);

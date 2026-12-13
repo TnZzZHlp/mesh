@@ -9,5 +9,5 @@ mod state;
 mod tests;
 
 pub use platform::*;
-pub use runtime::{NodeConfig, NodeRuntimeHandle, start_node};
+pub use runtime::{NodeConfig, NodeRuntimeHandle, PreparedTunnel, prepare_node_tunnel, start_node};
 pub use state::{JoinResult, NodeNetworkState, join_network, parse_control_addr};

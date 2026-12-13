@@ -1,0 +1,266 @@
+use crate::{
+    MeshError,
+    dns::{DNS_IP, LocalDns},
+    runtime, validate_paths,
+};
+use anyhow::{Result, ensure};
+use ipnet::Ipv4Net;
+use mesh_node::{InjectedInterfaces, NodeConfig, NodePlatform, NodeRuntimeHandle, PowerMode};
+use mesh_tun::{MeshTun, TunConfig};
+use std::{
+    collections::BTreeSet,
+    os::fd::{FromRawFd, IntoRawFd, OwnedFd},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
+
+#[derive(uniffi::Record)]
+pub struct AndroidConfig {
+    pub identity_path: String,
+    pub state_path: String,
+    pub allow_relay: bool,
+    pub dns_enabled: bool,
+    pub upstreams: Vec<String>,
+}
+
+impl AndroidConfig {
+    fn node(&self) -> Result<NodeConfig> {
+        validate_paths(&self.identity_path, &self.state_path)?;
+        Ok(NodeConfig {
+            identity_path: self.identity_path.clone().into(),
+            state_path: self.state_path.clone().into(),
+            tun_name: "vpn".into(),
+            allow_relay: self.allow_relay,
+            quic_port: 0,
+            tcp_port: 0,
+            poll_secs: 5,
+            advertise_ip: None,
+            per_flow_fallback: false,
+            skip_conflict_check: true,
+        })
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct TunnelConfig {
+    pub config: AndroidConfig,
+    pub virtual_ip: String,
+    pub prefix_len: u8,
+    pub mtu: u16,
+    pub overlay_cidr: String,
+    pub approved_subnets: Vec<String>,
+    pub dns_ip: String,
+}
+
+#[uniffi::export]
+pub fn prepare_tunnel(config: AndroidConfig) -> Result<TunnelConfig, MeshError> {
+    LocalDns::new(config.dns_enabled, config.upstreams.clone())?;
+    let prepared = runtime()?.block_on(mesh_node::prepare_node_tunnel(&config.node()?))?;
+    Ok(TunnelConfig {
+        config,
+        virtual_ip: prepared.virtual_ip.to_string(),
+        prefix_len: prepared.prefix_len,
+        mtu: prepared.mtu,
+        overlay_cidr: prepared.overlay_cidr.to_string(),
+        approved_subnets: prepared
+            .approved_subnets
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        dns_ip: DNS_IP.to_string(),
+    })
+}
+
+#[uniffi::export(callback_interface)]
+pub trait AndroidPlatformCallback: Send + Sync {
+    fn on_routes_changed(&self, subnets: Vec<String>);
+    fn on_state_changed(&self, state: String, message: String);
+}
+
+enum Event {
+    Routes(Vec<String>),
+    State(&'static str, String),
+}
+
+fn callbacks(callback: Box<dyn AndroidPlatformCallback>) -> Result<mpsc::Sender<Event>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("mesh-callback".into())
+        .spawn(move || {
+            for event in rx {
+                match event {
+                    Event::Routes(routes) => callback.on_routes_changed(routes),
+                    Event::State(state, message) => {
+                        callback.on_state_changed(state.into(), message)
+                    }
+                }
+            }
+        })?;
+    Ok(tx)
+}
+
+fn take_fd(fd: i32) -> Result<OwnedFd> {
+    ensure!(
+        fd >= 0 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
+        "invalid TUN fd"
+    );
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open(fd: OwnedFd, cfg: &TunConfig) -> Result<MeshTun> {
+    Ok(unsafe { MeshTun::from_raw_fd(fd.into_raw_fd(), cfg.virtual_ip, cfg.prefix_len, cfg.mtu) }?)
+}
+
+#[derive(uniffi::Object)]
+pub struct MeshAndroidHandle {
+    node: NodeRuntimeHandle,
+    tun: TunConfig,
+    interfaces: Arc<InjectedInterfaces>,
+    dns: Arc<LocalDns>,
+    stopped: Arc<AtomicBool>,
+}
+
+#[uniffi::export]
+pub fn start_tunnel(
+    tun_fd: i32,
+    config: TunnelConfig,
+    callback: Box<dyn AndroidPlatformCallback>,
+) -> Result<Arc<MeshAndroidHandle>, MeshError> {
+    let fd = take_fd(tun_fd)?;
+    let args = config.config.node()?;
+    let dns = Arc::new(LocalDns::new(
+        config.config.dns_enabled,
+        config.config.upstreams,
+    )?);
+    let mut tun = TunConfig::new(
+        "vpn",
+        config.virtual_ip.parse().map_err(anyhow::Error::from)?,
+        config.prefix_len,
+    );
+    tun.mtu = config.mtu;
+    let expected = tun.clone();
+    let interfaces = Arc::new(InjectedInterfaces::default());
+    let events = callbacks(callback)?;
+    let routes = events.clone();
+    let platform = NodePlatform {
+        interfaces: interfaces.clone(),
+        interceptor: Some(dns.clone()),
+        routes: Arc::new(move |desired: &BTreeSet<Ipv4Net>| {
+            routes.send(Event::Routes(
+                desired.iter().map(ToString::to_string).collect(),
+            ))?;
+            Ok(())
+        }),
+        open_tun: Box::new(move |cfg| {
+            ensure!(
+                cfg.virtual_ip == expected.virtual_ip
+                    && cfg.prefix_len == expected.prefix_len
+                    && cfg.mtu == expected.mtu,
+                "tunnel policy changed; prepare again"
+            );
+            open(fd, cfg)
+        }),
+    };
+    let rt = runtime()?;
+    let _ = events.send(Event::State("starting", String::new()));
+    let node = match rt.block_on(mesh_node::start_node(args, platform)) {
+        Ok(node) => node,
+        Err(err) => {
+            let _ = events.send(Event::State("error", format!("{err:#}")));
+            return Err(err.into());
+        }
+    };
+    let _ = events.send(Event::State("running", String::new()));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let handle = Arc::new(MeshAndroidHandle {
+        node: node.clone(),
+        tun,
+        interfaces,
+        dns,
+        stopped: stopped.clone(),
+    });
+    rt.spawn(async move {
+        let result = node.wait().await;
+        stopped.store(true, Ordering::Release);
+        let _ = events.send(match result {
+            Ok(()) => Event::State("stopped", String::new()),
+            Err(err) => Event::State("error", format!("{err:#}")),
+        });
+    });
+    Ok(handle)
+}
+
+impl MeshAndroidHandle {
+    fn active(&self) -> Result<()> {
+        ensure!(!self.stopped.load(Ordering::Acquire), "node stopped");
+        Ok(())
+    }
+}
+
+#[uniffi::export]
+impl MeshAndroidHandle {
+    pub fn replace_tun_fd(&self, new_fd: i32) -> Result<(), MeshError> {
+        let fd = take_fd(new_fd)?;
+        self.active()?;
+        Ok(runtime()?.block_on(async { self.node.replace_tun(open(fd, &self.tun)?).await })?)
+    }
+
+    pub fn update_link_addresses(&self, ips: Vec<String>) -> Result<(), MeshError> {
+        self.active()?;
+        let ips = ips
+            .iter()
+            .map(|s| s.parse())
+            .collect::<Result<_, _>>()
+            .map_err(anyhow::Error::from)?;
+        self.interfaces.update(ips);
+        Ok(())
+    }
+
+    pub fn notify_network_change(&self) -> Result<(), MeshError> {
+        self.active()?;
+        self.node.notify_network_change();
+        Ok(())
+    }
+
+    pub fn set_power_mode(&self, idle: bool) -> Result<(), MeshError> {
+        self.active()?;
+        self.node.set_power_mode(if idle {
+            PowerMode::Idle
+        } else {
+            PowerMode::Active
+        });
+        Ok(())
+    }
+
+    pub fn set_dns_config(&self, enabled: bool, upstreams: Vec<String>) -> Result<(), MeshError> {
+        self.active()?;
+        Ok(self.dns.configure(enabled, upstreams)?)
+    }
+
+    pub fn get_diagnostics(&self) -> Result<String, MeshError> {
+        self.active()?;
+        Ok(runtime()?.block_on(self.node.snapshot()).to_string())
+    }
+
+    pub fn shutdown(&self) -> Result<(), MeshError> {
+        self.stopped.store(true, Ordering::Release);
+        self.dns.configure(false, vec![])?;
+        Ok(runtime()?.block_on(self.node.shutdown())?)
+    }
+}
+
+impl Drop for MeshAndroidHandle {
+    fn drop(&mut self) {
+        if !self.stopped.swap(true, Ordering::AcqRel)
+            && let Ok(rt) = runtime()
+        {
+            let node = self.node.clone();
+            rt.spawn(async move {
+                let _ = node.shutdown().await;
+            });
+        }
+    }
+}

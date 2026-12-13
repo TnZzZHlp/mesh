@@ -68,8 +68,32 @@ impl<F: Fn(&BTreeSet<Ipv4Net>) -> Result<()> + Send + Sync> RouteReconciler for 
     }
 }
 
+pub enum InterceptOutcome {
+    PassThrough,
+    Reply(bytes::Bytes),
+    Consumed,
+}
+
+#[derive(Clone)]
+pub struct TunInjector(tokio::sync::mpsc::Sender<bytes::Bytes>);
+
+impl TunInjector {
+    pub fn channel(capacity: usize) -> (Self, tokio::sync::mpsc::Receiver<bytes::Bytes>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+        (Self(tx), rx)
+    }
+
+    pub fn try_inject(
+        &self,
+        packet: bytes::Bytes,
+    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<bytes::Bytes>> {
+        self.0.try_send(packet)
+    }
+}
+
 pub trait PacketInterceptor: Send + Sync {
-    fn intercept(&self, packet: &[u8]) -> Option<bytes::Bytes>;
+    fn update_members(&self, _members: &[mesh_protocol::MemberRecord]) {}
+    fn intercept(&self, packet: &[u8], injector: &TunInjector) -> InterceptOutcome;
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
