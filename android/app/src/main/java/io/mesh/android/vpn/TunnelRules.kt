@@ -44,3 +44,28 @@ fun linkIps(addresses: List<InetAddress>): List<String> = addresses
     .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress || it.isMulticastAddress }
     .mapNotNull { it.hostAddress?.substringBefore('%') }
     .distinct()
+
+const val MAX_TRUSTED_SSIDS = 32
+
+fun normalizeWifiSsid(raw: String?): String? {
+    if (raw == null) return null
+    val unquoted = if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+        raw.substring(1, raw.length - 1)
+    } else {
+        raw
+    }
+    if (unquoted.isEmpty() || unquoted.equals("<unknown ssid>", ignoreCase = true)) return null
+    return unquoted
+}
+
+fun normalizeTrustedSsids(ssids: Iterable<String>): List<String> = ssids
+    .map { it.trim() }
+    .filter { it.isNotEmpty() && !it.equals("<unknown ssid>", ignoreCase = true) }
+    .distinct()
+    .take(MAX_TRUSTED_SSIDS)
+
+fun isTrustedSsid(ssid: String?, trustedSsids: Collection<String>, overrideSsid: String? = null): Boolean {
+    val current = normalizeWifiSsid(ssid) ?: return false
+    if (overrideSsid != null && current == overrideSsid) return false
+    return current in trustedSsids
+}

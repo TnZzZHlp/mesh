@@ -3,10 +3,12 @@ package io.mesh.android.vpn
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
 import android.os.Handler
 import android.os.HandlerThread
+import io.mesh.android.MainActivity
 import io.mesh.android.storage.AndroidProfiles
 import io.mesh.android.storage.ProfileRepository
 import uniffi.mesh_android_ffi.AndroidConfig
@@ -20,15 +22,50 @@ class MeshVpnService : VpnService() {
     companion object {
         const val ACTION_APPLY = "io.mesh.android.APPLY"
         const val ACTION_STOP = "io.mesh.android.STOP"
+        const val ACTION_SYNC_TRUSTED_SSIDS = "io.mesh.android.SYNC_TRUSTED_SSIDS"
+        const val ACTION_RESUME_ONCE = "io.mesh.android.RESUME_ONCE"
         const val EXTRA_PROFILE_ID = "profileId"
         const val EXTRA_APPLY_ID = "applyId"
         private const val CHANNEL = "mesh.vpn"
+        private const val ENTER_TRUSTED_DEBOUNCE_MS = 500L
+        private const val LEAVE_TRUSTED_DEBOUNCE_MS = 1500L
         private val worker by lazy {
             Handler(HandlerThread("MeshVpn").apply { start() }.looper)
         }
     }
 
     private var current: Connection? = null
+
+    private fun publishState(state: TunnelState) {
+        TunnelStateHolder.publish(state)
+        MeshTileService.requestSync(applicationContext)
+    }
+
+    private fun buildNotification(vpnPaused: Boolean = false, pausedSsid: String? = null): Notification {
+        val openApp = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentIntent(openApp)
+            .setOngoing(true)
+        if (vpnPaused) {
+            builder.setContentTitle("Mesh · 后台已连接")
+            builder.setContentText(
+                pausedSsid?.let { "受信任 Wi-Fi：$it（VPN 已暂停）" } ?: "受信任 Wi-Fi（VPN 已暂停）"
+            )
+        } else {
+            builder.setContentTitle("Mesh VPN")
+        }
+        return builder.build()
+    }
+
+    private fun updateNotification(vpnPaused: Boolean, pausedSsid: String?) {
+        getSystemService(NotificationManager::class.java)?.notify(1, buildNotification(vpnPaused, pausedSsid))
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_APPLY) {
@@ -47,6 +84,28 @@ class MeshVpnService : VpnService() {
             }
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_SYNC_TRUSTED_SSIDS) {
+            worker.post {
+                val connection = current
+                if (connection == null) {
+                    stopSelfResult(startId)
+                } else {
+                    connection.syncTrustedSsids(startId)
+                }
+            }
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_RESUME_ONCE) {
+            worker.post {
+                val connection = current
+                if (connection == null) {
+                    stopSelfResult(startId)
+                } else {
+                    connection.resumeOnce(startId)
+                }
+            }
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_STOP) {
             worker.post {
                 disconnect()
@@ -56,15 +115,11 @@ class MeshVpnService : VpnService() {
         }
         val channel = NotificationChannel(CHANNEL, "Mesh VPN", NotificationManager.IMPORTANCE_LOW)
         getSystemService(NotificationManager::class.java)!!.createNotificationChannel(channel)
-        startForeground(1, Notification.Builder(this, CHANNEL)
-            .setContentTitle("Mesh VPN")
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setOngoing(true)
-            .build())
+        startForeground(1, buildNotification())
         val id = intent?.getStringExtra(EXTRA_PROFILE_ID)
         worker.post {
             disconnect()
-            TunnelStateHolder.publish(TunnelState(TunnelStatus.STARTING))
+            publishState(TunnelState(TunnelStatus.STARTING))
             try {
                 val repository = AndroidProfiles.get(applicationContext)
                 val selected = checkNotNull(id ?: repository.activeProfileId) { "No active profile" }
@@ -99,10 +154,10 @@ class MeshVpnService : VpnService() {
         current = null
         if (connection == null && error == null) return
         val profile = connection?.session?.profile
-        TunnelStateHolder.publish(TunnelState(TunnelStatus.STOPPING, profile))
+        publishState(TunnelState(TunnelStatus.STOPPING, profile))
         val cleanup = runCatching { connection?.close() }.exceptionOrNull()
         val failure = error ?: cleanup
-        TunnelStateHolder.publish(if (failure == null) TunnelState() else
+        publishState(if (failure == null) TunnelState() else
             TunnelState(TunnelStatus.ERROR, profile, lastError = failure.message ?: failure.javaClass.simpleName))
     }
 
@@ -115,18 +170,32 @@ class MeshVpnService : VpnService() {
         private lateinit var handle: MeshAndroidHandle
         private var monitor: SystemMonitor? = null
         private var subnets = emptyList<String>()
+        private var trustedSsids: List<String> = emptyList()
+        private var currentSsid: String? = null
+        private var overrideSsid: String? = null
+        private var vpnPaused = false
+        private var pausedSsid: String? = null
+        private var pendingSsidPolicy: Runnable? = null
 
         fun start() {
-            TunnelStateHolder.publish(TunnelState(TunnelStatus.STARTING, profile))
+            publishState(TunnelState(TunnelStatus.STARTING, profile))
+            val repository = AndroidProfiles.get(applicationContext)
+            trustedSsids = repository.trustedSsids
+            currentSsid = readCurrentWifiSsid(applicationContext)
             config = prepareTunnel(AndroidConfig(
                 session.identity.absolutePath, session.network.absolutePath,
                 profile.allowRelay, profile.dnsEnabled, profile.dnsUpstreams, profile.excludedCidrs,
                 profile.exitNodeId
             ))
             subnets = config.approvedSubnets
-            handle = startTunnel(establishFd(profile, config, subnets), config, this)
+            val shouldPause = isTrustedSsid(currentSsid, trustedSsids)
+            val initialFd = if (shouldPause) null else establishFd(profile, config, subnets)
+            handle = startTunnel(initialFd, config, this)
+            vpnPaused = shouldPause
+            pausedSsid = if (shouldPause) currentSsid else null
+            updateNotification(vpnPaused, pausedSsid)
             session.identityLoaded()
-            val system = SystemMonitor(applicationContext, handle, ::enqueue)
+            val system = SystemMonitor(applicationContext, handle, ::enqueue, ::onSsidChanged)
             monitor = system
             system.start()
             refresh()
@@ -144,6 +213,90 @@ class MeshVpnService : VpnService() {
         }
 
         private val tick = Runnable { enqueue(::refresh) }
+
+        private fun cancelPendingSsidPolicy() {
+            pendingSsidPolicy?.let(worker::removeCallbacks)
+            pendingSsidPolicy = null
+        }
+
+        private fun onSsidChanged(ssid: String?) {
+            currentSsid = ssid
+            if (overrideSsid != null && ssid != overrideSsid) {
+                overrideSsid = null
+            }
+            val shouldPause = isTrustedSsid(currentSsid, trustedSsids, overrideSsid)
+            cancelPendingSsidPolicy()
+            if (shouldPause == vpnPaused) {
+                if (vpnPaused && pausedSsid != currentSsid) {
+                    pausedSsid = currentSsid
+                    updateNotification(true, pausedSsid)
+                    refresh()
+                }
+                return
+            }
+            val delay = if (shouldPause) ENTER_TRUSTED_DEBOUNCE_MS else LEAVE_TRUSTED_DEBOUNCE_MS
+            val task = Runnable {
+                pendingSsidPolicy = null
+                if (current !== this) return@Runnable
+                try {
+                    applySsidPolicy()
+                } catch (error: Throwable) {
+                    fail(startId, error)
+                }
+            }
+            pendingSsidPolicy = task
+            worker.postDelayed(task, delay)
+        }
+
+        private fun applySsidPolicy() {
+            val shouldPause = isTrustedSsid(currentSsid, trustedSsids, overrideSsid)
+            if (shouldPause && !vpnPaused) {
+                handle.detachTun()
+                vpnPaused = true
+                pausedSsid = currentSsid
+                updateNotification(true, pausedSsid)
+                refresh()
+            } else if (!shouldPause && vpnPaused) {
+                check(prepare(this@MeshVpnService) == null) {
+                    "VPN 权限已被其他应用接管，请重新连接并授权"
+                }
+                val newFd = establishFd(profile, config, subnets)
+                handle.replaceTunFd(newFd)
+                vpnPaused = false
+                pausedSsid = null
+                updateNotification(false, null)
+                refresh()
+            } else if (vpnPaused && pausedSsid != currentSsid) {
+                pausedSsid = currentSsid
+                updateNotification(true, pausedSsid)
+                refresh()
+            }
+        }
+
+        fun syncTrustedSsids(id: Int) {
+            startId = id
+            try {
+                trustedSsids = AndroidProfiles.get(applicationContext).trustedSsids
+                overrideSsid = null
+                currentSsid = currentSsid ?: readCurrentWifiSsid(applicationContext)
+                cancelPendingSsidPolicy()
+                applySsidPolicy()
+            } catch (error: Throwable) {
+                fail(startId, error)
+            }
+        }
+
+        fun resumeOnce(id: Int) {
+            startId = id
+            try {
+                if (!vpnPaused) return
+                overrideSsid = currentSsid
+                cancelPendingSsidPolicy()
+                applySsidPolicy()
+            } catch (error: Throwable) {
+                fail(startId, error)
+            }
+        }
 
         fun applySettings(id: Int, targetProfileId: String?, applyId: Long) {
             startId = id
@@ -188,7 +341,7 @@ class MeshVpnService : VpnService() {
                     dnsUpdated = true
                 }
 
-                if (needsTunRebuild) {
+                if (needsTunRebuild && !vpnPaused) {
                     val newFd = establishFd(next, config, subnets)
                     tunEstablished = true
                     handle.replaceTunFd(newFd)
@@ -228,8 +381,9 @@ class MeshVpnService : VpnService() {
             worker.removeCallbacks(tick)
             try {
                 session.checkpoint()
-                TunnelStateHolder.publish(TunnelState(
-                    TunnelStatus.RUNNING, profile, handle.getDiagnostics(), subnets, monitor?.idle == true
+                publishState(TunnelState(
+                    TunnelStatus.RUNNING, profile, handle.getDiagnostics(), subnets,
+                    monitor?.idle == true, vpnPaused, pausedSsid
                 ))
             } finally {
                 if (current === this) worker.postDelayed(tick, 5000)
@@ -242,7 +396,7 @@ class MeshVpnService : VpnService() {
                 val dns = config.dnsIp.takeIf { profile.dnsEnabled }
                 val oldRoutes = routes(config.overlayCidr, this.subnets, dns, exitActive)
                 val newRoutes = routes(config.overlayCidr, subnets, dns, exitActive)
-                if (oldRoutes != newRoutes) {
+                if (oldRoutes != newRoutes && !vpnPaused) {
                     handle.replaceTunFd(establishFd(profile, config, subnets))
                 }
                 this.subnets = subnets
@@ -263,6 +417,7 @@ class MeshVpnService : VpnService() {
 
         override fun close() {
             worker.removeCallbacks(tick)
+            cancelPendingSsidPolicy()
             session.use {
                 try {
                     monitor?.close()

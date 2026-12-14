@@ -15,6 +15,7 @@ private data class Record(val profile: Profile, val identity: String, val networ
 
 class ProfileRepository(private val root: File, private val cipher: CipherProvider) {
     private val active = root.resolve("active")
+    private val trusted = root.resolve("trusted_ssids")
     private val runtime = root.resolve("runtime")
     private var session: Session? = null
 
@@ -67,6 +68,21 @@ class ProfileRepository(private val root: File, private val cipher: CipherProvid
             } else {
                 check(file(value).isFile)
                 atomicWrite(active, cipher.encrypt("active:", value.toByteArray()))
+            }
+        }
+
+    var trustedSsids: List<String>
+        @Synchronized get() = if (trusted.exists()) {
+            Json.decodeFromString<List<String>>(cipher.decrypt("trusted_ssids:", trusted.readBytes()).decodeToString())
+        } else emptyList()
+        @Synchronized set(value) {
+            val normalized = value.map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals("<unknown ssid>", ignoreCase = true) }
+                .distinct().take(32)
+            if (normalized.isEmpty()) {
+                Files.deleteIfExists(trusted.toPath())
+            } else {
+                atomicWrite(trusted, cipher.encrypt("trusted_ssids:", Json.encodeToString(normalized).toByteArray()))
             }
         }
 

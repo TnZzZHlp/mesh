@@ -52,4 +52,24 @@ class TunnelRulesTest {
         val valid = listOf("192.168.1.5", "2001:db8::5").map(InetAddress::getByName)
         assertEquals(valid.map { it.hostAddress }, linkIps(local.map(InetAddress::getByName) + valid))
     }
+
+    @Test fun trustedSsidMatchingIsExactAndFailSafe() {
+        assertEquals("HomeWiFi", normalizeWifiSsid("\"HomeWiFi\""))
+        assertEquals("HomeWiFi", normalizeWifiSsid("HomeWiFi"))
+        assertNull(normalizeWifiSsid(null))
+        assertNull(normalizeWifiSsid(""))
+        assertNull(normalizeWifiSsid("\"\""))
+        assertNull(normalizeWifiSsid("<unknown ssid>"))
+        assertNull(normalizeWifiSsid("\"<UNKNOWN SSID>\""))
+
+        val trusted = listOf("HomeWiFi", "Office-5G")
+        assertTrue(isTrustedSsid("\"HomeWiFi\"", trusted))
+        assertTrue(isTrustedSsid("Office-5G", trusted))
+        assertFalse(isTrustedSsid("homewifi", trusted))
+        assertFalse(isTrustedSsid("HomeWiFi-Guest", trusted))
+        assertFalse(isTrustedSsid("<unknown ssid>", trusted))
+        assertFalse(isTrustedSsid(null, trusted))
+        assertFalse(isTrustedSsid("\"HomeWiFi\"", trusted, overrideSsid = "HomeWiFi"))
+        assertTrue(isTrustedSsid("Office-5G", trusted, overrideSsid = "HomeWiFi"))
+    }
 }

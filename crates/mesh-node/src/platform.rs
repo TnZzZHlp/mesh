@@ -57,16 +57,19 @@ impl NetworkInterfaceProvider for InjectedInterfaces {
 }
 
 pub trait RouteReconciler: Send + Sync {
-    fn reconcile(&self, tun: &MeshTun, desired: &BTreeSet<Ipv4Net>) -> Result<()>;
+    fn reconcile(&self, tun: Option<&MeshTun>, desired: &BTreeSet<Ipv4Net>) -> Result<()>;
 }
 pub struct SystemRoutes;
 impl RouteReconciler for SystemRoutes {
-    fn reconcile(&self, tun: &MeshTun, desired: &BTreeSet<Ipv4Net>) -> Result<()> {
-        Ok(tun.reconcile_subnet_routes(desired)?)
+    fn reconcile(&self, tun: Option<&MeshTun>, desired: &BTreeSet<Ipv4Net>) -> Result<()> {
+        if let Some(tun) = tun {
+            tun.reconcile_subnet_routes(desired)?;
+        }
+        Ok(())
     }
 }
 impl<F: Fn(&BTreeSet<Ipv4Net>) -> Result<()> + Send + Sync> RouteReconciler for F {
-    fn reconcile(&self, _: &MeshTun, desired: &BTreeSet<Ipv4Net>) -> Result<()> {
+    fn reconcile(&self, _: Option<&MeshTun>, desired: &BTreeSet<Ipv4Net>) -> Result<()> {
         self(desired)
     }
 }
@@ -124,7 +127,7 @@ pub struct NodePlatform {
     pub interfaces: Arc<dyn NetworkInterfaceProvider>,
     pub routes: Arc<dyn RouteReconciler>,
     pub interceptor: Option<Arc<dyn PacketInterceptor>>,
-    pub open_tun: Box<dyn FnOnce(&TunConfig) -> Result<MeshTun> + Send>,
+    pub open_tun: Box<dyn FnOnce(&TunConfig) -> Result<Option<MeshTun>> + Send>,
 }
 impl Default for NodePlatform {
     fn default() -> Self {
@@ -132,7 +135,7 @@ impl Default for NodePlatform {
             interfaces: Arc::new(SystemInterfaces),
             routes: Arc::new(SystemRoutes),
             interceptor: None,
-            open_tun: Box::new(|config| Ok(MeshTun::open(config)?)),
+            open_tun: Box::new(|config| Ok(Some(MeshTun::open(config)?))),
         }
     }
 }

@@ -14,6 +14,8 @@ data class TunnelState(
     val diagnostics: String? = null,
     val subnets: List<String> = emptyList(),
     val idle: Boolean = false,
+    val vpnPaused: Boolean = false,
+    val pausedSsid: String? = null,
     val lastError: String? = null
 ) {
     val snapshot = diagnostics?.let { runCatching { JSONObject(it) }.getOrNull() }

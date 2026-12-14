@@ -113,7 +113,7 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
     assert_eq!(config.dns_ip, "169.254.203.53");
     let (tx, rx) = mpsc::channel();
     let (tun, client) = UnixDatagram::pair()?;
-    let handle = start_tunnel(tun.into_raw_fd(), config, Box::new(Callback(tx)))?;
+    let handle = start_tunnel(Some(tun.into_raw_fd()), config, Box::new(Callback(tx)))?;
     for event in ["starting", "192.168.20.0/24", "running"] {
         assert_eq!(rx.recv_timeout(timeout)?, event);
     }
@@ -159,10 +159,42 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
     let diag: serde_json::Value = serde_json::from_str(&handle.get_diagnostics()?)?;
     assert!(diag["configured_exit_node"].is_null());
     assert_eq!(diag["exit_status"], "disabled");
+    handle.detach_tun()?;
+    let diag: serde_json::Value = serde_json::from_str(&handle.get_diagnostics()?)?;
+    assert_eq!(diag["tun_attached"], false);
+    let (reattached, _) = UnixDatagram::pair()?;
+    handle.replace_tun_fd(reattached.into_raw_fd())?;
+    let diag: serde_json::Value = serde_json::from_str(&handle.get_diagnostics()?)?;
+    assert_eq!(diag["tun_attached"], true);
     handle.shutdown()?;
     handle.shutdown()?;
     assert_eq!(rx.recv_timeout(timeout)?, "stopped");
     assert!(handle.notify_network_change().is_err());
+
+    // Start directly without TUN (trusted Wi-Fi standby), then attach later
+    let config = prepare_tunnel(AndroidConfig {
+        identity_path: identity.display().to_string(),
+        state_path: path.display().to_string(),
+        allow_relay: false,
+        dns_enabled: false,
+        upstreams: Vec::new(),
+        excluded_cidrs: Vec::new(),
+        exit_node_id: None,
+    })?;
+    let (tx2, rx2) = mpsc::channel();
+    let standby = start_tunnel(None, config, Box::new(Callback(tx2)))?;
+    for event in ["starting", "192.168.20.0/24", "running"] {
+        assert_eq!(rx2.recv_timeout(timeout)?, event);
+    }
+    let diag: serde_json::Value = serde_json::from_str(&standby.get_diagnostics()?)?;
+    assert_eq!(diag["tun_attached"], false);
+    let (attached, _) = UnixDatagram::pair()?;
+    standby.replace_tun_fd(attached.into_raw_fd())?;
+    let diag: serde_json::Value = serde_json::from_str(&standby.get_diagnostics()?)?;
+    assert_eq!(diag["tun_attached"], true);
+    standby.shutdown()?;
+    assert_eq!(rx2.recv_timeout(timeout)?, "stopped");
+
     fs::remove_dir_all(dir)?;
     Ok(())
 }

@@ -22,6 +22,8 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         private set
     var active by mutableStateOf<Profile?>(null)
         private set
+    var trustedSsids by mutableStateOf(emptyList<String>())
+        private set
     var receipt by mutableStateOf<Profile?>(null)
         private set
     var error by mutableStateOf<String?>(null)
@@ -39,12 +41,14 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         busy = true
         viewModelScope.launch {
             try {
-                val (list, id) = withContext(Dispatchers.IO) {
+                val (list, id, ssids) = withContext(Dispatchers.IO) {
                     job()
-                    repo.list() to repo.activeProfileId
+                    Triple(repo.list(), repo.activeProfileId, repo.trustedSsids)
                 }
                 profiles = list
                 active = list.find { it.id == id }
+                trustedSsids = ssids
+                MeshTileService.requestSync(app)
                 done()
             } catch (e: CancellationException) {
                 throw e
@@ -70,6 +74,41 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     fun disconnect() = work { stop() }
     fun select(id: String) = work { Profiles(repo, ::stop).select(id) }
     fun delete(id: String) = work { Profiles(repo, ::stop).delete(id) }
+
+    fun resumeVpnOnce() {
+        if (tunnel.value.status != TunnelStatus.RUNNING || !tunnel.value.vpnPaused) return
+        runCatching { app.startService(command(MeshVpnService.ACTION_RESUME_ONCE)) }
+            .onFailure { error = it.message ?: it.javaClass.simpleName }
+    }
+
+    fun addTrustedSsid(raw: String) {
+        val ssid = raw.trim()
+        if (ssid.isEmpty() || ssid.equals("<unknown ssid>", ignoreCase = true)) {
+            message = "请输入有效的 Wi-Fi 名称"
+            return
+        }
+        if (ssid in trustedSsids) {
+            message = "此 Wi-Fi 已在受信任列表中"
+            return
+        }
+        if (trustedSsids.size >= MAX_TRUSTED_SSIDS) {
+            message = "最多添加 $MAX_TRUSTED_SSIDS 个受信任 Wi-Fi"
+            return
+        }
+        updateTrustedSsids(trustedSsids + ssid, "已添加受信任 Wi-Fi：$ssid")
+    }
+
+    fun removeTrustedSsid(ssid: String) {
+        if (ssid !in trustedSsids) return
+        updateTrustedSsids(trustedSsids - ssid, "已移除受信任 Wi-Fi：$ssid")
+    }
+
+    private fun updateTrustedSsids(next: List<String>, toast: String) = work(done = { message = toast }) {
+        repo.trustedSsids = next
+        if (tunnel.value.status == TunnelStatus.RUNNING) {
+            app.startService(command(MeshVpnService.ACTION_SYNC_TRUSTED_SSIDS))
+        }
+    }
 
     fun connect() = work {
         val id = checkNotNull(repo.activeProfileId)
@@ -111,6 +150,7 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
 
     var excluded by mutableStateOf("")
     var dnsInput by mutableStateOf("")
+    var ssidInput by mutableStateOf("")
     var message by mutableStateOf<String?>(null)
     var loadingApps by mutableStateOf(false)
         private set

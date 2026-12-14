@@ -77,4 +77,18 @@ class ProfileRepositoryTest {
         assertFalse(session.identity.exists())
         repo.open(a.id).use { assertEquals("state", it.network.readText()) }
     }
+
+    @Test fun trustedSsidsPersistEncryptedGlobally() {
+        val repo = ProfileRepository(folder.root, cipher)
+        assertEquals(emptyList<String>(), repo.trustedSsids)
+        repo.trustedSsids = listOf(" HomeWiFi ", "Office-5G", "HomeWiFi", "<unknown ssid>", "")
+        folder.root.walk().filter { it.isFile }.forEach {
+            assertFalse(it.readText().contains("HomeWiFi"))
+            assertFalse(it.readText().contains("Office-5G"))
+        }
+        val restored = ProfileRepository(folder.root, cipher)
+        assertEquals(listOf("HomeWiFi", "Office-5G"), restored.trustedSsids)
+        restored.trustedSsids = emptyList()
+        assertEquals(emptyList<String>(), ProfileRepository(folder.root, cipher).trustedSsids)
+    }
 }

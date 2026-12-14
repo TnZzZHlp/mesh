@@ -51,7 +51,7 @@ pub struct NodeRuntimeHandle {
     power: watch::Sender<PowerMode>,
     network: watch::Sender<()>,
     stop: watch::Sender<bool>,
-    replace: mpsc::Sender<(MeshTun, oneshot::Sender<Result<()>>)>,
+    replace: mpsc::Sender<(Option<MeshTun>, oneshot::Sender<Result<()>>)>,
     done: watch::Receiver<Option<Result<(), String>>>,
 }
 
@@ -86,7 +86,15 @@ impl NodeRuntimeHandle {
     pub async fn replace_tun(&self, tun: MeshTun) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.replace
-            .send((tun, tx))
+            .send((Some(tun), tx))
+            .await
+            .map_err(|_| anyhow!("node stopped"))?;
+        rx.await?
+    }
+    pub async fn detach_tun(&self) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.replace
+            .send((None, tx))
             .await
             .map_err(|_| anyhow!("node stopped"))?;
         rx.await?
@@ -259,8 +267,11 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let mut tun_cfg = TunConfig::new(&args.tun_name, virtual_ip, overlay_net.prefix_len());
     tun_cfg.mtu = inner_mtu;
     tun_cfg.skip_conflict_check = args.skip_conflict_check;
-    let tun = Arc::new((platform.open_tun)(&tun_cfg)?);
-    ensure_tun(&tun, &tun_cfg)?;
+    let tun = (platform.open_tun)(&tun_cfg)?.map(Arc::new);
+    if let Some(tun) = tun.as_deref() {
+        ensure_tun(tun, &tun_cfg)?;
+    }
+    let tun_attached = Arc::new(AtomicBool::new(tun.is_some()));
 
     // Build initial routing table & reconcile approved subnet routes
     anyhow::ensure!(
@@ -271,7 +282,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let initial_exit = resolve_exit_node(local_node_id, args.exit_node, &initial_snapshot);
     let initial_rt = build_routing_table(overlay_net, &initial_snapshot, initial_exit)?;
     let mut applied_routes = None;
-    let mut reconcile = move |tun: &MeshTun, snapshot: &NetworkSnapshot| {
+    let mut reconcile = move |tun: Option<&MeshTun>, snapshot: &NetworkSnapshot| {
         let desired = extract_subnet_set(overlay_net, snapshot);
         if applied_routes.as_ref() == Some(&desired) {
             return;
@@ -284,7 +295,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             }
         }
     };
-    reconcile(&tun, &initial_snapshot);
+    reconcile(tun.as_deref(), &initial_snapshot);
     if let Some(hook) = &platform.interceptor {
         hook.update_members(&initial_snapshot.members);
     }
@@ -395,6 +406,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         mtu: inner_mtu,
         policy_issued_at: policy_issued_at.clone(),
         policy_expired: policy_expired.clone(),
+        tun_attached: tun_attached.clone(),
         datagram_drops: datagram_drops.clone(),
         sessions: sessions.clone(),
         snapshot: current_snapshot.clone(),
@@ -409,7 +421,8 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let (expiry, mut deadlines) = watch::channel(initial_snapshot.expires_at);
     let (network, mut changes) = watch::channel(());
     let (stop, mut stopped) = watch::channel(false);
-    let (replace, mut replacements) = mpsc::channel::<(MeshTun, oneshot::Sender<Result<()>>)>(1);
+    let (replace, mut replacements) =
+        mpsc::channel::<(Option<MeshTun>, oneshot::Sender<Result<()>>)>(1);
     let (finished, done) = watch::channel(None);
     let handle = NodeRuntimeHandle {
         diagnostics: diagnostics.clone(),
@@ -470,9 +483,17 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             };
             let reconfigure = async {
                 while let Some((tun, ack)) = replacements.recv().await {
-                    let result = ensure_tun(&tun, &tun_cfg).map(|()| {
-                        tun_tx.send_replace(Arc::new(tun));
-                    });
+                    let result = match tun {
+                        Some(tun) => ensure_tun(&tun, &tun_cfg).map(|()| {
+                            tun_tx.send_replace(Some(Arc::new(tun)));
+                            tun_attached.store(true, Ordering::Release);
+                        }),
+                        None => {
+                            tun_tx.send_replace(None);
+                            tun_attached.store(false, Ordering::Release);
+                            Ok(())
+                        }
+                    };
                     let _ = ack.send(result);
                 }
             };
@@ -578,7 +599,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                     policy_revision.fetch_add(1, Ordering::Release);
                                 }
                                 let current = tun_tx.borrow().clone();
-                                reconcile(&current, &new_snap);
+                                reconcile(current.as_deref(), &new_snap);
                                 let mode = *modes.borrow();
                                 for session in sessions.read().await.values() {
                                     session.set_probe_interval(mode.probe_interval());
@@ -670,7 +691,11 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         for (_, session) in sessions.write().await.drain() {
             session.close_all_paths("node stopped").await;
         }
-        tun_tx.borrow().cleanup_owned_routes();
+        if let Some(tun) = tun_tx.borrow().as_deref() {
+            tun.cleanup_owned_routes();
+        }
+        tun_tx.send_replace(None);
+        tun_attached.store(false, Ordering::Release);
         drop(tun_tx);
         finished.send_replace(Some(result.map_err(|e| format!("{e:#}"))));
     };

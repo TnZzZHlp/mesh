@@ -170,7 +170,7 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
     };
     let (tun, peer) = pair()?;
     let platform = NodePlatform {
-        open_tun: Box::new(move |_| Ok(tun)),
+        open_tun: Box::new(move |_| Ok(Some(tun))),
         interceptor: Some(Arc::new(Echo)),
         interfaces: Arc::new(InjectedInterfaces::default()),
         ..Default::default()
@@ -230,6 +230,21 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
         &handle.diagnostics.sessions.read().await[&other.node_id()]
     ));
     exchange(peer).await?;
+
+    // Detach TUN while keeping background sessions alive, then re-attach
+    handle.detach_tun().await?;
+    let snap = handle.snapshot().await;
+    assert_eq!(snap["tun_attached"], false);
+    assert!(Arc::ptr_eq(
+        &session,
+        &handle.diagnostics.sessions.read().await[&other.node_id()]
+    ));
+    let (tun, peer) = pair()?;
+    handle.replace_tun(tun).await?;
+    let snap = handle.snapshot().await;
+    assert_eq!(snap["tun_attached"], true);
+    exchange(peer).await?;
+
     tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await??;
     fs::remove_dir_all(dir)?;
     Ok(())

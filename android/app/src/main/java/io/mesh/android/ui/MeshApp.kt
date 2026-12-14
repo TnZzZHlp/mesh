@@ -25,8 +25,15 @@ private val tabs = listOf(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MeshApp(vm: MeshViewModel = viewModel()) {
+fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
     val state by vm.tunnel.collectAsState()
+    var pendingAutoConnect by remember { mutableIntStateOf(0) }
+    LaunchedEffect(autoConnectTrigger) {
+        if (autoConnectTrigger > 0) {
+            vm.page = Page.HOME
+            pendingAutoConnect = autoConnectTrigger
+        }
+    }
     val page = vm.page
     val primary = tabs.any { it.first == page }
     val snackbar = remember { SnackbarHostState() }
@@ -101,7 +108,7 @@ fun MeshApp(vm: MeshViewModel = viewModel()) {
     ) { padding ->
         AnimatedContent(page, Modifier.padding(padding).consumeWindowInsets(padding).fillMaxSize(), label = "页面") {
             when (it) {
-                Page.HOME -> Home(vm, state)
+                Page.HOME -> Home(vm, state, pendingAutoConnect) { pendingAutoConnect = 0 }
                 Page.JOIN -> PageColumn { Onboarding(vm) }
                 Page.RECEIPT -> vm.receipt?.let { profile -> Receipt(vm, profile) { navigate(Page.HOME) } }
                 Page.DIAGNOSTICS -> Diagnostics(vm, state)

@@ -167,11 +167,11 @@ pub struct MeshAndroidHandle {
 
 #[uniffi::export]
 pub fn start_tunnel(
-    tun_fd: i32,
+    tun_fd: Option<i32>,
     config: TunnelConfig,
     callback: Box<dyn AndroidPlatformCallback>,
 ) -> Result<Arc<MeshAndroidHandle>, MeshError> {
-    let fd = take_fd(tun_fd)?;
+    let fd = tun_fd.map(take_fd).transpose()?;
     let args = config.config.node()?;
     let dns = Arc::new(LocalDns::new(
         config.config.dns_enabled,
@@ -203,7 +203,7 @@ pub fn start_tunnel(
                     && cfg.mtu == expected.mtu,
                 "tunnel policy changed; prepare again"
             );
-            open(fd, cfg)
+            fd.map(|fd| open(fd, cfg)).transpose()
         }),
     };
     let rt = runtime()?;
@@ -249,6 +249,11 @@ impl MeshAndroidHandle {
         let fd = take_fd(new_fd)?;
         self.active()?;
         Ok(runtime()?.block_on(async { self.node.replace_tun(open(fd, &self.tun)?).await })?)
+    }
+
+    pub fn detach_tun(&self) -> Result<(), MeshError> {
+        self.active()?;
+        Ok(runtime()?.block_on(self.node.detach_tun())?)
     }
 
     pub fn update_link_addresses(&self, ips: Vec<String>) -> Result<(), MeshError> {

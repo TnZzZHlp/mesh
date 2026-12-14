@@ -14,7 +14,7 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tracing::warn;
 
 pub(crate) async fn inbound(
-    mut tun_in: watch::Receiver<Arc<MeshTun>>,
+    mut tun_in: watch::Receiver<Option<Arc<MeshTun>>>,
     mut inbound_rx: mpsc::Receiver<(NodeId, bytes::Bytes)>,
     rt_in: &RwLock<RoutingTable>,
     diag: &Diagnostics,
@@ -38,7 +38,10 @@ pub(crate) async fn inbound(
                     continue;
                 }
                 loop {
-                    let current = tun_in.borrow_and_update().clone();
+                    let Some(current) = tun_in.borrow_and_update().clone() else {
+                        drops_in.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    };
                     tokio::select! {
                         _ = current.send(&pkt) => break,
                         _ = tun_in.changed() => continue,
@@ -53,7 +56,7 @@ pub(crate) async fn inbound(
 }
 
 pub(crate) async fn inject(
-    mut tun: watch::Receiver<Arc<MeshTun>>,
+    mut tun: watch::Receiver<Option<Arc<MeshTun>>>,
     mut packets: mpsc::Receiver<bytes::Bytes>,
     diag: &Diagnostics,
 ) {
@@ -62,7 +65,10 @@ pub(crate) async fn inject(
             if diag.policy_expired.load(Ordering::Relaxed) {
                 break;
             }
-            let current = tun.borrow_and_update().clone();
+            let Some(current) = tun.borrow_and_update().clone() else {
+                diag.datagram_drops.fetch_add(1, Ordering::Relaxed);
+                break;
+            };
             tokio::select! {
                 biased;
                 _ = tun.changed() => continue,
@@ -78,7 +84,7 @@ pub(crate) async fn inject(
 }
 
 pub(crate) async fn outbound(
-    mut tun_rx: watch::Receiver<Arc<MeshTun>>,
+    mut tun_rx: watch::Receiver<Option<Arc<MeshTun>>>,
     routing_table: &RwLock<RoutingTable>,
     policy_revision: &AtomicU64,
     diag: &Diagnostics,
@@ -99,7 +105,12 @@ pub(crate) async fn outbound(
         Option<mesh_protocol::ForwardHeader>,
     )> = None;
     loop {
-        let tun = tun_rx.borrow_and_update().clone();
+        let Some(tun) = tun_rx.borrow_and_update().clone() else {
+            if tun_rx.changed().await.is_err() {
+                return Ok(());
+            }
+            continue;
+        };
         let mut received = tokio::select! {
             biased;
             _ = tun_rx.changed() => continue,
@@ -188,7 +199,7 @@ pub(crate) async fn outbound(
 }
 
 pub(crate) fn make_dynamic_fast_sink(
-    tun: std::sync::Weak<watch::Sender<Arc<MeshTun>>>,
+    tun: std::sync::Weak<watch::Sender<Option<Arc<MeshTun>>>>,
     rt: Arc<RwLock<RoutingTable>>,
     policy_expired: Arc<AtomicBool>,
     datagram_drops: Arc<AtomicU64>,
@@ -199,7 +210,7 @@ pub(crate) fn make_dynamic_fast_sink(
         let expired = policy_expired.clone();
         let drops = datagram_drops.clone();
         Arc::new(move |peer, packets| {
-            let device = tun.upgrade()?.borrow().clone();
+            let device = tun.upgrade()?.borrow().clone()?;
             if !device.offload_enabled() {
                 return None;
             }
@@ -238,8 +249,14 @@ pub(crate) fn make_dynamic_fast_sink(
             return true;
         }
         drop(guard);
-        tun.upgrade()
-            .is_some_and(|tx| tx.borrow().try_send(pkt).is_ok())
+        let Some(tx) = tun.upgrade() else {
+            return false;
+        };
+        let Some(device) = tx.borrow().clone() else {
+            datagram_drops.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        device.try_send(pkt).is_ok()
     });
     (single, batch_sink)
 }

@@ -1,16 +1,5 @@
 package io.mesh.android.ui
 
-import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import io.mesh.android.ui.theme.*
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.ui.unit.sp
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
@@ -18,11 +7,29 @@ import android.net.VpnService
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.*
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.mesh.android.ui.theme.*
 import io.mesh.android.vpn.*
 
 @Composable
-private fun Connect(vm: MeshViewModel, state: TunnelState) {
+private fun Connect(
+    vm: MeshViewModel,
+    state: TunnelState,
+    autoConnectTrigger: Int,
+    onAutoConnectHandled: () -> Unit
+) {
     val context = LocalContext.current
     val vpn = rememberLauncherForActivityResult(StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK) vm.connect() else vm.error = "未授权 VPN，无法连接"
@@ -35,6 +42,32 @@ private fun Connect(vm: MeshViewModel, state: TunnelState) {
     }
     val notifications = rememberLauncherForActivityResult(RequestPermission()) { prepare() }
     val running = state.status == TunnelStatus.RUNNING
+
+    LaunchedEffect(autoConnectTrigger, running, state.changing, vm.busy) {
+        if (autoConnectTrigger > 0 && !running && !state.changing && !vm.busy) {
+            onAutoConnectHandled()
+            if (Build.VERSION.SDK_INT >= 33 &&
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                prepare()
+            }
+        }
+    }
+
+    if (running && state.vpnPaused) {
+        OutlinedButton(
+            onClick = { vm.resumeVpnOnce() },
+            enabled = !vm.busy,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
+        ) {
+            Icon(Icons.Default.VpnKey, null)
+            Spacer(Modifier.width(8.dp))
+            Text("临时开启 VPN")
+        }
+    }
+
     Button(onClick = {
         if (running) vm.disconnect()
         else if (Build.VERSION.SDK_INT >= 33 &&
@@ -58,14 +91,34 @@ val TunnelState.changing get() = status == TunnelStatus.STARTING || status == Tu
 fun TunnelState.running(id: String) = status == TunnelStatus.RUNNING && profile?.id == id
 
 @Composable
-fun Home(vm: MeshViewModel, state: TunnelState) {
+fun Home(
+    vm: MeshViewModel,
+    state: TunnelState,
+    autoConnectTrigger: Int = 0,
+    onAutoConnectHandled: () -> Unit = {}
+) {
     val active = vm.active ?: return EmptyNetwork(vm)
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var readiness by remember { mutableStateOf(checkWifiSsidReadiness(context)) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                readiness = checkWifiSsidReadiness(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val connected = state.running(active.id)
+    val paused = connected && state.vpnPaused
     val data = state.snapshot.takeIf { connected }
     val failed = state.status == TunnelStatus.ERROR && (state.profile == null || state.profile.id == active.id)
     val colors = MaterialTheme.colorScheme
     val status = LocalMeshStatusColors.current
     val (label, background, ink) = when {
+        paused -> Triple("后台已连接 · VPN 已暂停", colors.tertiaryContainer, colors.onTertiaryContainer)
         connected -> Triple("已连接", status.connectedContainer, status.onConnectedContainer)
         failed -> Triple("连接异常", colors.errorContainer, colors.onErrorContainer)
         state.changing -> Triple(if (state.status == TunnelStatus.STARTING) "正在连接" else "正在断开",
@@ -77,7 +130,18 @@ fun Home(vm: MeshViewModel, state: TunnelState) {
         Section(color = color, ink = ink) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Tag(label, ink.copy(alpha = .1f), ink)
-                if (connected) Tag(if (state.idle) "节能" else "活跃", status.connected, status.connectedContainer)
+                if (connected) Tag(
+                    if (state.idle) "节能" else "活跃",
+                    if (paused) ink.copy(alpha = .15f) else status.connected,
+                    if (paused) ink else status.connectedContainer
+                )
+            }
+            if (paused) {
+                Text(
+                    "受信任 Wi-Fi：${state.pausedSsid ?: "当前 Wi-Fi"}（后台保活中）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ink.copy(alpha = .85f)
+                )
             }
             BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
                 val ip = data?.optStringOrNull("local_ip") ?: "—"
@@ -85,7 +149,22 @@ fun Home(vm: MeshViewModel, state: TunnelState) {
                 Text(ip, style = Numeric.copy(fontSize = size.sp, lineHeight = (size * 1.25f).sp))
             }
             if (failed) state.lastError?.let { Text(it) }
-            Connect(vm, state)
+            Connect(vm, state, autoConnectTrigger, onAutoConnectHandled)
+        }
+        if (vm.trustedSsids.isNotEmpty() && !readiness.canReadInBackground) {
+            Section(color = colors.secondaryContainer, ink = colors.onSecondaryContainer) {
+                Text(
+                    when {
+                        !readiness.hasFineLocation -> "已配置受信任 Wi-Fi，但缺少精确定位权限，自动暂停暂未生效（当前安全保持 VPN 开启）。"
+                        !readiness.hasBackgroundLocation -> "已配置受信任 Wi-Fi，建议授予「始终允许」位置权限，以确保后台/锁屏时自动切换。"
+                        else -> "系统「位置信息」开关已关闭，Android 无法读取 Wi-Fi 名称（当前安全保持 VPN 开启）。"
+                    },
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                TextButton(onClick = { vm.settings() }) {
+                    Text("前往设置处理")
+                }
+            }
         }
         ExitCard(vm, state)
         Section("身份与路由") {
