@@ -163,7 +163,8 @@ impl PathStats {
     pub(crate) fn include_inflight(&self) -> bool {
         cfg!(target_os = "linux")
             && self.identity.transport == TransportKind::Tcp
-            && self.low_latency()
+            && !self.shared_underlay
+            && self.min_rtt_us < 1_000.
     }
 
     pub(crate) fn observe_queue(&mut self, queued: usize, congested: bool, now: Instant) {
@@ -342,7 +343,9 @@ impl PathStats {
                 || (self.recent_queued_bytes >= 64 * 1024
                     && self.srtt_us > self.min_rtt_us * 1.5 + 1_000.0);
             let stale = delivered_packets >= 32
-                && (queued || (rtt_bloated && !self.low_latency()))
+                && (queued
+                    || (rtt_bloated
+                        && (!self.low_latency() || self.identity.transport == TransportKind::Quic)))
                 && clamped < self.effective_rate_bps * 0.75;
             let in_cooldown = self
                 .last_congestion_at

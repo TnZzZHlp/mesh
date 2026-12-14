@@ -7,7 +7,37 @@ const PSH: u8 = 0x08;
 const NEEDS_CSUM: u8 = 1;
 const GSO_TCPV4: u8 = 1;
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn sum_avx2(data: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+
+    let (blocks, tail) = data.as_chunks::<32>();
+    let zero = _mm256_setzero_si256();
+    let mask = _mm256_set1_epi16(255);
+    let mut high = zero;
+    let mut low = zero;
+    for block in blocks {
+        let bytes = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+        high = _mm256_add_epi64(high, _mm256_sad_epu8(_mm256_and_si256(bytes, mask), zero));
+        low = _mm256_add_epi64(low, _mm256_sad_epu8(_mm256_andnot_si256(mask, bytes), zero));
+    }
+    let sums = _mm256_add_epi64(_mm256_slli_epi64(high, 8), low);
+    let lanes: [u64; 4] = unsafe { std::mem::transmute(sums) };
+    fold(lanes.iter().sum::<u64>() as u32 + scalar_sum(tail)) as u32
+}
+
+#[inline]
 fn sum(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 128 && std::is_x86_feature_detected!("avx2") {
+        return unsafe { sum_avx2(data) };
+    }
+    scalar_sum(data)
+}
+
+#[inline]
+fn scalar_sum(data: &[u8]) -> u32 {
     let (words, tail) = data.as_chunks::<4>();
     let mut total: u64 = words.iter().map(|w| u32::from_ne_bytes(*w) as u64).sum();
     if !tail.is_empty() {
@@ -93,6 +123,15 @@ pub(super) fn tcp_train(packets: &[Bytes], out: &mut Vec<u8>) -> usize {
     ip[33] = packets[count - 1][33];
     ip[36..38].copy_from_slice(&fold(pseudo + (len - IP) as u32).to_be_bytes());
     count
+}
+
+#[test]
+fn wide_checksum_matches_scalar_for_unaligned_tails() {
+    let bytes: Vec<_> = (0..=u16::MAX).map(|i| i as u8).collect();
+    for len in (127..161).chain(1100..1132).chain([65535]) {
+        let slice = &bytes[1..=len];
+        assert_eq!(sum(slice), scalar_sum(slice));
+    }
 }
 
 #[test]

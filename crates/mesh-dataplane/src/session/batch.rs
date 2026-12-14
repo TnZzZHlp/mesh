@@ -1,4 +1,4 @@
-use super::{PathSender, PeerSession, Prepared};
+use super::{PathSender, PeerSession, Prepared, TxState};
 use bytes::Bytes;
 use mesh_protocol::{DataHeader, ParsedIpv4};
 use mesh_transport::{QuicPeerConn, TcpPeerSender, TransportError};
@@ -35,6 +35,59 @@ impl Burst<'_> {
     }
 }
 
+impl TxState {
+    fn extend_tcp_run<'a>(
+        &mut self,
+        idx: usize,
+        now: Instant,
+        parsed: &ParsedIpv4,
+        packets: &mut Vec<(DataHeader, &'a [u8])>,
+        remaining: &[(&'a [u8], ParsedIpv4)],
+    ) -> usize {
+        let &(header, payload) = packets.last().unwrap();
+        let path = &self.path_stats[idx];
+        if remaining.is_empty()
+            || header.is_interactive()
+            || header.flow_id == 0
+            || !path.low_latency()
+        {
+            return 0;
+        }
+        let wire = mesh_protocol::DATA_HEADER_LEN + payload.len();
+        let quota = ((path.effective_rate_bps * 0.0001) as usize / wire).min(32);
+        let extra = remaining
+            .iter()
+            .take(quota.saturating_sub(1))
+            .take_while(|(p, ip)| {
+                p.len() == payload.len()
+                    && !ip.is_fragment
+                    && !ip.is_interactive_hint
+                    && ip.flow_key == parsed.flow_key
+                    && ip.proto == parsed.proto
+            })
+            .count();
+        if extra == 0 {
+            return 0;
+        }
+        self.scheduler.extend_run(
+            &mut self.path_stats[idx],
+            header.flow_id,
+            extra * wire,
+            extra,
+            now,
+        );
+        for (offset, (p, _)) in remaining[..extra].iter().enumerate() {
+            let mut next = header;
+            next.packet_seq = self.next_packet_seq + offset as u64;
+            next.flow_seq += offset as u64 + 1;
+            packets.push((next, p));
+        }
+        self.next_packet_seq += extra as u64;
+        self.flow_ids.get_mut(&parsed.flow_key.unwrap()).unwrap().1 += extra as u64;
+        extra
+    }
+}
+
 impl PeerSession {
     pub fn send_ip_batch(&self, packets: &[(&[u8], ParsedIpv4)]) -> usize {
         let mut sent = 0;
@@ -45,7 +98,9 @@ impl PeerSession {
             {
                 let mut st = self.tx.lock().unwrap();
                 let mut sample = chunk.len() as u8;
-                for (pkt, parsed) in chunk {
+                let mut remaining = chunk;
+                while let Some(((pkt, parsed), rest)) = remaining.split_first() {
+                    remaining = rest;
                     let Ok(mut prepared) = Self::prepare_ip(&mut st, pkt, parsed) else {
                         continue;
                     };
@@ -65,6 +120,8 @@ impl PeerSession {
                                 unreachable!()
                             };
                             packets.push((header, payload));
+                            let count = st.extend_tcp_run(idx, now, parsed, packets, remaining);
+                            remaining = &remaining[count..];
                         }
                         Burst::Quic(_, frames) => {
                             let (frame, backup) = Self::datagram(&mut st, prepared, idx, now);
@@ -87,4 +144,57 @@ impl PeerSession {
         }
         sent
     }
+}
+
+#[tokio::test]
+async fn run_stops_at_flow_boundary_and_preserves_sequence_spaces() {
+    use super::*;
+    let peer = PeerSession::new(
+        NodeId([1; 32]),
+        1,
+        NodeId([2; 32]),
+        [0; 16],
+        RootKeyFingerprint([1; 32]),
+        1120,
+        default_scheduler_config(),
+        mpsc::channel(1).0,
+    );
+    let now = Instant::now();
+    let mut path = PathStats::new(
+        1,
+        PathIdentity {
+            transport: TransportKind::Tcp,
+            family: crate::path::AddressFamily::V4,
+            local_addr: None,
+            remote_addr: "127.0.0.1:1".parse().unwrap(),
+        },
+        1120,
+        now,
+    );
+    path.record_probe_rtt(Duration::from_micros(100), now);
+    path.effective_rate_bps = 100_000_000.;
+    let mut st = peer.tx.lock().unwrap();
+    st.path_stats.push(path);
+    let mut ip = [0u8; 512];
+    ip[0] = 0x45;
+    ip[2] = 2;
+    ip[9] = IPPROTO_TCP;
+    let parsed = parse_ipv4(&ip).unwrap();
+    let mut other = parsed;
+    other.flow_key.as_mut().unwrap().dst_port = 1;
+    let Prepared::Ip(first, _, _) = PeerSession::prepare_ip(&mut st, &ip, &parsed).unwrap() else {
+        unreachable!()
+    };
+    let mut packets = vec![(first, ip.as_slice())];
+    let rest = [
+        (ip.as_slice(), parsed),
+        (ip.as_slice(), parsed),
+        (ip.as_slice(), other),
+    ];
+    assert_eq!(st.extend_tcp_run(0, now, &parsed, &mut packets, &rest), 2);
+    assert_eq!((packets[2].0.packet_seq, packets[2].0.flow_seq), (3, 2));
+    let Prepared::Ip(next, _, _) = PeerSession::prepare_ip(&mut st, &ip, &parsed).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!((next.packet_seq, next.flow_seq), (4, 3));
 }

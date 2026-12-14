@@ -24,11 +24,12 @@ use crate::error::TransportError;
 use crate::pki::{extract_node_id_from_cert_der, server_name_for_node};
 
 const CONTROL_QUEUE_CAP: usize = 128;
-const DATA_QUEUE_CAP: usize = 256;
-const READ_BATCH_FRAMES: usize = 64;
+const DATA_QUEUE_CAP: usize = 512;
+const READ_BATCH_FRAMES: usize = 128;
 const WRITE_BATCH_MAX_BYTES: usize = 64 * 1024;
+const WRITE_BUFFER_CAP: usize = 72 * 1024;
 const WRITE_BATCH_MAX_FRAMES: usize = 128;
-const READ_BUF_CAP: usize = 96 * 1024;
+const READ_BUF_CAP: usize = 192 * 1024;
 const TCP_SOCK_BUF_BYTES: usize = 2 * 1024 * 1024;
 
 /// Authenticated TCP/TLS peer connection with bounded control-prioritized coalescing writer
@@ -231,11 +232,11 @@ impl Backlog {
             .try_lock()
             .ok()
             .and_then(|mut pool| pool.pop())
-            .unwrap_or_else(|| BytesMut::with_capacity(WRITE_BATCH_MAX_BYTES))
+            .unwrap_or_else(|| BytesMut::with_capacity(WRITE_BUFFER_CAP))
     }
 
     fn recycle(&self, mut buf: BytesMut) {
-        if buf.capacity() <= 2 * WRITE_BATCH_MAX_BYTES
+        if buf.capacity() <= 2 * WRITE_BUFFER_CAP
             && let Ok(mut pool) = self.pool.try_lock()
             && pool.len() < 8
         {
@@ -771,12 +772,12 @@ where
         backlog: backlog.clone(),
     };
     let (ctrl_in_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(CONTROL_QUEUE_CAP);
-    let (data_in_tx, batches) = mpsc::channel::<Vec<Bytes>>(32);
+    let (data_in_tx, batches) = mpsc::channel::<Vec<Bytes>>(16);
     let mut writer = FrameWriter {
         control,
         data,
         pending: Vec::new().into_iter(),
-        batch: BytesMut::with_capacity(WRITE_BATCH_MAX_BYTES + 4096),
+        batch: BytesMut::with_capacity(WRITE_BUFFER_CAP),
         offset: 0,
         max_len: MAX_CONTROL_FRAME_LEN.max(DATA_HEADER_LEN + usize::from(max_inner_mtu)),
         backlog: backlog.clone(),
@@ -809,7 +810,7 @@ where
                         return Poll::Ready(result.map(|_| 0));
                     }
                     let mut total = 0;
-                    for _ in 0..4 {
+                    for _ in 0..8 {
                         match pin!(stream.read_buf(&mut read_buf)).poll(cx) {
                             Poll::Ready(Ok(0)) => {
                                 eof = true;

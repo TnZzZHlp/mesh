@@ -93,6 +93,7 @@ struct TxState {
     scheduler: EedScheduler,
     /// Reusable 256 KiB slab for zero-malloc per-packet frame creation (`split().freeze()`).
     tx_slab: BytesMut,
+    spare_slab: BytesMut,
     /// Parallel contiguous arrays: `path_stats[i]` corresponds to `path_senders[i]`.
     path_stats: Vec<PathStats>,
     path_senders: Vec<PathIo>,
@@ -354,6 +355,7 @@ impl PeerSession {
                 fragment_flow_seq: 0,
                 scheduler: EedScheduler::new(scheduler_cfg),
                 tx_slab: BytesMut::with_capacity(256 * 1024),
+                spare_slab: BytesMut::new(),
                 path_stats: Vec::with_capacity(8),
                 path_senders: Vec::with_capacity(8),
             })),
@@ -782,7 +784,15 @@ impl PeerSession {
                     _ => sender.queued_bytes_approx(),
                 };
                 let congested = match sender {
-                    PathSender::Quic(_) => queued >= QUIC_DGRAM_BUF_BYTES * 3 / 4,
+                    PathSender::Quic(_) => {
+                        let limit = QUIC_DGRAM_BUF_BYTES * 3 / 4;
+                        let budget = if path.low_latency() {
+                            ((path.effective_rate_bps * 0.02) as usize).clamp(64 * 1024, limit)
+                        } else {
+                            limit
+                        };
+                        queued >= budget
+                    }
                     PathSender::Tcp(t) => t.queue_len_approx() >= t.queue_cap() * 3 / 4,
                 };
                 if congested {
@@ -817,7 +827,10 @@ impl PeerSession {
         let (frame, flow_id, interactive) = match prepared {
             Prepared::Ip(hdr, pkt, _) => {
                 if !st.tx_slab.try_reclaim(DATA_HEADER_LEN + pkt.len()) {
-                    st.tx_slab = BytesMut::with_capacity(256 * 1024);
+                    std::mem::swap(&mut st.tx_slab, &mut st.spare_slab);
+                    if !st.tx_slab.try_reclaim(256 * 1024) {
+                        st.tx_slab = BytesMut::with_capacity(256 * 1024);
+                    }
                 }
                 let mut encoded = [0; DATA_HEADER_LEN];
                 hdr.encode(&mut encoded);

@@ -141,6 +141,22 @@ impl EedScheduler {
         best_idx.zip(best_arrival)
     }
 
+    pub(crate) fn extend_run(
+        &mut self,
+        path: &mut PathStats,
+        flow_id: u32,
+        bytes: usize,
+        count: usize,
+        now: Instant,
+    ) {
+        let before = path.reserved_until;
+        reserve_slot(path, bytes, self.cfg.max_queue_delay, now);
+        path.tx_packets += (count - 1) as u64;
+        if let Some(affinity) = self.flow_state.get_mut(&flow_id) {
+            affinity.last_est_arrival += path.reserved_until.saturating_duration_since(before);
+        }
+    }
+
     pub fn mode(&self) -> SchedulingMode {
         self.cfg.mode
     }
@@ -363,10 +379,9 @@ pub fn estimate_arrival(
     let coalescing_cost = if !is_interactive
         && p.identity.transport == crate::path::TransportKind::Quic
         && p.low_latency()
-        && p.srtt_us < 1_000.
         && rate > 12_500_000.
     {
-        500.
+        (2_000. - p.srtt_us * 0.5).max(0.)
     } else {
         0.
     };
