@@ -57,6 +57,8 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
     let admin_state = start_node(
         NodeConfig {
             allow_relay: args.allow_relay,
+            relay_up_mbps: args.paths.relay_up_mbps,
+            relay_down_mbps: args.paths.relay_down_mbps,
             identity_path: args.identity_path,
             state_path: args.state_path,
             tun_name: args.tun_name,

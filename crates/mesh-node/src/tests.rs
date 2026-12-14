@@ -147,6 +147,8 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
     assert_eq!(NodeNetworkState::load(&state_path)?.max_revision, 7);
     fs::write(&identity_path, member.to_pkcs8_pem()?)?;
     let config = NodeConfig {
+        relay_up_mbps: None,
+        relay_down_mbps: None,
         allow_relay: false,
         identity_path,
         state_path,

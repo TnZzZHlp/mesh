@@ -685,22 +685,34 @@ impl PeerSession {
         self.handlers.send_modify(|h| h.forward = Some(handler));
     }
 
-    pub async fn best_direct_link_metric(&self) -> Option<(f32, f32, f32)> {
+    pub async fn best_direct_link_metric(&self) -> Option<mesh_protocol::LinkMetric> {
+        let now = Instant::now();
         self.tx
             .lock()
             .unwrap()
             .path_stats
             .iter()
-            .filter(|p| p.state != PathState::Down)
-            .min_by(|a, b| {
-                (a.srtt_us + a.loss_rate * 300000.).total_cmp(&(b.srtt_us + b.loss_rate * 300000.))
+            .filter(|p| {
+                p.has_rtt_sample
+                    && (p.state == PathState::Healthy
+                        || (p.state == PathState::Degraded && p.probe_ok_count >= 2))
             })
-            .map(|p| {
-                (
-                    (p.srtt_us / 1000.) as f32,
-                    p.loss_rate as f32,
-                    (p.effective_rate_bps * 8. / 1e6) as f32,
-                )
+            .map(|p| mesh_protocol::LinkMetric {
+                neighbor_node_id: self.peer_node_id,
+                rtt_ms: ((0.7 * p.topo_rtt_us + 0.3 * p.min_rtt_us) / 1000.) as f32,
+                loss_rate: p.topo_loss_rate as f32,
+                jitter_ms: (p.rtt_var_us / 1000.) as f32,
+                effective_mbps: (p.effective_rate_bps * 8. / 1e6) as f32,
+                bandwidth_measured: p.is_bandwidth_measured(now),
+                degraded: p.state == PathState::Degraded,
+            })
+            .min_by(|a, b| {
+                a.degraded
+                    .cmp(&b.degraded)
+                    .then_with(|| {
+                        crate::topology::direct_cost(a).total_cmp(&crate::topology::direct_cost(b))
+                    })
+                    .then_with(|| b.bandwidth_measured.cmp(&a.bandwidth_measured))
             })
     }
 
@@ -1365,4 +1377,57 @@ pub fn default_scheduler_config() -> SchedulerConfig {
         reorder_budget: Duration::from_millis(15),
         max_queue_delay: Duration::from_millis(150),
     }
+}
+
+#[tokio::test]
+async fn topology_excludes_unsampled_and_down_paths_and_prefers_healthy() {
+    let peer = PeerSession::new(
+        NodeId([1; 32]),
+        1,
+        NodeId([2; 32]),
+        [0; 16],
+        RootKeyFingerprint([1; 32]),
+        1280,
+        default_scheduler_config(),
+        mpsc::channel(1).0,
+    );
+    let now = Instant::now();
+    let mut p = PathStats::new(
+        1,
+        PathIdentity {
+            transport: TransportKind::Tcp,
+            family: crate::path::AddressFamily::V4,
+            local_addr: None,
+            remote_addr: "127.0.0.1:1".parse().unwrap(),
+        },
+        1280,
+        now,
+    );
+    let set = |paths| peer.tx.lock().unwrap().path_stats = paths;
+    set(vec![p.clone()]);
+    assert!(peer.best_direct_link_metric().await.is_none());
+    p.state = PathState::Healthy;
+    set(vec![p.clone()]);
+    assert!(peer.best_direct_link_metric().await.is_none());
+    p.record_probe_rtt(Duration::from_millis(5), now);
+    set(vec![p.clone()]);
+    assert_eq!(peer.best_direct_link_metric().await.unwrap().rtt_ms, 5.);
+    let mut measured = p.clone();
+    measured.record_backpressure(Duration::from_millis(1), now);
+    set(vec![p.clone(), measured]);
+    assert!(peer.best_direct_link_metric().await.unwrap().bandwidth_measured);
+    let mut healthy = p.clone();
+    healthy.record_probe_rtt(Duration::from_millis(1000), now);
+    p.state = PathState::Degraded;
+    set(vec![p.clone()]);
+    assert!(peer.best_direct_link_metric().await.is_none());
+    p.record_probe_rtt(Duration::from_millis(5), now);
+    p.record_probe_failure_at(now);
+    set(vec![p.clone(), healthy]);
+    assert!(!peer.best_direct_link_metric().await.unwrap().degraded);
+    set(vec![p.clone()]);
+    assert!(peer.best_direct_link_metric().await.unwrap().degraded);
+    p.mark_down_at(now);
+    set(vec![p]);
+    assert!(peer.best_direct_link_metric().await.is_none());
 }

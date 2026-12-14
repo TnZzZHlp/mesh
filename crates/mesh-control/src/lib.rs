@@ -24,23 +24,44 @@ mod tests {
         let id = DeviceIdentity::from_secret_bytes([3; 32]);
         assert!(
             store
-                .report_links(uuid, id.node_id(), true, vec![], 30)
+                .report_links(uuid, id.node_id(), true, None, None, vec![], 30)
                 .is_err()
         );
         store
             .ensure_member_approved(uuid, &id, None, vec![MemberRole::Member])
             .unwrap();
         store
-            .report_links(uuid, id.node_id(), false, vec![], 30)
+            .report_links(
+                uuid,
+                id.node_id(),
+                false,
+                Some(-1.),
+                Some(12.),
+                [-1., f32::NAN]
+                    .map(|jitter_ms| mesh_protocol::LinkMetric {
+                        neighbor_node_id: mesh_protocol::NodeId([9; 32]),
+                        rtt_ms: 1.,
+                        loss_rate: 0.,
+                        effective_mbps: 200.,
+                        jitter_ms,
+                        degraded: false,
+                        bandwidth_measured: false,
+                    })
+                    .to_vec(),
+                30,
+            )
             .unwrap();
         let reports = store.get_topology(uuid).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].node_id, id.node_id());
         assert_eq!(reports[0].virtual_ip, Ipv4Addr::new(10, 1, 0, 2));
         assert!(!reports[0].allow_relay);
+        assert!(reports[0].links.is_empty());
+        assert_eq!(reports[0].relay_up_mbps, None);
+        assert_eq!(reports[0].relay_down_mbps, Some(12.));
         assert!(store.get_topology("other").unwrap().is_empty());
         store
-            .report_links(uuid, id.node_id(), true, vec![], 0)
+            .report_links(uuid, id.node_id(), true, None, None, vec![], 0)
             .unwrap();
         assert!(store.get_topology(uuid).unwrap().is_empty());
     }
@@ -333,11 +354,16 @@ mod tests {
                 &net.network_uuid_hex,
                 a.node_id(),
                 true,
+                Some(5.),
+                Some(f32::INFINITY),
                 vec![mesh_protocol::LinkMetric {
                     neighbor_node_id: r.node_id(),
                     rtt_ms: 12.5,
                     loss_rate: 0.01,
                     effective_mbps: 20.0,
+                    jitter_ms: 0.,
+                    degraded: false,
+                    bandwidth_measured: false,
                 }],
                 30,
             )
@@ -345,6 +371,8 @@ mod tests {
             .unwrap();
         let reports = client.get_topology(&net.network_uuid_hex).await.unwrap();
         assert_eq!(reports[0].virtual_ip, ip_a);
+        assert_eq!(reports[0].relay_up_mbps, Some(5.));
+        assert_eq!(reports[0].relay_down_mbps, None);
         assert_eq!(reports[0].links[0].neighbor_node_id, r.node_id());
         assert_eq!(reports[0].links[0].rtt_ms, 12.5);
 

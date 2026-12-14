@@ -67,6 +67,8 @@ impl AndroidConfig {
             "开启全局出口节点时不能同时启用本地 DNS，避免上游 DNS 绕过出口节点"
         );
         Ok(NodeConfig {
+            relay_up_mbps: None,
+            relay_down_mbps: None,
             identity_path: self.identity_path.clone().into(),
             state_path: self.state_path.clone().into(),
             tun_name: "vpn".into(),

@@ -28,6 +28,8 @@ use tokio::task::JoinSet;
 
 pub struct NodeConfig {
     pub allow_relay: bool,
+    pub relay_up_mbps: Option<f32>,
+    pub relay_down_mbps: Option<f32>,
     pub identity_path: PathBuf,
     pub state_path: PathBuf,
     pub tun_name: String,
@@ -352,6 +354,8 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         datagram_drops.clone(),
     );
     let allow_relay = args.allow_relay;
+    let relay_up_mbps = args.relay_up_mbps;
+    let relay_down_mbps = args.relay_down_mbps;
     let vip_to_node = Arc::new(RwLock::new(crate::forwarding::members(&initial_snapshot)));
     let topology_router = Arc::new(RwLock::new(mesh_dataplane::TopologyRouter::new(
         local_node_id,
@@ -588,7 +592,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         &client,
                         &uuid_hex,
                         local_node_id,
-                        allow_relay,
+                        allow_relay, relay_up_mbps, relay_down_mbps,
                         &sessions,
                         &vip_to_node,
                         &topology_router,

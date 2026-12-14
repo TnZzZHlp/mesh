@@ -102,6 +102,8 @@ impl ControlStore {
         network_uuid_hex: &str,
         node_id: NodeId,
         allow_relay: bool,
+        relay_up_mbps: Option<f32>,
+        relay_down_mbps: Option<f32>,
         links: Vec<LinkMetric>,
         ttl_secs: u32,
     ) -> Result<(), ControlError> {
@@ -120,6 +122,8 @@ impl ControlStore {
                     && m.rtt_ms >= 0.0
                     && m.loss_rate.is_finite()
                     && m.effective_mbps.is_finite()
+                    && m.jitter_ms.is_finite()
+                    && m.jitter_ms >= 0.0
             })
             .collect();
         let ttl_secs = ttl_secs.min(300);
@@ -130,6 +134,8 @@ impl ControlStore {
                 .parse()
                 .map_err(|_| ControlError::BadRequest("invalid member VIP".into()))?,
             allow_relay,
+            relay_up_mbps: relay_up_mbps.filter(|v| v.is_finite() && *v > 0.0),
+            relay_down_mbps: relay_down_mbps.filter(|v| v.is_finite() && *v > 0.0),
             links,
             updated_at: now,
         };

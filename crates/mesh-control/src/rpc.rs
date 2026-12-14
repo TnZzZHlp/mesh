@@ -30,6 +30,10 @@ pub enum ControlRpcRequest {
         network_uuid: String,
         node_id: NodeId,
         allow_relay: bool,
+        #[serde(default)]
+        relay_up_mbps: Option<f32>,
+        #[serde(default)]
+        relay_down_mbps: Option<f32>,
         links: Vec<LinkMetric>,
         ttl_secs: u32,
     },
@@ -191,10 +195,20 @@ fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcRespo
             network_uuid,
             node_id,
             allow_relay,
+            relay_up_mbps,
+            relay_down_mbps,
             links,
             ttl_secs,
         } => store
-            .report_links(&network_uuid, node_id, allow_relay, links, ttl_secs)
+            .report_links(
+                &network_uuid,
+                node_id,
+                allow_relay,
+                relay_up_mbps,
+                relay_down_mbps,
+                links,
+                ttl_secs,
+            )
             .map(|_| ControlRpcResponse::Ok)
             .unwrap_or_else(map_err),
         ControlRpcRequest::GetTopology { network_uuid } => store
@@ -293,6 +307,8 @@ impl ControlClient {
         uuid: &str,
         node_id: NodeId,
         allow_relay: bool,
+        relay_up_mbps: Option<f32>,
+        relay_down_mbps: Option<f32>,
         links: Vec<LinkMetric>,
         ttl_secs: u32,
     ) -> Result<(), ControlError> {
@@ -301,6 +317,8 @@ impl ControlClient {
                 network_uuid: uuid.into(),
                 node_id,
                 allow_relay,
+                relay_up_mbps,
+                relay_down_mbps,
                 links,
                 ttl_secs,
             })

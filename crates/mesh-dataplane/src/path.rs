@@ -47,6 +47,8 @@ pub const INITIAL_RATE_BPS: f64 = 25.0 * 1024.0 * 1024.0;
 /// Upper sanity cap (2.5 GiB/s = 20 Gbit/s).
 pub const MAX_EFFECTIVE_RATE_BPS: f64 = 2.5 * 1024.0 * 1024.0 * 1024.0;
 pub const PROBE_FAILURES_FOR_DOWN: u32 = 3;
+/// Expire measured congestion bandwidth after 3 minutes of inactivity so recovered paths are not permanently penalized.
+pub const BANDWIDTH_MEASUREMENT_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone)]
 pub struct PathStats {
@@ -56,7 +58,12 @@ pub struct PathStats {
     pub max_inner_payload: usize,
     pub srtt_us: f64,
     pub min_rtt_us: f64,
-    has_rtt_sample: bool,
+    pub(crate) has_rtt_sample: bool,
+    pub probe_ok_count: u32,
+    pub topo_rtt_us: f64,
+    pub topo_loss_rate: f64,
+    pub bandwidth_measured: bool,
+    pub bandwidth_measured_at: Option<Instant>,
     pub rtt_var_us: f64,
     pub effective_rate_bps: f64,
     pub loss_rate: f64,
@@ -93,6 +100,11 @@ impl PathStats {
             srtt_us: 10_000.0,
             min_rtt_us: 10_000.0,
             has_rtt_sample: false,
+            probe_ok_count: 0,
+            topo_rtt_us: 0.,
+            topo_loss_rate: 0.,
+            bandwidth_measured: false,
+            bandwidth_measured_at: None,
             rtt_var_us: 2_000.0,
             effective_rate_bps: INITIAL_RATE_BPS,
             loss_rate: 0.0,
@@ -156,6 +168,7 @@ impl PathStats {
         let sample_us = (rtt.as_secs_f64() * 1_000_000.0).max(50.0);
         if !self.has_rtt_sample {
             self.has_rtt_sample = true;
+            self.topo_rtt_us = sample_us;
             self.srtt_us = sample_us;
             self.min_rtt_us = sample_us;
             self.rtt_var_us = sample_us * 0.25;
@@ -163,6 +176,7 @@ impl PathStats {
                 self.state = PathState::Healthy;
             }
         } else {
+            self.topo_rtt_us = 0.9 * self.topo_rtt_us + 0.1 * sample_us;
             if sample_us < self.min_rtt_us {
                 self.min_rtt_us = sample_us;
             }
@@ -174,6 +188,7 @@ impl PathStats {
 
     pub fn record_probe_rtt(&mut self, rtt: Duration, now: Instant) {
         self.update_rtt(rtt);
+        self.probe_ok_count = self.probe_ok_count.saturating_add(1);
         self.consecutive_probe_failures = 0;
         self.last_probe_ok = now;
         if self.state == PathState::Degraded && self.loss_rate < 0.04 {
@@ -200,11 +215,16 @@ impl PathStats {
 
     pub fn mark_down_at(&mut self, now: Instant) {
         self.state = PathState::Down;
+        self.probe_ok_count = 0;
+        self.bandwidth_measured = false;
+        self.bandwidth_measured_at = None;
         self.down_since.get_or_insert(now);
     }
 
     pub fn record_backpressure(&mut self, backoff: Duration, now: Instant) {
         self.backpressure_events += 1;
+        self.bandwidth_measured = true;
+        self.bandwidth_measured_at = Some(now);
         self.recent_backpressure = true;
         self.last_congestion_at = Some(now);
         self.effective_rate_bps = (self.effective_rate_bps * 0.85).max(MIN_EFFECTIVE_RATE_BPS);
@@ -215,6 +235,7 @@ impl PathStats {
     }
 
     fn update_loss(&mut self, sample_loss: f64) {
+        self.topo_loss_rate = 0.9 * self.topo_loss_rate + 0.1 * sample_loss;
         self.loss_rate = 0.6 * self.loss_rate + 0.4 * sample_loss;
         if self.loss_rate >= 0.12 && self.state == PathState::Healthy {
             self.state = PathState::Degraded;
@@ -264,6 +285,8 @@ impl PathStats {
             let congested =
                 sample_loss > 0.02 || (delivered_packets >= 32 && self.recent_backpressure);
             if stale || congested {
+                self.bandwidth_measured = true;
+                self.bandwidth_measured_at = Some(now);
                 let target = clamped * if sample_loss > 0.02 { 0.92 } else { 0.95 };
                 self.effective_rate_bps =
                     if in_cooldown && sample_loss <= 0.02 && clamped < self.effective_rate_bps {
@@ -295,6 +318,14 @@ impl PathStats {
     }
 
     #[inline]
+    pub fn is_bandwidth_measured(&self, now: Instant) -> bool {
+        self.bandwidth_measured
+            && self
+                .bandwidth_measured_at
+                .is_some_and(|t| now.saturating_duration_since(t) < BANDWIDTH_MEASUREMENT_TTL)
+    }
+
+    #[inline]
     pub fn queue_delay_ms(&self, now: Instant) -> f64 {
         let ready = self.reserved_until.max(self.writable_at);
         if ready > now {
@@ -321,4 +352,34 @@ pub struct PathDiagnostic {
     pub rx_bytes: u64,
     pub tx_packets: u64,
     pub rx_packets: u64,
+}
+
+#[test]
+fn topology_smoothing_and_measurement_require_real_samples() {
+    let now = Instant::now();
+    let mut p = PathStats::new(
+        1,
+        PathIdentity {
+            transport: TransportKind::Tcp,
+            family: crate::path::AddressFamily::V4,
+            local_addr: None,
+            remote_addr: "127.0.0.1:1".parse().unwrap(),
+        },
+        1280,
+        now,
+    );
+    p.record_probe_rtt(Duration::from_millis(20), now);
+    p.apply_delivery_report(100000, 10000, 10, 0, now);
+    assert!(!p.bandwidth_measured);
+    p.record_probe_rtt(Duration::from_millis(120), now);
+    assert_eq!(p.topo_rtt_us, 30000.);
+    p.apply_delivery_report(100000, 10000, 90, 10, now);
+    assert!((p.topo_loss_rate - 0.01).abs() < 1e-6);
+    assert!(p.bandwidth_measured);
+    assert!(p.is_bandwidth_measured(now));
+    assert!(!p.is_bandwidth_measured(now + BANDWIDTH_MEASUREMENT_TTL));
+    assert_eq!(p.probe_ok_count, 2);
+    p.mark_down_at(now);
+    assert_eq!(p.probe_ok_count, 0);
+    assert!(!p.is_bandwidth_measured(now));
 }

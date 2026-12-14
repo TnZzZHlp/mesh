@@ -44,6 +44,10 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct PathArgs {
+    #[arg(long, help = "Declared relay upload bandwidth cap in Mbps for topology routing")]
+    relay_up_mbps: Option<f32>,
+    #[arg(long, help = "Declared relay download bandwidth cap in Mbps for topology routing")]
+    relay_down_mbps: Option<f32>,
     #[arg(long, help = "Public/LAN IP to advertise to joining peers (auto-detected if omitted)")]
     advertise_ip: Option<IpAddr>,
     #[arg(long, value_name = "CIDR", value_delimiter = ',', help = "Exclude local and remote peer path addresses; repeat or separate IPv4/IPv6 CIDRs with commas")]

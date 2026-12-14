@@ -33,6 +33,8 @@ pub async fn refresh_topology(
     uuid: &str,
     local: NodeId,
     allow_relay: bool,
+    relay_up_mbps: Option<f32>,
+    relay_down_mbps: Option<f32>,
     sessions: &Sessions,
     vip_to_node: &RwLock<VipMap>,
     router: &RwLock<mesh_dataplane::TopologyRouter>,
@@ -40,18 +42,21 @@ pub async fn refresh_topology(
 ) {
     let mut links = Vec::new();
     let peers = sessions.read().await.clone();
-    for (neighbor_node_id, session) in peers {
-        if let Some((rtt_ms, loss_rate, effective_mbps)) = session.best_direct_link_metric().await {
-            links.push(mesh_protocol::LinkMetric {
-                neighbor_node_id,
-                rtt_ms,
-                loss_rate,
-                effective_mbps,
-            });
+    for session in peers.values() {
+        if let Some(metric) = session.best_direct_link_metric().await {
+            links.push(metric);
         }
     }
     if let Err(e) = client
-        .report_links(uuid, local, allow_relay, links.clone(), 30)
+        .report_links(
+            uuid,
+            local,
+            allow_relay,
+            relay_up_mbps,
+            relay_down_mbps,
+            links.clone(),
+            90,
+        )
         .await
     {
         tracing::debug!(error=%e,"link report failed");
@@ -70,6 +75,8 @@ pub async fn refresh_topology(
         for (&virtual_ip, &node_id) in members.iter() {
             if !known.contains(&node_id) {
                 reports.push(mesh_protocol::NodeLinkReport {
+                    relay_up_mbps: None,
+                    relay_down_mbps: None,
                     node_id,
                     virtual_ip,
                     allow_relay: false,

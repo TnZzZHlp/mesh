@@ -118,8 +118,13 @@ async fn two_tcp_hops_deliver_original_ipv4_and_source_identity() {
         rtt_ms: 10.,
         loss_rate: 0.,
         effective_mbps: 10.,
+        jitter_ms: 0.,
+        degraded: false,
+        bandwidth_measured: false,
     };
     let report = |node_id, virtual_ip, links| NodeLinkReport {
+        relay_up_mbps: None,
+        relay_down_mbps: None,
         node_id,
         virtual_ip,
         allow_relay: true,
@@ -181,6 +186,9 @@ async fn ping_two_and_three_hops_and_denied_relay() {
         rtt_ms: 10.,
         loss_rate: 0.,
         effective_mbps: 40.,
+        jitter_ms: 0.,
+        degraded: false,
+        bandwidth_measured: false,
     };
     let mut sessions = ids.map(|_| HashMap::new());
     for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
@@ -193,6 +201,8 @@ async fn ping_two_and_three_hops_and_denied_relay() {
         let mut router = TopologyRouter::new(ids[i], ips[i]);
         let reports = (0..4)
             .map(|j| NodeLinkReport {
+                relay_up_mbps: None,
+                relay_down_mbps: None,
                 node_id: ids[j],
                 virtual_ip: ips[j],
                 allow_relay: true,
@@ -302,10 +312,15 @@ async fn legacy_first_hop_uses_only_live_control_probe_and_topology() {
         rtt_ms: 25.,
         loss_rate: 0.01,
         effective_mbps: 45.,
+        jitter_ms: 0.,
+        degraded: false,
+        bandwidth_measured: false,
     };
     router.update(
         vec![
             NodeLinkReport {
+                relay_up_mbps: None,
+                relay_down_mbps: None,
                 node_id: b.node_id(),
                 virtual_ip: via,
                 allow_relay: true,
@@ -313,6 +328,8 @@ async fn legacy_first_hop_uses_only_live_control_probe_and_topology() {
                 updated_at: 0,
             },
             NodeLinkReport {
+                relay_up_mbps: None,
+                relay_down_mbps: None,
                 node_id: c.node_id(),
                 virtual_ip: dst,
                 allow_relay: false,
@@ -322,6 +339,7 @@ async fn legacy_first_hop_uses_only_live_control_probe_and_topology() {
         ],
         vec![link(b.node_id())],
     );
+    assert_eq!(router.routes()[&c.node_id()].total_cost_ms, 151.);
     let traces = topology_trace(&peers, &router, src, &[via, dst]).unwrap();
     let responder = async {
         loop {
