@@ -113,6 +113,11 @@ impl EedScheduler {
             let arrival = estimate_arrival(p, wire_bytes, is_interactive, now);
 
             let is_better = match (best_arrival, best_ready) {
+                _ if best_idx
+                    .is_some_and(|i| paths[i].queue_saturated(now) != p.queue_saturated(now)) =>
+                {
+                    !p.queue_saturated(now)
+                }
                 (None, _) => true,
                 (Some(ba), Some(br)) => {
                     if arrival + Duration::from_micros(50) < ba {
@@ -320,7 +325,12 @@ pub fn estimate_arrival(
     let tx_secs = (wire_bytes as f64) / rate;
 
     let excess_rtt = (p.srtt_us - p.min_rtt_us).max(0.0);
-    let forward_delay_us = if is_interactive {
+    let include_inflight = !is_interactive && p.include_inflight();
+    let forward_delay_us = if include_inflight {
+        p.min_rtt_us * 0.5
+    } else if is_interactive
+        || (p.low_latency() && p.identity.transport == crate::path::TransportKind::Quic)
+    {
         p.srtt_us * 0.5
     } else {
         p.min_rtt_us * 0.5 + excess_rtt.min(12_000.0) * 0.25
@@ -340,7 +350,9 @@ pub fn estimate_arrival(
         0.0
     };
     let interactive_mult = if is_interactive { 2.0 } else { 1.0 };
-    let jitter = if is_interactive {
+    let jitter = if include_inflight {
+        0.
+    } else if is_interactive {
         p.rtt_var_us
     } else {
         p.rtt_var_us.min(2_000.0)
@@ -348,7 +360,17 @@ pub fn estimate_arrival(
     let risk_penalty_us = (jitter * 0.5 + loss_penalty_us + degraded_penalty_us + stale_penalty_us)
         * interactive_mult;
 
-    let total_us = (tx_secs * 1_000_000.0) + forward_delay_us + risk_penalty_us;
+    let coalescing_cost = if !is_interactive
+        && p.identity.transport == crate::path::TransportKind::Quic
+        && p.low_latency()
+        && p.srtt_us < 1_000.
+        && rate > 12_500_000.
+    {
+        500.
+    } else {
+        0.
+    };
+    let total_us = (tx_secs * 1_000_000.0) + forward_delay_us + risk_penalty_us + coalescing_cost;
     ready_at + Duration::from_micros(total_us.max(0.0) as u64)
 }
 

@@ -1,0 +1,133 @@
+use bytes::Bytes;
+use tun_rs::VIRTIO_NET_HDR_LEN;
+
+const IP: usize = 20;
+const ACK: u8 = 0x10;
+const PSH: u8 = 0x08;
+const NEEDS_CSUM: u8 = 1;
+const GSO_TCPV4: u8 = 1;
+
+fn sum(data: &[u8]) -> u32 {
+    let (words, tail) = data.as_chunks::<4>();
+    let mut total: u64 = words.iter().map(|w| u32::from_ne_bytes(*w) as u64).sum();
+    if !tail.is_empty() {
+        let mut word = [0; 4];
+        word[..tail.len()].copy_from_slice(tail);
+        total += u32::from_ne_bytes(word) as u64;
+    }
+    let partial = (total & 0xffff_ffff) + (total >> 32);
+    u16::from_be(fold((partial & 0xffff) as u32 + (partial >> 16) as u32)) as u32
+}
+
+fn fold(value: u32) -> u16 {
+    let value = (value & 0xffff) + (value >> 16);
+    (value + (value >> 16)) as u16
+}
+
+pub(super) fn tcp_train(packets: &[Bytes], out: &mut Vec<u8>) -> usize {
+    if packets.len() < 3 {
+        return 0;
+    }
+    let first = &packets[0];
+    if first.len() <= 40
+        || first[0] != 0x45
+        || first[6..8] != [0x40, 0]
+        || first[9] != mesh_protocol::IPPROTO_TCP
+        || first[33] != ACK
+    {
+        return 0;
+    }
+    let header = match first[32] {
+        0x50 => 40,
+        0x80 if first.len() > 52 && first[40..44] == [1, 1, 8, 10] => 52,
+        _ => return 0,
+    };
+    let segment = first.len() - header;
+    let pseudo = sum(&first[12..20]) + u32::from(first[9]);
+    let mut seq = u32::from_be_bytes(first[24..28].try_into().unwrap());
+    let mut len = header;
+    let mut count = 0;
+    for packet in packets {
+        if packet.len() <= header
+            || packet.len() > first.len()
+            || len + packet.len() - header > usize::from(u16::MAX)
+            || packet[..2] != first[..2]
+            || packet[6..10] != first[6..10]
+            || packet[12..24] != first[12..24]
+            || packet[24..28] != seq.to_be_bytes()
+            || packet[28..33] != first[28..33]
+            || packet[33] & !PSH != ACK
+            || packet[34..36] != first[34..36]
+            || packet[38..header] != first[38..header]
+            || packet[2..4] != (packet.len() as u16).to_be_bytes()
+            || sum(&packet[..IP]) != 0xffff
+            || fold(pseudo + (packet.len() - IP) as u32 + sum(&packet[IP..])) != 0xffff
+        {
+            break;
+        }
+        len += packet.len() - header;
+        seq = seq.wrapping_add(segment as u32);
+        count += 1;
+        if packet.len() != first.len() || packet[33] & PSH != 0 {
+            break;
+        }
+    }
+    if count < 3 {
+        return 0;
+    }
+    out.clear();
+    out.extend_from_slice(&[NEEDS_CSUM, GSO_TCPV4]);
+    for field in [header, segment, IP, 16] {
+        out.extend_from_slice(&(field as u16).to_ne_bytes());
+    }
+    out.resize(VIRTIO_NET_HDR_LEN, 0);
+    out.extend_from_slice(&first[..header]);
+    for packet in &packets[..count] {
+        out.extend_from_slice(&packet[header..]);
+    }
+    let ip = &mut out[VIRTIO_NET_HDR_LEN..];
+    ip[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+    ip[10..12].fill(0);
+    let checksum = !(sum(&ip[..IP]) as u16);
+    ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+    ip[33] = packets[count - 1][33];
+    ip[36..38].copy_from_slice(&fold(pseudo + (len - IP) as u32).to_be_bytes());
+    count
+}
+
+#[test]
+fn tcp_train_validates_each_segment_before_offloading() {
+    let segment = |seq: u32, payload: &[u8], flags| {
+        let mut p = vec![0; 40];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(40 + payload.len() as u16).to_be_bytes());
+        p[6] = 0x40;
+        p[8] = 64;
+        p[9] = 6;
+        p[24..28].copy_from_slice(&seq.to_be_bytes());
+        p[32] = 0x50;
+        p[33] = flags;
+        p.extend_from_slice(payload);
+        let ip = !(sum(&p[..IP]) as u16);
+        p[10..12].copy_from_slice(&ip.to_be_bytes());
+        let tcp = !fold(6 + 20 + payload.len() as u32 + sum(&p[IP..]));
+        p[36..38].copy_from_slice(&tcp.to_be_bytes());
+        Bytes::from(p)
+    };
+    let mut packets = [
+        segment(0, b"abc", ACK),
+        segment(3, b"def", ACK),
+        segment(6, b"gh", ACK | PSH),
+    ];
+    let mut out = Vec::new();
+    assert_eq!(tcp_train(&packets, &mut out), 3);
+    let ip = &out[VIRTIO_NET_HDR_LEN..];
+    assert_eq!(&ip[40..], b"abcdefgh");
+    assert_eq!(ip[33], ACK | PSH);
+    assert_eq!(sum(&ip[..IP]), 0xffff);
+    assert_eq!(ip[36..38], 34u16.to_be_bytes());
+    let mut bad = packets[1].to_vec();
+    bad[40] ^= 1;
+    packets[1] = Bytes::from(bad);
+    assert_eq!(tcp_train(&packets, &mut out), 0);
+}

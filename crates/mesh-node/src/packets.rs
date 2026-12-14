@@ -107,7 +107,7 @@ pub(crate) async fn outbound(
         };
         let packets = received.packets();
         let batch_count = packets.len();
-        let mut batch = mesh_dataplane::IpBatch::default();
+        let mut batch = mesh_dataplane::IpBatch::with_capacity(batch_count);
         for buf in packets {
             if policy_expired.load(Ordering::Relaxed) {
                 datagram_drops.fetch_add(1, Ordering::Relaxed);

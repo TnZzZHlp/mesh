@@ -424,8 +424,9 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             break;
         }
         let mut received = tun.recv_batch().await?;
-        let mut batch = mesh_dataplane::IpBatch::default();
-        for pkt in received.packets() {
+        let packets = received.packets();
+        let mut batch = mesh_dataplane::IpBatch::with_capacity(packets.len());
+        for pkt in packets {
             if let Ok(parsed) = parse_ipv4(pkt) {
                 let sess_opt = match &cached_dst {
                     Some((ip, s)) if *ip == parsed.dst_ip => Some(s),

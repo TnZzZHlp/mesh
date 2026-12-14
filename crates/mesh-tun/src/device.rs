@@ -18,6 +18,9 @@ use tun_rs::DeviceBuilder;
 use crate::error::TunError;
 use crate::routes::{OwnedRouteTracker, check_local_route_conflict};
 
+#[cfg(target_os = "linux")]
+mod gro;
+
 #[derive(Debug, Clone)]
 pub struct TunConfig {
     pub name: String,
@@ -56,7 +59,7 @@ pub struct RecvBatch {
 impl RecvBatch {
     fn new(mtu: u16, offload: bool) -> Self {
         #[cfg(target_os = "linux")]
-        let count = if offload { IDEAL_BATCH_SIZE } else { 64 };
+        let count = if offload { IDEAL_BATCH_SIZE + 31 } else { 64 };
         #[cfg(not(target_os = "linux"))]
         let count = {
             let _ = offload;
@@ -255,16 +258,39 @@ impl MeshTun {
         while batch.pending.is_empty() {
             #[cfg(target_os = "linux")]
             if self.offload_enabled {
-                let count = self
-                    .dev
-                    .recv_multiple(&mut batch.original, &mut batch.buffers, &mut batch.sizes, 0)
-                    .await?;
-                if batch.sizes[..count]
-                    .iter()
-                    .all(|&n| n <= usize::from(self.mtu))
-                {
-                    batch.pending = 0..count;
+                let mut end = 0;
+                for _ in 0..32 {
+                    let count = {
+                        let mut read = std::pin::pin!(self.dev.recv_multiple(
+                            &mut batch.original,
+                            &mut batch.buffers[end..],
+                            &mut batch.sizes[end..],
+                            0,
+                        ));
+                        if end == 0 {
+                            read.await?
+                        } else {
+                            let next = std::future::poll_fn(|cx| {
+                                std::task::Poll::Ready(read.as_mut().poll(cx))
+                            })
+                            .await;
+                            let std::task::Poll::Ready(result) = next else {
+                                break;
+                            };
+                            result?
+                        }
+                    };
+                    if batch.sizes[end..end + count]
+                        .iter()
+                        .all(|&n| n <= usize::from(self.mtu))
+                    {
+                        end += count;
+                    }
+                    if end >= 32 {
+                        break;
+                    }
                 }
+                batch.pending = 0..end;
                 continue;
             }
             batch.sizes[0] = self.dev.recv(&mut batch.buffers[0]).await?;
@@ -293,6 +319,18 @@ impl MeshTun {
                     buffers.resize_with(chunk.len(), || {
                         Vec::with_capacity(65535 + 2 * VIRTIO_NET_HDR_LEN)
                     });
+                }
+                let mut chunk = chunk;
+                while chunk.len() >= 3 {
+                    let count = gro::tcp_train(chunk, &mut buffers[0]);
+                    if count == 0 {
+                        break;
+                    }
+                    self.dev.send(&buffers[0]).await?;
+                    chunk = &chunk[count..];
+                }
+                if chunk.is_empty() {
+                    continue;
                 }
                 for (buf, pkt) in buffers.iter_mut().zip(chunk) {
                     buf.clear();

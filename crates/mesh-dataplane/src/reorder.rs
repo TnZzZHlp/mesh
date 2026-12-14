@@ -13,6 +13,8 @@ struct FlowBuffer {
     next_seq: u64,
     buffered: BTreeMap<u64, (Bytes, Instant)>,
     last_active: Option<Instant>,
+    arrivals: usize,
+    packet_limit: usize,
 }
 
 /// Bounded per-flow reorder buffer for inner TCP packets (`FLAG_REORDER_ELIGIBLE`).
@@ -76,8 +78,13 @@ impl ReorderBuffer {
             next_seq: flow_seq,
             buffered: BTreeMap::new(),
             last_active: now,
+            arrivals: 0,
+            packet_limit: self.max_packets_per_flow,
         });
         entry.last_active = now;
+        if now.is_none() {
+            entry.arrivals = entry.arrivals.saturating_add(1);
+        }
 
         if flow_seq < entry.next_seq {
             self.late_deliveries += 1;
@@ -116,7 +123,7 @@ impl ReorderBuffer {
         }
 
         // If per-flow buffer exceeded max_packets_per_flow, advance next_seq to oldest buffered.
-        if entry.buffered.len() >= self.max_packets_per_flow {
+        if entry.buffered.len() >= entry.packet_limit {
             if let Some((&first_seq, _)) = entry.buffered.first_key_value() {
                 self.gap_skips += first_seq.saturating_sub(entry.next_seq);
                 entry.next_seq = first_seq;
@@ -139,6 +146,10 @@ impl ReorderBuffer {
         let mut stale_flows = Vec::new();
 
         for (&flow_id, fb) in self.flows.iter_mut() {
+            if self.max_packets_per_flow == DEFAULT_REORDER_MAX_PACKETS {
+                fb.packet_limit = fb.arrivals.clamp(DEFAULT_REORDER_MAX_PACKETS, 2048);
+                fb.arrivals = 0;
+            }
             while let Some((&first_seq, &(_, inserted_at))) = fb.buffered.first_key_value() {
                 if now.saturating_duration_since(inserted_at) >= self.max_hold {
                     self.gap_skips += first_seq.saturating_sub(fb.next_seq);
@@ -165,4 +176,23 @@ impl ReorderBuffer {
         }
         ready
     }
+}
+
+#[test]
+fn fast_flow_holds_one_burst_across_a_gap() {
+    let mut buffer = ReorderBuffer::default();
+    let mut ready = Vec::new();
+    let packet = Bytes::from_static(b"x");
+    for seq in 0..1024 {
+        buffer.push_into(1, seq, packet.clone(), None, &mut ready);
+    }
+    ready.clear();
+    buffer.flush_expired(Instant::now());
+    for seq in 1025..1600 {
+        buffer.push_into(1, seq, packet.clone(), None, &mut ready);
+    }
+    assert!(ready.is_empty());
+    buffer.push_into(1, 1024, packet, None, &mut ready);
+    assert_eq!(ready.len(), 576);
+    assert_eq!(buffer.gap_skips, 0);
 }

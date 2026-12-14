@@ -9,7 +9,7 @@ use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use mesh_protocol::{
-    ControlMessage, DATA_HEADER_LEN, FrameKind, MAX_CONTROL_FRAME_LEN, NodeId,
+    ControlMessage, DATA_HEADER_LEN, DataHeader, FrameKind, MAX_CONTROL_FRAME_LEN, NodeId,
     validate_tcp_frame_len,
 };
 use rustls::{ClientConfig, ServerConfig};
@@ -28,7 +28,7 @@ const DATA_QUEUE_CAP: usize = 256;
 const READ_BATCH_FRAMES: usize = 64;
 const WRITE_BATCH_MAX_BYTES: usize = 64 * 1024;
 const WRITE_BATCH_MAX_FRAMES: usize = 128;
-const READ_BUF_CAP: usize = 128 * 1024;
+const READ_BUF_CAP: usize = 96 * 1024;
 const TCP_SOCK_BUF_BYTES: usize = 2 * 1024 * 1024;
 
 /// Authenticated TCP/TLS peer connection with bounded control-prioritized coalescing writer
@@ -135,6 +135,29 @@ impl TcpPeerSender {
             .map_err(|_| TransportError::Closed("tcp writer closed".into()))
     }
 
+    pub fn try_send_ip_batch(&self, packets: &[(DataHeader, &[u8])]) -> Result<(), TransportError> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        if packets.len() > WRITE_BATCH_MAX_FRAMES {
+            return Err(TransportError::QueueFull);
+        }
+        let mut wire = self.backlog.take_buffer();
+        let limit = (DATA_HEADER_LEN + usize::from(self.max_inner_mtu)).min(u16::MAX as usize);
+        for (header, payload) in packets {
+            let size = DATA_HEADER_LEN + payload.len();
+            if size > limit {
+                return Err(mesh_protocol::ProtocolError::FrameTooLarge { size, limit }.into());
+            }
+            wire.put_u16(size as u16);
+            let mut encoded = [0; DATA_HEADER_LEN];
+            header.encode(&mut encoded);
+            wire.put_slice(&encoded);
+            wire.put_slice(payload);
+        }
+        self.data_tx.try_send(TxItem::Wire(wire, packets.len()))
+    }
+
     #[inline]
     pub fn queue_len_approx(&self) -> usize {
         DATA_QUEUE_CAP - self.backlog.slots.available_permits()
@@ -142,9 +165,13 @@ impl TcpPeerSender {
 
     #[inline]
     pub fn queued_bytes_approx(&self) -> usize {
+        self.queued_bytes(false)
+    }
+
+    pub fn queued_bytes(&self, include_unacked: bool) -> usize {
         self.backlog.bytes.load(Ordering::Relaxed)
             + self.backlog.writing.load(Ordering::Relaxed)
-            + self.backlog.unsent()
+            + self.backlog.socket_queue(include_unacked)
     }
 
     #[inline]
@@ -190,6 +217,7 @@ impl TcpDataReceiver {
 }
 
 struct Backlog {
+    pool: std::sync::Mutex<Vec<BytesMut>>,
     slots: Semaphore,
     bytes: AtomicUsize,
     writing: AtomicUsize,
@@ -198,12 +226,37 @@ struct Backlog {
 }
 
 impl Backlog {
-    fn unsent(&self) -> usize {
+    fn take_buffer(&self) -> BytesMut {
+        self.pool
+            .try_lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_else(|| BytesMut::with_capacity(WRITE_BATCH_MAX_BYTES))
+    }
+
+    fn recycle(&self, mut buf: BytesMut) {
+        if buf.capacity() <= 2 * WRITE_BATCH_MAX_BYTES
+            && let Ok(mut pool) = self.pool.try_lock()
+            && pool.len() < 8
+        {
+            buf.clear();
+            pool.push(buf);
+        }
+    }
+
+    fn socket_queue(&self, include_unacked: bool) -> usize {
+        #[cfg(not(target_os = "linux"))]
+        let _ = include_unacked;
         #[cfg(target_os = "linux")]
         if let Some(socket) = self.socket.upgrade() {
             const SIOCOUTQNSD: libc::c_ulong = 0x894B;
             let mut bytes: libc::c_int = 0;
-            if unsafe { libc::ioctl(socket.as_raw_fd(), SIOCOUTQNSD as _, &mut bytes) } == 0 {
+            let request = if include_unacked {
+                libc::TIOCOUTQ as libc::c_ulong
+            } else {
+                SIOCOUTQNSD
+            };
+            if unsafe { libc::ioctl(socket.as_raw_fd(), request as _, &mut bytes) } == 0 {
                 return bytes.max(0) as usize;
             }
         }
@@ -453,6 +506,7 @@ fn append_wire_frame(batch: &mut BytesMut, frame: &[u8], max_frame_len: usize) -
 enum TxItem {
     One(Bytes),
     Batch(Vec<Bytes>),
+    Wire(BytesMut, usize),
 }
 
 #[derive(Clone)]
@@ -506,6 +560,7 @@ impl TxItem {
         let frames = match self {
             Self::One(frame) => std::slice::from_ref(frame),
             Self::Batch(frames) => frames.as_slice(),
+            Self::Wire(wire, count) => return (*count, wire.len()),
         };
         (frames.len(), frames.iter().map(|f| f.len() + 2).sum())
     }
@@ -528,79 +583,100 @@ impl Drop for FrameWriter {
 }
 
 impl FrameWriter {
+    fn fill_batch(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        let mut count = 0;
+        let mut bytes = 0;
+        for _ in 0..WRITE_BATCH_MAX_FRAMES {
+            if self.batch.len() >= WRITE_BATCH_MAX_BYTES {
+                break;
+            }
+            let ctrl = if self.batch.is_empty() {
+                match self.control.poll_recv(cx) {
+                    Poll::Ready(None) => return Poll::Ready(false),
+                    Poll::Ready(frame) => frame,
+                    Poll::Pending => None,
+                }
+            } else {
+                self.control.try_recv().ok()
+            };
+            let frame = if let Some(frame) = ctrl {
+                frame
+            } else {
+                let frame = if let Some(frame) = self.pending.next() {
+                    frame
+                } else {
+                    let item = if self.batch.is_empty() {
+                        let Some(item) = ready!(self.data.poll_recv(cx)) else {
+                            return Poll::Ready(false);
+                        };
+                        item
+                    } else {
+                        let Ok(item) = self.data.try_recv() else {
+                            break;
+                        };
+                        item
+                    };
+                    match item {
+                        TxItem::One(frame) => frame,
+                        TxItem::Wire(mut wire, frames) => {
+                            bytes += wire.len();
+                            count += frames;
+                            if self.batch.is_empty() {
+                                std::mem::swap(&mut self.batch, &mut wire);
+                            } else {
+                                self.batch.extend_from_slice(&wire);
+                            }
+                            self.backlog.recycle(wire);
+                            if count >= WRITE_BATCH_MAX_FRAMES {
+                                break;
+                            }
+                            continue;
+                        }
+                        TxItem::Batch(frames) => {
+                            self.pending = frames.into_iter();
+                            self.pending.next().unwrap()
+                        }
+                    }
+                };
+                count += 1;
+                bytes += frame.len() + 2;
+                frame
+            };
+            if !append_wire_frame(&mut self.batch, &frame, self.max_len) {
+                return Poll::Ready(false);
+            }
+        }
+        if count != 0 {
+            self.backlog.slots.add_permits(count);
+            self.backlog.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        self.backlog
+            .writing
+            .store(self.batch.len(), Ordering::Relaxed);
+        Poll::Ready(true)
+    }
+
     fn poll<S: AsyncWrite + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
         stream: &mut S,
     ) -> Poll<std::io::Result<()>> {
-        if self.batch.is_empty() {
-            let mut count = 0;
-            let mut bytes = 0;
-            for _ in 0..WRITE_BATCH_MAX_FRAMES {
-                if self.batch.len() >= WRITE_BATCH_MAX_BYTES {
-                    break;
+        for _ in 0..4 {
+            if self.batch.is_empty() && !ready!(self.fill_batch(cx)) {
+                return Poll::Ready(Ok(()));
+            }
+            while self.offset < self.batch.len() {
+                let n = ready!(Pin::new(&mut *stream).poll_write(cx, &self.batch[self.offset..]))?;
+                if n == 0 {
+                    return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
                 }
-                let ctrl = if self.batch.is_empty() {
-                    match self.control.poll_recv(cx) {
-                        Poll::Ready(None) => return Poll::Ready(Ok(())),
-                        Poll::Ready(frame) => frame,
-                        Poll::Pending => None,
-                    }
-                } else {
-                    self.control.try_recv().ok()
-                };
-                let frame = if let Some(frame) = ctrl {
-                    frame
-                } else {
-                    let frame = if let Some(frame) = self.pending.next() {
-                        frame
-                    } else {
-                        let item = if self.batch.is_empty() {
-                            let Some(item) = ready!(self.data.poll_recv(cx)) else {
-                                return Poll::Ready(Ok(()));
-                            };
-                            item
-                        } else {
-                            let Ok(item) = self.data.try_recv() else {
-                                break;
-                            };
-                            item
-                        };
-                        match item {
-                            TxItem::One(frame) => frame,
-                            TxItem::Batch(frames) => {
-                                self.pending = frames.into_iter();
-                                self.pending.next().unwrap()
-                            }
-                        }
-                    };
-                    count += 1;
-                    bytes += frame.len() + 2;
-                    frame
-                };
-                if !append_wire_frame(&mut self.batch, &frame, self.max_len) {
-                    return Poll::Ready(Ok(()));
-                }
+                self.offset += n;
             }
-            if count != 0 {
-                self.backlog.slots.add_permits(count);
-                self.backlog.bytes.fetch_sub(bytes, Ordering::Relaxed);
-            }
-            self.backlog
-                .writing
-                .store(self.batch.len(), Ordering::Relaxed);
+            ready!(Pin::new(&mut *stream).poll_flush(cx))?;
+            self.offset = 0;
+            self.batch.clear();
+            self.backlog.writing.store(0, Ordering::Relaxed);
         }
-        while self.offset < self.batch.len() {
-            let n = ready!(Pin::new(&mut *stream).poll_write(cx, &self.batch[self.offset..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
-            }
-            self.offset += n;
-        }
-        ready!(Pin::new(stream).poll_flush(cx))?;
-        self.offset = 0;
-        self.batch.clear();
-        self.backlog.writing.store(0, Ordering::Relaxed);
         cx.waker().wake_by_ref();
         Poll::Pending
     }
@@ -683,6 +759,7 @@ where
     let backlog = Arc::new(Backlog {
         #[cfg(target_os = "linux")]
         socket: socket.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        pool: Default::default(),
         slots: Semaphore::new(DATA_QUEUE_CAP),
         bytes: AtomicUsize::new(0),
         writing: AtomicUsize::new(0),
@@ -710,16 +787,48 @@ where
         let _socket = socket;
         let mut stream = stream;
         let mut read_buf = BytesMut::with_capacity(READ_BUF_CAP);
+        let mut retired = std::collections::VecDeque::<BytesMut>::new();
         let drive = async {
             loop {
-                if read_buf.capacity() - read_buf.len() < 16 * 1024 {
-                    read_buf.reserve(READ_BUF_CAP);
+                if !read_buf.try_reclaim(16 * 1024) {
+                    let mut slab = retired
+                        .iter_mut()
+                        .position(|buf| buf.try_reclaim(READ_BUF_CAP))
+                        .map(|idx| retired.swap_remove_back(idx).unwrap())
+                        .unwrap_or_else(|| BytesMut::with_capacity(READ_BUF_CAP));
+                    slab.extend_from_slice(&read_buf);
+                    read_buf.clear();
+                    if retired.len() == 8 {
+                        retired.pop_front();
+                    }
+                    retired.push_back(std::mem::replace(&mut read_buf, slab));
                 }
+                let mut eof = false;
                 let read = poll_fn(|cx| {
                     if let Poll::Ready(result) = writer.poll(cx, &mut stream) {
                         return Poll::Ready(result.map(|_| 0));
                     }
-                    pin!(stream.read_buf(&mut read_buf)).poll(cx)
+                    let mut total = 0;
+                    for _ in 0..4 {
+                        match pin!(stream.read_buf(&mut read_buf)).poll(cx) {
+                            Poll::Ready(Ok(0)) => {
+                                eof = true;
+                                break;
+                            }
+                            Poll::Ready(Ok(n)) => total += n,
+                            Poll::Ready(Err(e)) => {
+                                debug!(%peer_node_id, error = %e, "tcp read error");
+                                eof = true;
+                                break;
+                            }
+                            Poll::Pending if total == 0 => return Poll::Pending,
+                            Poll::Pending => break,
+                        }
+                        if read_buf.capacity() - read_buf.len() < 16 * 1024 {
+                            break;
+                        }
+                    }
+                    Poll::Ready(Ok(total))
                 })
                 .await;
                 match read {
@@ -744,6 +853,7 @@ where
                     writer.poll(cx, &mut stream).map(|_| false)
                 })
                 .await
+                    || eof
                 {
                     break;
                 }
@@ -790,7 +900,13 @@ mod tests {
             };
             tx.try_send_batch((0..128).map(frame).collect()).unwrap();
             assert_eq!(tx.queue_len_approx(), 128);
-            for seq in 128..8192 {
+            let payload = [tag; 1120];
+            let burst: Vec<_> = (128..176)
+                .map(|seq| (DataHeader::new(0, seq, 1, seq), payload.as_slice()))
+                .collect();
+            tx.try_send_ip_batch(&burst).unwrap();
+            assert_eq!(tx.queue_len_approx(), 176);
+            for seq in 176..8192 {
                 tx.data_tx.send(frame(seq)).await.unwrap();
             }
         }
