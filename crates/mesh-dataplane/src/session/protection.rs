@@ -1,0 +1,245 @@
+use super::{PathSender, PathState, PathStats, TransportKind, TxState};
+use bytes::Bytes;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+const SILENCE: Duration = Duration::from_millis(1200);
+const TTL: Duration = Duration::from_secs(30);
+const MAX_FLOWS: usize = 64;
+
+#[derive(Default)]
+pub(super) struct Tails(VecDeque<(u32, VecDeque<(Instant, u64, Bytes)>)>);
+
+fn pure_ack(ip: &[u8]) -> bool {
+    if ip.len() < 40 || ip[9] != mesh_protocol::IPPROTO_TCP {
+        return false;
+    }
+    let ihl = usize::from(ip[0] & 15) * 4;
+    let Some(tcp) = ip.get(ihl..) else {
+        return false;
+    };
+    tcp.len() >= 20 && tcp[13] == 0x10 && usize::from(tcp[12] >> 4) * 4 == tcp.len()
+}
+
+impl Tails {
+    pub(super) fn protect(
+        &mut self,
+        path: &PathStats,
+        flow: u32,
+        frame: &Bytes,
+        interactive: bool,
+        now: Instant,
+    ) -> bool {
+        if path.identity.transport != TransportKind::Quic
+            || frame.first() != Some(&(mesh_protocol::FrameKind::Data as u8))
+        {
+            return false;
+        }
+        if path.state == PathState::Degraded
+            || now.saturating_duration_since(path.last_rx_at) >= SILENCE
+        {
+            let mut tail = self
+                .0
+                .iter()
+                .position(|(id, _)| *id == flow)
+                .and_then(|i| self.0.remove(i))
+                .map(|(_, frames)| frames)
+                .unwrap_or_else(|| VecDeque::with_capacity(2));
+            if tail.len() == 2 {
+                tail.pop_front();
+            }
+            tail.push_back((now, path.path_id, Bytes::copy_from_slice(frame)));
+            if self.0.len() == MAX_FLOWS {
+                self.0.pop_front();
+            }
+            self.0.push_back((flow, tail));
+        }
+        interactive
+            && frame.len() <= mesh_protocol::DATA_HEADER_LEN + 160
+            && path.loss_rate >= 0.02
+            && !frame.get(mesh_protocol::DATA_HEADER_LEN..).is_some_and(pure_ack)
+    }
+
+    pub(super) fn recovery_probe(&self, path: &PathStats, now: Instant) -> Option<Bytes> {
+        if path.identity.transport != TransportKind::Quic
+            || now.saturating_duration_since(path.last_rx_at) < SILENCE
+        {
+            return None;
+        }
+        let (_, tail) = self.0.back()?;
+        let (at, id, frame) = tail.back()?;
+        if *id != path.path_id || *at < path.last_rx_at {
+            return None;
+        }
+        let ip = frame.get(mesh_protocol::DATA_HEADER_LEN..)?;
+        (now.saturating_duration_since(*at) < TTL
+            && ip.get(9) == Some(&mesh_protocol::IPPROTO_TCP)
+            && !pure_ack(ip))
+            .then(|| frame.clone())
+    }
+
+    fn drain(&mut self, now: Instant) -> Vec<Bytes> {
+        self.0
+            .drain(..)
+            .flat_map(|(_, frames)| frames)
+            .filter(|(at, _, _)| now.saturating_duration_since(*at) < TTL)
+            .map(|(_, _, frame)| frame)
+            .collect()
+    }
+}
+
+impl TxState {
+    pub(super) fn protection_path(
+        &self,
+        exclude: Option<usize>,
+        wire_bytes: usize,
+        now: Instant,
+    ) -> Option<&PathSender> {
+        self.path_stats
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                Some(*i) != exclude
+                    && p.state == PathState::Healthy
+                    && now.saturating_duration_since(p.last_rx_at) < SILENCE
+                    && p.max_inner_payload + mesh_protocol::DATA_HEADER_LEN >= wire_bytes
+                    && !self.path_senders[*i].sender.is_congested()
+            })
+            .min_by_key(|(_, p)| crate::scheduler::estimate_arrival(p, wire_bytes, true, now))
+            .map(|(i, _)| &self.path_senders[i].sender)
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        id: u64,
+        now: Instant,
+        rtt: Option<Duration>,
+    ) -> Option<(PathSender, Vec<Bytes>)> {
+        let p = self
+            .path_stats
+            .iter_mut()
+            .find(|p| p.path_id == id && p.state != PathState::Down)?;
+        let silent = now.saturating_duration_since(p.last_rx_at) >= SILENCE;
+        let degraded = p.state == PathState::Degraded;
+        if let Some(rtt) = rtt {
+            p.record_probe_rtt(rtt, now);
+        } else {
+            p.record_rx(now);
+        }
+        if self.tails.0.is_empty() || !(silent || degraded && p.state == PathState::Healthy) {
+            return None;
+        }
+        let sender = self
+            .protection_path(
+                None,
+                usize::from(self.inner_mtu) + mesh_protocol::DATA_HEADER_LEN,
+                now,
+            )
+            .or_else(|| {
+                self.path_stats
+                    .iter()
+                    .position(|p| p.path_id == id)
+                    .map(|idx| &self.path_senders[idx].sender)
+            })?
+            .clone();
+        Some((sender, self.tails.drain(now)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path::{AddressFamily, PathIdentity};
+
+    #[test]
+    fn lossy_quic_protects_only_small_interactive_frames() {
+        let now = Instant::now();
+        let mut path = PathStats::new(
+            1,
+            PathIdentity {
+                transport: TransportKind::Quic,
+                family: AddressFamily::V4,
+                local_addr: None,
+                remote_addr: "192.0.2.1:443".parse().unwrap(),
+            },
+            1400,
+            now,
+        );
+        path.state = PathState::Healthy;
+        let mut tails = Tails::default();
+        let frame = Bytes::from(vec![
+            mesh_protocol::FrameKind::Data as u8;
+            mesh_protocol::DATA_HEADER_LEN + 160
+        ]);
+        assert!(!tails.protect(&path, 1, &frame, true, now));
+        path.loss_rate = 0.02;
+        assert!(tails.protect(&path, 1, &frame, true, now));
+        assert!(!tails.protect(&path, 1, &frame, false, now));
+        let large = Bytes::from(vec![mesh_protocol::FrameKind::Data as u8; frame.len() + 1]);
+        assert!(!tails.protect(&path, 1, &large, true, now));
+        assert!(tails.drain(now).is_empty());
+        path.identity.transport = TransportKind::Tcp;
+        assert!(!tails.protect(&path, 1, &frame, true, now));
+    }
+
+    #[test]
+    fn recovery_probe_stops_on_new_inbound_traffic() {
+        let now = Instant::now();
+        let mut path = PathStats::new(
+            1,
+            PathIdentity {
+                transport: TransportKind::Quic,
+                family: AddressFamily::V4,
+                local_addr: None,
+                remote_addr: "192.0.2.1:443".parse().unwrap(),
+            },
+            1400,
+            now,
+        );
+        let mut tails = Tails::default();
+        let mut data = vec![0; mesh_protocol::DATA_HEADER_LEN + 41];
+        data[0] = mesh_protocol::FrameKind::Data as u8;
+        let ip = &mut data[mesh_protocol::DATA_HEADER_LEN..];
+        ip[0] = 0x45;
+        ip[9] = mesh_protocol::IPPROTO_TCP;
+        ip[32] = 0x50;
+        ip[33] = 0x10;
+        let frame = Bytes::from(data);
+        let sent = now + SILENCE;
+        tails.protect(&path, 1, &frame, true, sent);
+        assert_eq!(tails.recovery_probe(&path, sent), Some(frame));
+        path.record_rx(sent + Duration::from_millis(1));
+        assert!(tails.recovery_probe(&path, sent + SILENCE * 2).is_none());
+    }
+
+    #[test]
+    fn blackout_tail_is_bounded_expires_and_drains_once() {
+        let now = Instant::now();
+        let path = PathStats::new(
+            1,
+            PathIdentity {
+                transport: TransportKind::Quic,
+                family: AddressFamily::V4,
+                local_addr: None,
+                remote_addr: "192.0.2.1:443".parse().unwrap(),
+            },
+            1400,
+            now,
+        );
+        let mut tails = Tails::default();
+        for flow in 0..65 {
+            for seq in 0..3 {
+                let frame =
+                    Bytes::from(vec![mesh_protocol::FrameKind::Data as u8, flow as u8, seq]);
+                tails.protect(&path, flow, &frame, false, now + SILENCE);
+            }
+        }
+        let mut copy = Tails(tails.0.clone());
+        assert!(copy.drain(now + SILENCE + TTL).is_empty());
+        let frames = tails.drain(now + Duration::from_secs(12));
+        assert_eq!(frames.len(), 128);
+        assert_eq!(&frames[0][1..], &[1, 1]);
+        assert_eq!(&frames[127][1..], &[64, 2]);
+        assert!(tails.drain(now + Duration::from_secs(12)).is_empty());
+    }
+}

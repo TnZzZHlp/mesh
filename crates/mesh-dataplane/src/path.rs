@@ -70,6 +70,7 @@ pub struct PathStats {
     pub reserved_until: Instant,
     pub writable_at: Instant,
     pub last_probe_ok: Instant,
+    pub last_rx_at: Instant,
     pub down_since: Option<Instant>,
     pub last_delivery_report: Option<Instant>,
     pub last_congestion_at: Option<Instant>,
@@ -82,6 +83,7 @@ pub struct PathStats {
     pub tx_packets_at_last_report: u64,
     pub backpressure_events: u64,
     pub recent_backpressure: bool,
+    pub(crate) queue_until: Instant,
     recent_queued_bytes: usize,
 }
 
@@ -111,6 +113,7 @@ impl PathStats {
             reserved_until: now,
             writable_at: now,
             last_probe_ok: now,
+            last_rx_at: now,
             down_since: None,
             last_delivery_report: None,
             last_congestion_at: None,
@@ -123,8 +126,18 @@ impl PathStats {
             tx_packets_at_last_report: 0,
             backpressure_events: 0,
             recent_backpressure: false,
+            queue_until: now,
             recent_queued_bytes: 0,
         }
+    }
+
+    pub(crate) fn shares_weak_link(&self, other: &Self) -> bool {
+        self.identity.remote_addr.ip() == other.identity.remote_addr.ip()
+            && self.identity.local_addr.map(|a| a.ip()) == other.identity.local_addr.map(|a| a.ip())
+            && (self.srtt_us.max(other.srtt_us) > 35_000.
+                || self.rtt_var_us.max(other.rtt_var_us) > 10_000.
+                || self.loss_rate.max(other.loss_rate) > 0.01
+                || (self.srtt_us - other.srtt_us).abs() > 20_000.)
     }
 
     pub(crate) fn observe_queue(&mut self, queued: usize, congested: bool, now: Instant) {
@@ -133,6 +146,7 @@ impl PathStats {
             queued as f64 / self.effective_rate_bps.max(MIN_EFFECTIVE_RATE_BPS),
         );
         let horizon = now + delay;
+        self.queue_until = horizon;
         self.reserved_until = self
             .reserved_until
             .min(now + Duration::from_millis(6))
@@ -191,9 +205,19 @@ impl PathStats {
         self.probe_ok_count = self.probe_ok_count.saturating_add(1);
         self.consecutive_probe_failures = 0;
         self.last_probe_ok = now;
+        self.last_rx_at = now;
         if self.state == PathState::Degraded && self.loss_rate < 0.04 {
             self.state = PathState::Healthy;
         }
+    }
+
+    pub fn probe_timeout(&self) -> Duration {
+        Duration::from_micros((6.0 * self.srtt_us).clamp(4_000_000., 10_000_000.) as u64)
+    }
+
+    pub fn record_rx(&mut self, now: Instant) {
+        self.last_rx_at = now;
+        self.consecutive_probe_failures = 0;
     }
 
     pub fn record_probe_failure(&mut self) {
@@ -201,8 +225,10 @@ impl PathStats {
     }
 
     pub fn record_probe_failure_at(&mut self, now: Instant) {
-        self.consecutive_probe_failures += 1;
-        if self.consecutive_probe_failures >= PROBE_FAILURES_FOR_DOWN {
+        self.consecutive_probe_failures = self.consecutive_probe_failures.saturating_add(1);
+        if self.consecutive_probe_failures >= PROBE_FAILURES_FOR_DOWN
+            && now.saturating_duration_since(self.last_rx_at) >= Duration::from_secs(30)
+        {
             self.mark_down_at(now);
         } else if self.state == PathState::Healthy {
             self.state = PathState::Degraded;
@@ -239,7 +265,10 @@ impl PathStats {
         self.loss_rate = 0.6 * self.loss_rate + 0.4 * sample_loss;
         if self.loss_rate >= 0.12 && self.state == PathState::Healthy {
             self.state = PathState::Degraded;
-        } else if self.loss_rate < 0.04 && self.state == PathState::Degraded {
+        } else if self.loss_rate < 0.04
+            && self.state == PathState::Degraded
+            && self.consecutive_probe_failures == 0
+        {
             self.state = PathState::Healthy;
         }
     }
@@ -352,6 +381,35 @@ pub struct PathDiagnostic {
     pub rx_bytes: u64,
     pub tx_packets: u64,
     pub rx_packets: u64,
+}
+
+#[test]
+fn probe_failures_require_sustained_silence_before_down() {
+    let now = Instant::now();
+    let mut path = PathStats::new(
+        1,
+        PathIdentity {
+            transport: TransportKind::Quic,
+            family: AddressFamily::V4,
+            local_addr: None,
+            remote_addr: "127.0.0.1:1".parse().unwrap(),
+        },
+        1280,
+        now,
+    );
+    path.record_probe_rtt(Duration::from_millis(80), now);
+    for second in 4..=20 {
+        path.record_probe_failure_at(now + Duration::from_secs(second));
+    }
+    assert_eq!(path.state, PathState::Degraded);
+    let resumed = now + Duration::from_secs(21);
+    path.record_rx(resumed);
+    for second in 4..30 {
+        path.record_probe_failure_at(resumed + Duration::from_secs(second));
+    }
+    assert_eq!(path.state, PathState::Degraded);
+    path.record_probe_failure_at(resumed + Duration::from_secs(30));
+    assert_eq!(path.state, PathState::Down);
 }
 
 #[test]

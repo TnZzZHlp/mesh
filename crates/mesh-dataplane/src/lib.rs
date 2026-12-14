@@ -161,6 +161,72 @@ mod tests {
     }
 
     #[test]
+    fn reorder_window_tracks_last_use_of_the_other_path() {
+        let now = Instant::now();
+        let mut paths = [
+            make_path(1, TransportKind::Quic, "198.51.100.1:4433", 20, 40.0, now),
+            make_path(2, TransportKind::Quic, "198.51.100.2:4433", 20, 40.0, now),
+        ];
+        let mut sched = EedScheduler::new(SchedulerConfig::default());
+        let mut recent = |idx: usize, ms| {
+            sched
+                .select_path(
+                    &mut paths[idx..=idx],
+                    1144,
+                    42,
+                    false,
+                    true,
+                    now + Duration::from_millis(ms),
+                )
+                .unwrap()
+                .recent_multipath
+        };
+        assert!(!recent(0, 0));
+        assert!(recent(1, 100));
+        assert!(recent(1, 1999));
+        assert!(!recent(1, 2000));
+        assert!(!recent(0, 4100));
+    }
+
+    #[test]
+    fn weak_link_affinity_preserves_independent_paths() {
+        let now = Instant::now();
+        let mut paths = [
+            make_path(1, TransportKind::Quic, "198.51.100.1:4433", 80, 40.0, now),
+            make_path(2, TransportKind::Tcp, "198.51.100.1:4434", 80, 60.0, now),
+        ];
+        paths[0].loss_rate = 0.1;
+        let mut sched = EedScheduler::new(SchedulerConfig::default());
+        for _ in 0..128 {
+            assert_eq!(sched.select_path(&mut paths, 1144, 42, false, true, now).unwrap().path_id, 1);
+        }
+        paths[0].observe_queue(512 * 1024, true, now);
+        assert_eq!(sched.select_path(&mut paths, 1144, 42, false, true, now).unwrap().path_id, 2);
+        for (i, p) in paths.iter_mut().enumerate() {
+            p.identity.local_addr = Some(format!("192.0.2.{}:1234", i+1).parse().unwrap());
+            p.reserved_until = now;
+            p.writable_at = now;
+        }
+        let count = (0..128).filter(|_| {
+            sched.select_path(&mut paths, 1144, 42, false, true, now).unwrap().path_id == 1
+        }).count();
+        assert!((32..70).contains(&count));
+    }
+
+    #[test]
+    fn reorder_jitter_cap_and_duplicates_preserve_original_deadline() {
+        let now = Instant::now();
+        let mut rb = ReorderBuffer::default();
+        rb.set_path_jitter(Duration::from_millis(100));
+        rb.push(1, 0, Bytes::from_static(b"p0"), now);
+        rb.push(1, 2, Bytes::from_static(b"p2"), now);
+        let later = now + Duration::from_millis(60);
+        assert!(rb.flush_expired(later).is_empty());
+        assert!(rb.push(1, 2, Bytes::from_static(b"p2"), later).is_empty());
+        assert_eq!(rb.flush_expired(now + Duration::from_millis(75)), vec![Bytes::from_static(b"p2")]);
+    }
+
+    #[test]
     fn reorder_buffer_in_order_and_timeout_skip() {
         let now = Instant::now();
         let mut rb = ReorderBuffer::default();
@@ -178,9 +244,9 @@ mod tests {
         assert_eq!(flushed, vec![Bytes::from_static(b"p4")]);
         assert_eq!(rb.gap_skips, 1);
 
-        // Late seq 3 arrives after skip -> dropped and counted
-        assert_eq!(rb.push(1, 3, Bytes::from_static(b"p3"), now + Duration::from_millis(25)).len(), 0);
-        assert_eq!(rb.late_drops, 1);
+        let late = rb.push(1, 3, Bytes::from_static(b"p3"), now + Duration::from_millis(25));
+        assert_eq!(late, vec![Bytes::from_static(b"p3")]);
+        assert_eq!(rb.late_deliveries, 1);
     }
 
     fn make_dummy_ipv4_udp(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {

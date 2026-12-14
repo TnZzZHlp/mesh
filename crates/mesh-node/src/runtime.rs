@@ -24,7 +24,6 @@ use tracing::{debug, info, warn};
 
 use crate::{NodeNetworkState, NodePlatform, PowerMode, diagnostics::Diagnostics};
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinSet;
 
 pub struct NodeConfig {
     pub allow_relay: bool,
@@ -443,8 +442,6 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 sessions: &sessions,
                 local_node_id,
                 inner_mtu,
-                client: &client,
-                uuid: &uuid_hex,
                 tls: &client_tls,
                 server_tls: &server_tls,
             };
@@ -482,8 +479,16 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             let mut verifier = verifier_state;
             let mut saved_state = state;
             let adv_ip = args.advertise_ip;
-            let mut control = async |quic_ep: &Arc<QuicTransport>, actual_quic_port: u16, actual_tcp_port: u16, mut reflected: tokio::sync::watch::Receiver<Option<SocketAddrV4>>| {
-                let mut pending = JoinSet::new();
+            let (endpoints, mut cached) = watch::channel(Arc::new(crate::discovery::Endpoints::new()));
+            let mut publish_changes = changes.clone();
+            let physical_ips = || {
+                if args.exclude_cidr.is_empty() && adv_ip.is_some() {
+                    adv_ip.into_iter().collect()
+                } else {
+                    platform.interfaces.addresses(&args.tun_name)
+                }
+            };
+            let mut control = async |actual_quic_port: u16, actual_tcp_port: u16, mut reflected: tokio::sync::watch::Receiver<Option<SocketAddrV4>>| {
                 let mut cached_topology_reports = Vec::new();
                 let mut interval = tokio::time::interval(modes.borrow_and_update().poll_interval(args.poll_secs));
                 loop {
@@ -501,13 +506,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                             }
                             continue;
                         }
-                        Some(_) = pending.join_next(), if !pending.is_empty() => continue,
+                        Ok(()) = publish_changes.changed() => {},
                     }
-                    let local_phys_ips = if args.exclude_cidr.is_empty() && adv_ip.is_some() {
-                        adv_ip.into_iter().collect()
-                    } else {
-                        platform.interfaces.addresses(&args.tun_name)
-                    };
+                    let local_phys_ips = physical_ips();
                     let advertised = adv_ip.map(|ip| vec![ip]).unwrap_or_else(|| local_phys_ips.clone());
                     let mapped = *reflected.borrow_and_update();
                     let now = Utc::now().timestamp();
@@ -588,6 +589,18 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         Err(e) => debug!(error = %e, "snapshot poll failed"),
                     }
 
+                    let latest = client.get_endpoints(&uuid_hex).await;
+                    {
+                        let sessions = sessions.read().await;
+                        endpoints.send_modify(|cache| {
+                            let cache = Arc::make_mut(cache);
+                            cache.retain(|peer, _| sessions.contains_key(peer));
+                            if let Ok(all) = latest {
+                                cache.extend(all.into_iter().filter(|(peer, _)| sessions.contains_key(peer)));
+                            }
+                        });
+                    }
+
                     crate::forwarding::refresh_topology(
                         &client,
                         &uuid_hex,
@@ -600,39 +613,45 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                     )
                     .await;
                     policy_revision.fetch_add(1, Ordering::Release);
-
-                    discovery.direct(&mut pending, quic_ep, &local_phys_ips).await;
                 }
             };
             let transport = async {
-                let mut first = Some(listeners);
-
-                loop {
-                    let (quic_ep, tcp_listener) = match first.take() {
-                        Some(pair) => pair,
-                        None => bind().await?,
-                    };
-                    let actual_quic_port = quic_ep.local_addr()?.port();
-                    let actual_tcp_port = tcp_listener.local_addr()?.port();
-                    let (tx, reflected) = tokio::sync::watch::channel(None);
-                    {
-                        tokio::select! {
-                            _ = crate::discovery::accept(&quic_ep, &tcp_listener, &sessions, inner_mtu, filter) => unreachable!(),
-                            _ = refresh_mapping(&quic_ep, tx), if adv_ip.is_none() => unreachable!(),
-                            _ = control(&quic_ep, actual_quic_port, actual_tcp_port, reflected) => return Ok::<(), anyhow::Error>(()),
-                            changed = changes.changed() => {
-                                if changed.is_err() {
-                                    return Ok(());
+                let (quic_ep, tcp_listener) = listeners;
+                let actual_quic_port = quic_ep.local_addr()?.port();
+                let actual_tcp_port = tcp_listener.local_addr()?.port();
+                let (tx, reflected) = watch::channel(None);
+                let reconnect = async {
+                    use crate::discovery::DialReason;
+                    let mut pending = crate::discovery::Dials::default();
+                    let mut retry = tokio::time::interval(std::time::Duration::from_millis(1500));
+                    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut ips = physical_ips();
+                    loop {
+                        let reason = tokio::select! {
+                            _ = retry.tick() => DialReason::Retry,
+                            Ok(()) = cached.changed() => {
+                                ips = physical_ips();
+                                DialReason::Refresh
+                            },
+                            result = changes.changed() => {
+                                if result.is_err() { return; }
+                                ips = physical_ips();
+                                for session in sessions.read().await.values() {
+                                    session.probe_now();
                                 }
+                                policy_revision.fetch_add(1, Ordering::Release);
+                                DialReason::NetworkChange
                             }
-                        }
+                        };
+                        let candidates = cached.borrow().clone();
+                        discovery.direct(&mut pending, &candidates, reason, &quic_ep, &ips).await;
                     }
-                    drop(quic_ep);
-                    drop(tcp_listener);
-                    for session in sessions.read().await.values() {
-                        session.close_all_paths("network changed").await;
-                    }
-                    policy_revision.fetch_add(1, Ordering::Release);
+                };
+                tokio::select! {
+                    _ = crate::discovery::accept(&quic_ep, &tcp_listener, &sessions, inner_mtu, filter) => unreachable!(),
+                    _ = refresh_mapping(&quic_ep, tx), if adv_ip.is_none() => unreachable!(),
+                    _ = control(actual_quic_port, actual_tcp_port, reflected) => Ok::<(), anyhow::Error>(()),
+                    _ = reconnect => Ok(()),
                 }
             };
             tokio::select! {

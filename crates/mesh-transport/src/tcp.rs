@@ -24,9 +24,9 @@ use crate::error::TransportError;
 use crate::pki::{extract_node_id_from_cert_der, server_name_for_node};
 
 const CONTROL_QUEUE_CAP: usize = 128;
-const DATA_QUEUE_CAP: usize = 1024;
+const DATA_QUEUE_CAP: usize = 256;
 const READ_BATCH_FRAMES: usize = 64;
-const WRITE_BATCH_MAX_BYTES: usize = 128 * 1024;
+const WRITE_BATCH_MAX_BYTES: usize = 64 * 1024;
 const WRITE_BATCH_MAX_FRAMES: usize = 128;
 const READ_BUF_CAP: usize = 128 * 1024;
 const TCP_SOCK_BUF_BYTES: usize = 2 * 1024 * 1024;
@@ -215,7 +215,7 @@ fn tune_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     #[cfg(target_os = "linux")]
     {
-        let lowat: u32 = 128 * 1024;
+        let lowat: u32 = 32 * 1024;
         if unsafe {
             libc::setsockopt(
                 stream.as_raw_fd(),
@@ -230,6 +230,21 @@ fn tune_tcp_stream(stream: &TcpStream) {
         }
     }
     let sock_ref = SockRef::from(stream);
+    let _ = sock_ref.set_keepalive(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::time::Duration;
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(15))
+            .with_interval(Duration::from_secs(5))
+            .with_retries(4);
+        if let Err(e) = sock_ref.set_tcp_keepalive(&keepalive) {
+            debug!(error = %e, "TCP keepalive tuning unavailable");
+        }
+        if let Err(e) = sock_ref.set_tcp_user_timeout(Some(Duration::from_secs(30))) {
+            debug!(error = %e, "TCP_USER_TIMEOUT unavailable");
+        }
+    }
     let _ = sock_ref.set_send_buffer_size(TCP_SOCK_BUF_BYTES);
     let _ = sock_ref.set_recv_buffer_size(TCP_SOCK_BUF_BYTES);
 }
@@ -414,7 +429,9 @@ impl TcpPeerListener {
         Ok((conn, remote))
     }
 
-    pub async fn accept_with_addresses(&self) -> Result<(TcpPeerConn, SocketAddr, SocketAddr), TransportError> {
+    pub async fn accept_with_addresses(
+        &self,
+    ) -> Result<(TcpPeerConn, SocketAddr, SocketAddr), TransportError> {
         let (stream, remote) = self.listener.accept().await?;
         let local = normalize_socket_addr(stream.local_addr()?);
         tune_tcp_stream(&stream);

@@ -36,6 +36,8 @@ impl Default for SchedulerConfig {
 struct FlowAffinity {
     last_path_id: u64,
     last_est_arrival: Instant,
+    last_sent: Instant,
+    other_path_sent: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,11 +46,10 @@ pub struct ScheduleDecision {
     pub path_idx: usize,
     pub est_arrival_us_from_now: u64,
     pub switched_from_prev: bool,
+    pub recent_multipath: bool,
 }
 
 /// Cross-transport (QUIC/TCP/Relay, IPv4/IPv6 equal-footing) Earliest Estimated Delivery scheduler.
-/// Zero heap allocations on the per-packet hot path; strictly zero static preference for
-/// IPv4 vs IPv6, QUIC vs TCP, or Direct vs Relay.
 pub struct EedScheduler {
     cfg: SchedulerConfig,
     rr_cursor: usize,
@@ -68,7 +69,7 @@ impl EedScheduler {
 
     pub(crate) fn interactive_path(&self, paths: &[PathStats]) -> Option<usize> {
         self.pinned_path(paths, 64, 0).or_else(|| {
-            self.best_path(paths, 64, true, Instant::now())
+            self.best_path(paths, 64, true, Instant::now(), |_| true)
                 .map(|(i, _)| i)
         })
     }
@@ -91,6 +92,7 @@ impl EedScheduler {
         wire_bytes: usize,
         is_interactive: bool,
         now: Instant,
+        eligible: impl Fn(&PathStats) -> bool,
     ) -> Option<(usize, Instant)> {
         let n = paths.len();
         if n == 0 {
@@ -104,7 +106,7 @@ impl EedScheduler {
         for offset in 0..n {
             let idx = (start + offset) % n;
             let p = &paths[idx];
-            if !is_path_usable(p, wire_bytes) {
+            if !is_path_usable(p, wire_bytes) || !eligible(p) {
                 continue;
             }
             let ready = p.reserved_until.max(p.writable_at).max(now);
@@ -158,6 +160,11 @@ impl EedScheduler {
             return None;
         }
 
+        let prev_aff = self.flow_state.get(&flow_id).copied();
+        let recent = |at: Option<Instant>| {
+            at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
+        };
+
         // Per-flow fallback mode: stick to flow's last healthy path if available.
         if let Some(idx) = self.pinned_path(paths, wire_bytes, flow_id) {
             let est = estimate_arrival(&paths[idx], wire_bytes, is_interactive, now);
@@ -167,6 +174,8 @@ impl EedScheduler {
                 FlowAffinity {
                     last_path_id: paths[idx].path_id,
                     last_est_arrival: est,
+                    last_sent: now,
+                    other_path_sent: prev_aff.and_then(|a| a.other_path_sent),
                 },
             );
             return Some(ScheduleDecision {
@@ -174,16 +183,26 @@ impl EedScheduler {
                 path_idx: idx,
                 est_arrival_us_from_now: est.saturating_duration_since(now).as_micros() as u64,
                 switched_from_prev: false,
+                recent_multipath: recent(prev_aff.and_then(|a| a.other_path_sent)),
             });
         }
 
+        let eligible = |p: &PathStats| {
+            !is_reorder_eligible
+                || self.cfg.mode != SchedulingMode::PerPacket
+                || !paths.iter().any(|other| {
+                    other.path_id != p.path_id
+                        && is_path_usable(other, wire_bytes)
+                        && p.shares_weak_link(other)
+                        && link_rank(other, prev_aff, now) < link_rank(p, prev_aff, now)
+                })
+        };
         let (mut chosen_idx, mut chosen_arrival) =
-            self.best_path(paths, wire_bytes, is_interactive, now)?;
+            self.best_path(paths, wire_bytes, is_interactive, now, eligible)?;
 
         // Order protection for inner TCP (reorder-eligible):
         // If choosing a much faster path would jump ahead of this flow's already-in-flight packet
         // by more than reorder_budget, prefer the previous path if it is still Healthy and usable.
-        let prev_aff = self.flow_state.get(&flow_id).copied();
         if is_reorder_eligible
             && let Some(aff) = prev_aff
             && paths[chosen_idx].path_id != aff.last_path_id
@@ -191,6 +210,7 @@ impl EedScheduler {
             && let Some(prev_idx) = paths.iter().position(|p| {
                 p.path_id == aff.last_path_id
                     && p.state == PathState::Healthy
+                    && eligible(p)
                     && p.reserved_until.max(p.writable_at)
                         <= chosen_arrival + self.cfg.reorder_budget
                     && is_path_usable(p, wire_bytes)
@@ -216,11 +236,20 @@ impl EedScheduler {
             self.total_switches += 1;
         }
 
+        let other_path_sent = prev_aff.and_then(|a| {
+            if switched {
+                Some(a.last_sent)
+            } else {
+                a.other_path_sent
+            }
+        });
         self.flow_state.insert(
             flow_id,
             FlowAffinity {
                 last_path_id: chosen_id,
                 last_est_arrival: chosen_arrival,
+                last_sent: now,
+                other_path_sent,
             },
         );
         if self.flow_state.len() > 4096 {
@@ -233,8 +262,41 @@ impl EedScheduler {
             est_arrival_us_from_now: chosen_arrival.saturating_duration_since(now).as_micros()
                 as u64,
             switched_from_prev: switched,
+            recent_multipath: recent(other_path_sent),
         })
     }
+}
+
+fn link_rank(p: &PathStats, prev: Option<FlowAffinity>, now: Instant) -> (Duration, u64) {
+    let queue = p
+        .queue_until
+        .max(p.writable_at)
+        .saturating_duration_since(now);
+    let switch = if prev.is_some_and(|a| a.last_path_id != p.path_id) {
+        18_000.
+    } else {
+        0.
+    };
+    let risk = if p.consecutive_probe_failures > 0 {
+        80_000.
+    } else if p.state == PathState::Degraded {
+        20_000.
+    } else {
+        0.
+    };
+    let transport = match p.identity.transport {
+        crate::path::TransportKind::Tcp => {
+            let head_of_line_penalty = p.srtt_us.min(150_000.);
+            6_000. + head_of_line_penalty + (p.srtt_us - p.min_rtt_us).max(0.) * 0.25
+        }
+        crate::path::TransportKind::Quic => loss_cost(p.loss_rate),
+    };
+    let cost = p.srtt_us * 0.5 + p.rtt_var_us * 0.25 + transport + switch + risk;
+    (queue + Duration::from_micros(cost as u64), p.path_id)
+}
+
+fn loss_cost(loss: f64) -> f64 {
+    loss.min(0.1) * 16_000. + (loss - 0.1).max(0.) * 160_000.
 }
 
 #[inline]
@@ -271,7 +333,7 @@ pub fn estimate_arrival(
         0.0
     };
     let bulk_recovery = !is_interactive && p.consecutive_probe_failures == 0 && p.loss_rate < 0.15;
-    let loss_penalty_us = p.loss_rate * if bulk_recovery { 24_000.0 } else { 80_000.0 };
+    let loss_penalty_us = loss_cost(p.loss_rate);
     let degraded_penalty_us = if p.state == PathState::Degraded {
         if bulk_recovery { 4_000.0 } else { 25_000.0 }
     } else {

@@ -334,9 +334,9 @@ impl QuicTransport {
 
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
-    cfg.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
-    cfg.keep_alive_interval(Some(Duration::from_secs(3)));
-    cfg.initial_rtt(Duration::from_millis(5));
+    cfg.max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()));
+    cfg.keep_alive_interval(Some(Duration::from_secs(4)));
+    cfg.initial_rtt(Duration::from_millis(80));
     cfg.datagram_receive_buffer_size(Some(QUIC_DGRAM_BUF_BYTES));
     cfg.datagram_send_buffer_size(QUIC_DGRAM_BUF_BYTES);
     cfg.send_window(8 * 1024 * 1024);

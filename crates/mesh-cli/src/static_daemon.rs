@@ -197,7 +197,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                                             family: AddressFamily::from_addr(remote),
                                             local_addr: None,
                                             remote_addr: remote,
-                                            },
+                                        },
                                     )
                                     .await
                                 {
@@ -236,7 +236,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                                             family: AddressFamily::from_addr(remote),
                                             local_addr: None,
                                             remote_addr: remote,
-                                            },
+                                        },
                                     )
                                     .await
                                 {
@@ -255,13 +255,13 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
         });
     }
 
-    // Dial configured peers (smaller NodeId dials immediately; larger NodeId staggers 1.5s
+    // Dial configured peers (smaller NodeId dials immediately; larger NodeId staggers 750ms
     // to prevent simultaneous-dial race while still supporting asymmetric NAT)
     for peer in cfg.peers.clone() {
         let sess_opt = sessions.read().await.get(&peer.node_id).cloned();
         let Some(sess) = sess_opt else { continue };
         let stagger = if local_node_id > peer.node_id {
-            Duration::from_millis(1500)
+            Duration::from_millis(750)
         } else {
             Duration::ZERO
         };
@@ -272,37 +272,43 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             let peer_id = peer.node_id;
             let mtu = cfg.mtu;
             tokio::spawn(async move {
-                if !stagger.is_zero() {
-                    tokio::time::sleep(stagger).await;
-                }
-                for attempt in 1..=20 {
+                let mut retry = tokio::time::interval(Duration::from_millis(1500));
+                retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    retry.tick().await;
                     if s.has_active_path_to(q_addr, TransportKind::Quic).await {
-                        break;
+                        continue;
                     }
-                    match q.connect(q_addr, peer_id, mtu).await {
-                        Ok(conn) => {
-                            if let Err(e) = s
-                                .attach_quic_path(
-                                    conn,
-                                    PathIdentity {
-                                        transport: TransportKind::Quic,
-                                        family: AddressFamily::from_addr(q_addr),
-                                        local_addr: None,
-                                        remote_addr: q_addr,
-                                    },
-                                )
-                                .await
-                            {
-                                warn!(%peer_id, error = %e, "attach dialed QUIC failed");
-                            } else {
-                                break;
+                    if !stagger.is_zero() {
+                        tokio::time::sleep(stagger).await;
+                        if s.has_active_path_to(q_addr, TransportKind::Quic).await {
+                            continue;
+                        }
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+                        match q.connect(q_addr, peer_id, mtu).await {
+                            Ok(conn) => {
+                                if let Err(e) = s
+                                    .attach_quic_path(
+                                        conn,
+                                        PathIdentity {
+                                            transport: TransportKind::Quic,
+                                            family: AddressFamily::from_addr(q_addr),
+                                            local_addr: None,
+                                            remote_addr: q_addr,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    warn!(%peer_id, error = %e, "attach dialed QUIC failed");
+                                }
+                            }
+                            Err(e) => {
+                                debug!(%peer_id, error = %e, "QUIC dial retry");
                             }
                         }
-                        Err(e) => {
-                            debug!(%peer_id, attempt, error = %e, "QUIC dial retry");
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                    }
+                    })
+                    .await;
                 }
             });
         }
@@ -313,37 +319,43 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             let peer_id = peer.node_id;
             let mtu = cfg.mtu;
             tokio::spawn(async move {
-                if !stagger.is_zero() {
-                    tokio::time::sleep(stagger).await;
-                }
-                for attempt in 1..=20 {
+                let mut retry = tokio::time::interval(Duration::from_millis(1500));
+                retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    retry.tick().await;
                     if s.has_active_path_to(t_addr, TransportKind::Tcp).await {
-                        break;
+                        continue;
                     }
-                    match connect_tcp_peer(t_addr, peer_id, tls.clone(), mtu).await {
-                        Ok(conn) => {
-                            if let Err(e) = s
-                                .attach_tcp_path(
-                                    conn,
-                                    PathIdentity {
-                                        transport: TransportKind::Tcp,
-                                        family: AddressFamily::from_addr(t_addr),
-                                        local_addr: None,
-                                        remote_addr: t_addr,
-                                    },
-                                )
-                                .await
-                            {
-                                warn!(%peer_id, error = %e, "attach dialed TCP failed");
-                            } else {
-                                break;
+                    if !stagger.is_zero() {
+                        tokio::time::sleep(stagger).await;
+                        if s.has_active_path_to(t_addr, TransportKind::Tcp).await {
+                            continue;
+                        }
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+                        match connect_tcp_peer(t_addr, peer_id, tls.clone(), mtu).await {
+                            Ok(conn) => {
+                                if let Err(e) = s
+                                    .attach_tcp_path(
+                                        conn,
+                                        PathIdentity {
+                                            transport: TransportKind::Tcp,
+                                            family: AddressFamily::from_addr(t_addr),
+                                            local_addr: None,
+                                            remote_addr: t_addr,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    warn!(%peer_id, error = %e, "attach dialed TCP failed");
+                                }
+                            }
+                            Err(e) => {
+                                debug!(%peer_id, error = %e, "TCP dial retry");
                             }
                         }
-                        Err(e) => {
-                            debug!(%peer_id, attempt, error = %e, "TCP dial retry");
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                    }
+                    })
+                    .await;
                 }
             });
         }

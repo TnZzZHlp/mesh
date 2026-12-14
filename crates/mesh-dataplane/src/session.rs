@@ -20,8 +20,9 @@ use tracing::{debug, info, warn};
 use crate::path::{PathDiagnostic, PathIdentity, PathState, PathStats, TransportKind};
 use crate::reorder::ReorderBuffer;
 mod probe;
-pub use probe::PathProbeResult;
+mod protection;
 use crate::scheduler::{EedScheduler, SchedulerConfig, SchedulingMode};
+pub use probe::PathProbeResult;
 
 /// Sender handle for an attached transport path (QUIC or TCP).
 #[derive(Clone)]
@@ -72,9 +73,15 @@ const DOWN_PATH_RETENTION: Duration = Duration::from_secs(60);
 /// Cap retained Down paths per peer so rapid flapping or NAT port churn cannot bloat session state.
 const MAX_RETAINED_DOWN_PATHS: usize = 4;
 
+enum Prepared {
+    Ip(DataHeader, BytesMut, bool),
+    Raw(Bytes, bool),
+}
+
 /// TX-side hot-path state: contiguous `path_stats` slice and reusable `tx_slab` enable
 /// zero-allocation per-packet framing and EED scheduling.
 struct TxState {
+    tails: protection::Tails,
     queue_sample: Option<(Instant, u8)>,
     peer_boot_epoch: Option<u64>,
     inner_mtu: u16,
@@ -238,6 +245,7 @@ pub struct PeerSession {
     probe_interval: watch::Sender<Duration>,
     paths_closed: watch::Sender<()>,
     next_path_id: AtomicU64,
+    recent_packets: [AtomicU64; 1024],
     peer_capabilities: std::sync::atomic::AtomicU32,
     probe_waiters: Arc<probe::Waiters>,
     tx: Arc<StdMutex<TxState>>,
@@ -294,9 +302,11 @@ impl PeerSession {
             paths_closed: watch::Sender::new(()),
             peer_node_id,
             next_path_id: AtomicU64::new(1),
+            recent_packets: [const { AtomicU64::new(0) }; 1024],
             peer_capabilities: Default::default(),
             probe_waiters: Default::default(),
             tx: Arc::new(StdMutex::new(TxState {
+                tails: Default::default(),
                 queue_sample: None,
                 peer_boot_epoch: None,
                 inner_mtu,
@@ -549,7 +559,7 @@ impl PeerSession {
         st: &mut TxState,
         ip_pkt: &[u8],
         parsed: &ParsedIpv4,
-    ) -> Result<(Bytes, u32, bool, bool), TransportError> {
+    ) -> Result<Prepared, TransportError> {
         let inner_mtu = st.inner_mtu;
 
         let (flow_id, flow_seq, flags) = if parsed.is_fragment || parsed.flow_key.is_none() {
@@ -583,9 +593,6 @@ impl PeerSession {
             if parsed.is_interactive_hint {
                 f |= FLAG_INTERACTIVE;
             }
-            if parsed.proto == IPPROTO_TCP {
-                f |= FLAG_REORDER_ELIGIBLE;
-            }
             (fid, fseq, f)
         };
 
@@ -604,17 +611,12 @@ impl PeerSession {
         if st.tx_slab.capacity() < wire_bytes {
             st.tx_slab = BytesMut::with_capacity(256 * 1024);
         }
-        let mut hdr_bytes = [0u8; DATA_HEADER_LEN];
-        hdr.encode(&mut hdr_bytes);
-        st.tx_slab.put_slice(&hdr_bytes);
+        st.tx_slab.put_bytes(0, DATA_HEADER_LEN);
         st.tx_slab.put_slice(ip_pkt);
-        let frame = st.tx_slab.split().freeze();
-
-        Ok((
-            frame,
-            flow_id,
-            hdr.is_interactive(),
-            hdr.is_reorder_eligible(),
+        Ok(Prepared::Ip(
+            hdr,
+            st.tx_slab.split(),
+            flow_id != 0 && parsed.proto == IPPROTO_TCP,
         ))
     }
 
@@ -622,6 +624,7 @@ impl PeerSession {
         let mut sent = 0;
         for chunk in packets.chunks(128) {
             let mut groups: Vec<(u64, PathSender, Vec<Bytes>)> = Vec::new();
+            let mut copies = Vec::new();
             let now = Instant::now();
             {
                 let mut st = self.tx.lock().unwrap();
@@ -632,15 +635,17 @@ impl PeerSession {
                         0
                     };
                     if let Ok(frame) = Self::prepare_ip(&mut st, pkt, parsed)
-                        && let Ok((id, sender, frame)) = Self::schedule(&mut st, frame, now, size)
+                        && let Ok((id, sender, frame, duplicate)) =
+                            Self::schedule(&mut st, frame, now, size)
                     {
-                        if let Some((_, _, frames)) = groups.iter_mut().find(|g| g.0 == id) {
-                            frames.push(frame);
-                        } else {
-                            let mut frames = Vec::with_capacity(chunk.len());
-                            frames.push(frame);
-                            groups.push((id, sender.clone(), frames));
+                        let idx = groups.iter().position(|g| g.0 == id).unwrap_or_else(|| {
+                            groups.push((id, sender.clone(), Vec::with_capacity(chunk.len())));
+                            groups.len() - 1
+                        });
+                        if let Some(backup) = duplicate {
+                            copies.push((backup.clone(), frame.clone()));
                         }
+                        groups[idx].2.push(frame);
                     }
                 }
             }
@@ -676,6 +681,9 @@ impl PeerSession {
                 if let Some(err) = failure {
                     Self::record_failure(&mut self.tx.lock().unwrap(), id, &err, now);
                 }
+            }
+            for (backup, frame) in copies {
+                let _ = backup.send_data(frame);
             }
         }
         sent
@@ -725,23 +733,27 @@ impl PeerSession {
         frame: Bytes,
         is_interactive: bool,
     ) -> Result<u64, TransportError> {
-        self.send_scheduled(|_| Ok((frame, 0, is_interactive, false)))
+        self.send_scheduled(|_| Ok(Prepared::Raw(frame, is_interactive)))
     }
 
     fn send_scheduled(
         &self,
-        prepare: impl FnOnce(&mut TxState) -> Result<(Bytes, u32, bool, bool), TransportError>,
+        prepare: impl FnOnce(&mut TxState) -> Result<Prepared, TransportError>,
     ) -> Result<u64, TransportError> {
         let now = Instant::now();
-        let (id, sender, frame) = {
+        let (id, sender, frame, duplicate) = {
             let mut st = self.tx.lock().unwrap();
             let frame = prepare(&mut st)?;
-            let (id, sender, frame) = Self::schedule(&mut st, frame, now, 1)?;
-            (id, sender.clone(), frame)
+            let (id, sender, frame, duplicate) = Self::schedule(&mut st, frame, now, 1)?;
+            (id, sender.clone(), frame, duplicate.cloned())
         };
+        let copy = duplicate.map(|backup| (backup, frame.clone()));
         sender.send_data(frame).inspect_err(|err| {
             Self::record_failure(&mut self.tx.lock().unwrap(), id, err, now);
         })?;
+        if let Some((backup, copy)) = copy {
+            let _ = backup.send_data(copy);
+        }
         Ok(id)
     }
 
@@ -757,11 +769,14 @@ impl PeerSession {
 
     fn schedule(
         st: &mut TxState,
-        (frame, flow_id, interactive, reorder): (Bytes, u32, bool, bool),
+        prepared: Prepared,
         now: Instant,
         batch_size: u8,
-    ) -> Result<(u64, &PathSender, Bytes), TransportError> {
-        let wire_bytes = frame.len();
+    ) -> Result<(u64, &PathSender, Bytes, Option<&PathSender>), TransportError> {
+        let (wire_bytes, flow_id, interactive, reorder) = match &prepared {
+            Prepared::Ip(hdr, frame, tcp) => (frame.len(), hdr.flow_id, hdr.is_interactive(), *tcp),
+            Prepared::Raw(frame, interactive) => (frame.len(), 0, *interactive, false),
+        };
         // Reflect actual transport queue depth into `reserved_until` / `writable_at` before scheduling
         let sample_queues = match &mut st.queue_sample {
             _ if batch_size == 0 => false,
@@ -798,7 +813,6 @@ impl PeerSession {
         let TxState {
             ref mut scheduler,
             ref mut path_stats,
-            ref path_senders,
             ..
         } = *st;
 
@@ -808,8 +822,29 @@ impl PeerSession {
             return Err(TransportError::Closed("no healthy path available".into()));
         };
 
-        let sender = &path_senders[decision.path_idx].sender;
-        Ok((decision.path_id, sender, frame))
+        let frame = match prepared {
+            Prepared::Ip(mut hdr, mut frame, tcp) => {
+                if tcp && decision.recent_multipath {
+                    hdr.flags |= FLAG_REORDER_ELIGIBLE;
+                }
+                hdr.encode((&mut frame[..DATA_HEADER_LEN]).try_into().unwrap());
+                frame.freeze()
+            }
+            Prepared::Raw(frame, _) => frame,
+        };
+        let duplicate = st.tails.protect(
+            &path_stats[decision.path_idx],
+            flow_id,
+            &frame,
+            interactive,
+            now,
+        );
+        let sender = &st.path_senders[decision.path_idx].sender;
+        let backup = duplicate.then(|| {
+            st.protection_path(Some(decision.path_idx), wire_bytes, now)
+                .unwrap_or(sender)
+        });
+        Ok((decision.path_id, sender, frame, backup))
     }
 
     pub async fn diagnostics(&self) -> Vec<PathDiagnostic> {
@@ -881,6 +916,10 @@ impl PeerSession {
             q.close("path down");
         }
         self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
+    }
+
+    pub fn probe_now(&self) {
+        self.probe_interval.send_modify(|_| {});
     }
 
     pub fn set_probe_interval(&self, interval: Duration) {
@@ -992,6 +1031,10 @@ impl PeerSession {
             Some(existing) if existing != hello.boot_epoch => {
                 info!(%tls_peer_id, old_epoch = existing, new_epoch = hello.boot_epoch, "peer boot epoch changed, resetting session state");
                 st.peer_boot_epoch = Some(hello.boot_epoch);
+                st.tails = Default::default();
+                for seq in &self.recent_packets {
+                    seq.store(0, Ordering::Relaxed);
+                }
                 st.path_stats.clear();
                 st.path_senders.clear();
                 *self.rx.lock().unwrap() = ReorderBuffer::default();
@@ -1115,6 +1158,7 @@ impl PeerSession {
             let mut tick_count: u64 = 0;
             let mut probe_seq: u64 = 1;
             let mut previous_quic = None;
+            let mut last_recovery_probe = Instant::now();
             let mut last_rx_bytes: u64 = 0;
             let mut last_rx_pkts: u64 = 0;
             let mut last_report_time = Instant::now();
@@ -1134,7 +1178,7 @@ impl PeerSession {
                 let now = Instant::now();
                 let do_probe = tick_count % 5 == 1;
 
-                let (sender, report_opt, is_down) = {
+                let (sender, report_opt, is_down, recovery_probe) = {
                     let mut st = sess.tx.lock().unwrap();
                     let Some(idx) = st.path_stats.iter().position(|p| p.path_id == path_id) else {
                         break;
@@ -1148,27 +1192,27 @@ impl PeerSession {
                             st.path_stats[idx].observe_quic(prev, sample);
                         }
                     }
+                    let rx_b = st.path_senders[idx].rx.bytes.load(Ordering::Relaxed);
+                    let rx_p = st.path_senders[idx].rx.packets.load(Ordering::Relaxed);
+                    let path = &mut st.path_stats[idx];
                     if do_probe {
                         let mut probes_map = sess.probes.lock().unwrap();
                         let entry = probes_map.entry(path_id).or_default();
-                        let stale: Vec<u64> = entry
-                            .iter()
-                            .filter(|(_, ts)| {
-                                now.saturating_duration_since(**ts) > Duration::from_secs(2)
-                            })
-                            .map(|(&id, _)| id)
-                            .collect();
-                        for id in stale {
-                            entry.remove(&id);
-                            st.path_stats[idx].record_probe_failure_at(now);
+                        let timeout = path.probe_timeout();
+                        let mut missed = false;
+                        entry.retain(|_, sent| {
+                            let expired = now.saturating_duration_since(*sent) >= timeout;
+                            missed |= expired && *sent > path.last_rx_at;
+                            !expired
+                        });
+                        if missed {
+                            path.record_probe_failure_at(now);
                         }
-                        if st.path_stats[idx].state != PathState::Down {
+                        if path.state != PathState::Down {
                             entry.insert(probe_seq, now);
                         }
                     }
-                    let down = st.path_stats[idx].state == PathState::Down;
-                    let rx_b = st.path_senders[idx].rx.bytes.load(Ordering::Relaxed);
-                    let rx_p = st.path_senders[idx].rx.packets.load(Ordering::Relaxed);
+                    let down = path.state == PathState::Down;
                     let delta_bytes = rx_b.saturating_sub(last_rx_bytes);
                     let delta_pkts = rx_p.saturating_sub(last_rx_pkts);
                     last_rx_bytes = rx_b;
@@ -1187,12 +1231,25 @@ impl PeerSession {
                     } else {
                         None
                     };
-                    (st.path_senders[idx].sender.clone(), report, down)
+                    let sender = &st.path_senders[idx].sender;
+                    let recovery_probe = if now.saturating_duration_since(last_recovery_probe)
+                        >= Duration::from_millis(150)
+                        && !sender.is_congested()
+                    {
+                        st.tails.recovery_probe(&st.path_stats[idx], now)
+                    } else {
+                        None
+                    };
+                    (sender.clone(), report, down, recovery_probe)
                 };
 
                 if is_down {
                     sess.mark_path_down(path_id).await;
                     break;
+                }
+                if let Some(frame) = recovery_probe {
+                    last_recovery_probe = now;
+                    let _ = sender.send_data(frame);
                 }
                 if do_probe {
                     let ping = ControlMessage::ProbePing(ProbePing {
@@ -1245,6 +1302,14 @@ impl PeerSession {
                         continue;
                     }
                 };
+                if (hdr.is_interactive() && payload.len() <= 160 || !hdr.is_reorder_eligible())
+                    && hdr.packet_seq != 0
+                    && self.recent_packets[hdr.packet_seq as usize % self.recent_packets.len()]
+                        .swap(hdr.packet_seq, Ordering::Relaxed)
+                        == hdr.packet_seq
+                {
+                    continue;
+                }
                 let start = mesh_protocol::DATA_HEADER_LEN;
                 let key = hdr
                     .is_reorder_eligible()
@@ -1256,6 +1321,9 @@ impl PeerSession {
             }
             bytes += len;
             packets += 1;
+        }
+        if packets > 0 {
+            self.record_inbound(path_id, Instant::now(), None);
         }
         rx.record(bytes, packets);
         {
@@ -1292,7 +1360,22 @@ impl PeerSession {
         }
     }
 
+    fn record_inbound(&self, path_id: u64, now: Instant, rtt: Option<Duration>) {
+        let replay = self.tx.lock().unwrap().receive(path_id, now, rtt);
+        if let Some((sender, frames)) = replay {
+            for frame in frames {
+                let _ = sender.send_data(frame);
+            }
+        }
+    }
+
     async fn handle_control_msg(&self, path_id: u64, msg: ControlMessage) {
+        if !matches!(
+            msg,
+            ControlMessage::ProbePong(_) | ControlMessage::GoAway { .. }
+        ) {
+            self.record_inbound(path_id, Instant::now(), None);
+        }
         match msg {
             ControlMessage::ProbePing(ping) => {
                 let sender = {
@@ -1320,16 +1403,10 @@ impl PeerSession {
                     let mut pm = self.probes.lock().unwrap();
                     pm.get_mut(&path_id).and_then(|m| m.remove(&pong.probe_id))
                 };
-                if let Some(sent_at) = sent_at {
-                    let rtt = now.saturating_duration_since(sent_at);
-                    let mut st = self.tx.lock().unwrap();
-                    if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == path_id) {
-                        p.record_probe_rtt(rtt, now);
-                    }
-                    drop(st);
-                    if let Some((_, tx)) = waiter {
-                        let _ = tx.send(rtt);
-                    }
+                let rtt = sent_at.map(|sent| now.saturating_duration_since(sent));
+                self.record_inbound(path_id, now, rtt);
+                if let (Some(rtt), Some((_, tx))) = (rtt, waiter) {
+                    let _ = tx.send(rtt);
                 }
             }
             ControlMessage::DeliveryReport(rep) => {
@@ -1344,17 +1421,22 @@ impl PeerSession {
                         now,
                     );
                 }
-                let active = st
-                    .path_stats
-                    .iter()
-                    .filter(|p| p.state != PathState::Down);
-                let jitter_us = if active.clone().nth(1).is_some() {
-                    active
+                let active = st.path_stats.iter().filter(|p| p.state != PathState::Down);
+                let jitter_us = match (active.clone().next(), active.clone().nth(1)) {
+                    (Some(first), Some(_))
+                        if active.clone().skip(1).all(|p| first.shares_weak_link(p)) =>
+                    {
+                        active
+                            .filter(|p| p.identity.transport == TransportKind::Quic)
+                            .map(|p| p.rtt_var_us as u64)
+                            .max()
+                            .unwrap_or(0)
+                    }
+                    (_, Some(_)) => active
                         .map(|p| (p.srtt_us - p.min_rtt_us + 4.0 * p.rtt_var_us) as u64)
                         .max()
-                        .unwrap_or(0)
-                } else {
-                    0
+                        .unwrap_or(0),
+                    _ => 0,
                 };
                 drop(st);
                 self.rx
@@ -1415,7 +1497,12 @@ async fn topology_excludes_unsampled_and_down_paths_and_prefers_healthy() {
     let mut measured = p.clone();
     measured.record_backpressure(Duration::from_millis(1), now);
     set(vec![p.clone(), measured]);
-    assert!(peer.best_direct_link_metric().await.unwrap().bandwidth_measured);
+    assert!(
+        peer.best_direct_link_metric()
+            .await
+            .unwrap()
+            .bandwidth_measured
+    );
     let mut healthy = p.clone();
     healthy.record_probe_rtt(Duration::from_millis(1000), now);
     p.state = PathState::Degraded;

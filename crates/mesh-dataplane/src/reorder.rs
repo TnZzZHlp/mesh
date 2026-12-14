@@ -24,7 +24,7 @@ pub struct ReorderBuffer {
     max_session_bytes: usize,
     current_bytes: usize,
     flows: PacketMap<u32, FlowBuffer>,
-    pub late_drops: u64,
+    pub late_deliveries: u64,
     pub gap_skips: u64,
 }
 
@@ -46,7 +46,7 @@ impl ReorderBuffer {
             max_session_bytes,
             current_bytes: 0,
             flows: PacketMap::default(),
-            late_drops: 0,
+            late_deliveries: 0,
             gap_skips: 0,
         }
     }
@@ -80,8 +80,8 @@ impl ReorderBuffer {
         entry.last_active = now;
 
         if flow_seq < entry.next_seq {
-            // Very late packet after gap was already skipped: drop & count.
-            self.late_drops += 1;
+            self.late_deliveries += 1;
+            ready.push(payload);
             return;
         }
 
@@ -100,14 +100,14 @@ impl ReorderBuffer {
         }
 
         // Out-of-order future packet: buffer if within global memory cap.
+        if entry.buffered.contains_key(&flow_seq) {
+            return;
+        }
         if self.current_bytes + payload.len() <= self.max_session_bytes {
             let len = payload.len();
-            if let Some((old, _)) = entry
+            entry
                 .buffered
-                .insert(flow_seq, (payload, now.unwrap_or_else(Instant::now)))
-            {
-                self.current_bytes = self.current_bytes.saturating_sub(old.len());
-            }
+                .insert(flow_seq, (payload, now.unwrap_or_else(Instant::now)));
             self.current_bytes += len;
         } else {
             // Session memory cap hit: deliver immediately rather than allocating unbounded memory.
@@ -131,7 +131,7 @@ impl ReorderBuffer {
 
     /// Flush any flows whose oldest buffered packet has exceeded `max_hold`.
     pub(crate) fn set_path_jitter(&mut self, jitter: Duration) {
-        self.max_hold = DEFAULT_REORDER_MAX_HOLD + jitter.min(Duration::from_millis(30));
+        self.max_hold = DEFAULT_REORDER_MAX_HOLD + jitter.min(Duration::from_millis(60));
     }
 
     pub fn flush_expired(&mut self, now: Instant) -> Vec<Bytes> {
@@ -154,7 +154,7 @@ impl ReorderBuffer {
             }
             if fb.buffered.is_empty()
                 && now.saturating_duration_since(*fb.last_active.get_or_insert(now))
-                    > Duration::from_secs(60)
+                    > Duration::from_millis(250)
             {
                 stale_flows.push(flow_id);
             }

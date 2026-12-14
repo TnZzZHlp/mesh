@@ -7,6 +7,8 @@ import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import uniffi.mesh_android_ffi.MeshAndroidHandle
 
@@ -20,10 +22,25 @@ internal class SystemMonitor(
     private var listening = false
     private var registered = false
 
+    private val handler = Handler(Looper.getMainLooper())
+    private var lastNetwork: Pair<Network?, List<String>>? = null
+    private val refresh = Runnable { enqueue { if (listening) updateNetwork() } }
+
+    private fun scheduleRefresh() {
+        if (!listening) return
+        handler.removeCallbacks(refresh)
+        handler.postDelayed(refresh, 350L)
+    }
+
     private fun updateNetwork() {
-        val properties = connectivity.activeNetwork?.let(connectivity::getLinkProperties)
-        handle.updateLinkAddresses(linkIps(properties?.linkAddresses.orEmpty().map { it.address }))
-        handle.notifyNetworkChange()
+        val network = connectivity.activeNetwork
+        val properties = network?.let(connectivity::getLinkProperties)
+        val ips = linkIps(properties?.linkAddresses.orEmpty().map { it.address }).distinct().sorted()
+        val current = network to ips
+        if (current == lastNetwork) return
+        handle.updateLinkAddresses(ips)
+        if (lastNetwork != null) handle.notifyNetworkChange()
+        lastNetwork = current
     }
 
     var idle = false
@@ -35,9 +52,9 @@ internal class SystemMonitor(
     }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = enqueue(::updateNetwork)
-        override fun onLost(network: Network) = enqueue(::updateNetwork)
-        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = enqueue(::updateNetwork)
+        override fun onAvailable(network: Network) = enqueue(::scheduleRefresh)
+        override fun onLost(network: Network) = enqueue(::scheduleRefresh)
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = enqueue(::scheduleRefresh)
     }
 
     private val receiver = object : BroadcastReceiver() {
@@ -58,9 +75,11 @@ internal class SystemMonitor(
     }
 
     override fun close() {
+        handler.removeCallbacks(refresh)
         try {
             if (listening) connectivity.unregisterNetworkCallback(callback)
         } finally {
+            listening = false
             if (registered) context.unregisterReceiver(receiver)
         }
     }

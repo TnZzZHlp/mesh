@@ -1,10 +1,10 @@
 use crate::forwarding::Sessions;
 use crate::path_filter::PathFilter;
-use mesh_control::ControlClient;
 use mesh_dataplane::{AddressFamily, PathIdentity, TransportKind};
-use mesh_protocol::{CandidateTransport, NodeId};
+use mesh_protocol::{CandidateTransport, EndpointCandidate, NodeId};
 use mesh_transport::{QuicTransport, TcpPeerListener, connect_tcp_peer_from};
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -28,7 +28,9 @@ pub(crate) async fn accept(
                 Ok(conn) => {
                     let peer_id = conn.peer_node_id();
                     let remote = conn.remote_addr();
-                    if !filter.allows(remote.ip()) || conn.local_ip().is_some_and(|ip| !filter.allows(ip)) {
+                    if !filter.allows(remote.ip())
+                        || conn.local_ip().is_some_and(|ip| !filter.allows(ip))
+                    {
                         continue;
                     }
                     if let Some(sess) = sessions_q.read().await.get(&peer_id).cloned() {
@@ -96,67 +98,101 @@ pub(crate) async fn accept(
     }
 }
 
+pub(crate) type Endpoints = HashMap<NodeId, Vec<EndpointCandidate>>;
+pub(crate) enum DialReason {
+    Retry,
+    Refresh,
+    NetworkChange,
+}
+
+type DialKey = (NodeId, Option<IpAddr>, SocketAddr, TransportKind);
+
+#[derive(Default)]
+pub(crate) struct Dials {
+    tasks: JoinSet<()>,
+    active: HashMap<DialKey, tokio::task::AbortHandle>,
+}
+
 pub(crate) struct Discovery<'a> {
     pub filter: PathFilter<'a>,
     pub sessions: &'a Sessions,
     pub local_node_id: NodeId,
     pub inner_mtu: u16,
-    pub client: &'a ControlClient,
-    pub uuid: &'a str,
     pub tls: &'a Arc<rustls::ClientConfig>,
     pub server_tls: &'a Arc<rustls::ServerConfig>,
 }
 impl Discovery<'_> {
     pub async fn direct(
         &self,
-        pending: &mut JoinSet<()>,
+        pending: &mut Dials,
+        endpoints: &Endpoints,
+        reason: DialReason,
         quic: &Arc<QuicTransport>,
         local_phys_ips: &[IpAddr],
     ) {
         let local_node_id = self.local_node_id;
         let inner_mtu = self.inner_mtu;
-        if let Ok(all_cands) = self.client.get_endpoints(self.uuid).await {
-            for (peer_id, cands) in all_cands {
-                if peer_id == local_node_id {
-                    continue;
-                }
-                let Some(sess) = self.sessions.read().await.get(&peer_id).cloned() else {
-                    continue;
+        while pending.tasks.try_join_next().is_some() {}
+        pending.active.retain(|_, task| !task.is_finished());
+        for (&peer_id, cands) in endpoints {
+            if peer_id == local_node_id {
+                continue;
+            }
+            let Some(sess) = self.sessions.read().await.get(&peer_id).cloned() else {
+                continue;
+            };
+            let active = sess.active_path_count().await;
+            if active >= 6 || (active > 0 && matches!(reason, DialReason::Retry)) {
+                continue;
+            }
+            for cand in cands {
+                let kind = match cand.transport {
+                    CandidateTransport::Quic => TransportKind::Quic,
+                    CandidateTransport::Tcp => TransportKind::Tcp,
                 };
-                if sess.active_path_count().await >= 6 {
-                    continue;
+                let mut matching_locals = self.filter.sources(local_phys_ips, cand.addr.ip());
+                if matches!(reason, DialReason::NetworkChange)
+                    && matching_locals == [None]
+                    && sess
+                        .has_active_path_matching(None, cand.addr.ip(), kind)
+                        .await
+                {
+                    matching_locals = local_phys_ips
+                        .iter()
+                        .copied()
+                        .filter(|ip| ip.is_ipv4() == cand.addr.is_ipv4() && self.filter.allows(*ip))
+                        .map(Some)
+                        .collect();
                 }
-                for cand in cands {
-                    let kind = match cand.transport {
-                        CandidateTransport::Quic => TransportKind::Quic,
-                        CandidateTransport::Tcp => TransportKind::Tcp,
+                for local_ip in matching_locals {
+                    if sess
+                        .has_active_path_matching(local_ip, cand.addr.ip(), kind)
+                        .await
+                    {
+                        continue;
+                    }
+                    let addr = cand.addr;
+                    let key = (peer_id, local_ip, addr, kind);
+                    if pending.active.contains_key(&key) {
+                        continue;
+                    }
+                    let s = sess.clone();
+                    let q = quic.clone();
+                    let tls = self.tls.clone();
+                    let srv_tls = self.server_tls.clone();
+                    let stagger = if local_node_id > peer_id {
+                        Duration::from_millis(1200)
+                    } else {
+                        Duration::ZERO
                     };
-                    let matching_locals = self.filter.sources(local_phys_ips, cand.addr.ip());
-                    for local_ip in matching_locals {
-                        if sess
-                            .has_active_path_matching(local_ip, cand.addr.ip(), kind)
-                            .await
-                        {
-                            continue;
-                        }
-                        let s = sess.clone();
-                        let q = quic.clone();
-                        let tls = self.tls.clone();
-                        let srv_tls = self.server_tls.clone();
-                        let stagger = if local_node_id > peer_id {
-                            Duration::from_millis(1200)
-                        } else {
-                            Duration::ZERO
-                        };
-                        pending.spawn(async move {
-                            if !stagger.is_zero() {
-                                tokio::time::sleep(stagger).await;
-                                if s.has_active_path_matching(local_ip, cand.addr.ip(), kind)
-                                    .await
-                                {
-                                    return;
-                                }
+                    let task = pending.tasks.spawn(async move {
+                        if !stagger.is_zero() {
+                            tokio::time::sleep(stagger).await;
+                            if s.has_active_path_matching(local_ip, addr.ip(), kind).await {
+                                return;
                             }
+                        }
+                        let _ = tokio::time::timeout(Duration::from_secs(6), async {
                             match kind {
                                 TransportKind::Quic => {
                                     let conn_res = if let Some(lip) = local_ip {
@@ -166,13 +202,11 @@ impl Discovery<'_> {
                                             srv_tls,
                                             tls,
                                         ) {
-                                            Ok(ep) => {
-                                                ep.connect(cand.addr, peer_id, inner_mtu).await
-                                            }
+                                            Ok(ep) => ep.connect(addr, peer_id, inner_mtu).await,
                                             Err(e) => Err(e),
                                         }
                                     } else {
-                                        q.connect(cand.addr, peer_id, inner_mtu).await
+                                        q.connect(addr, peer_id, inner_mtu).await
                                     };
                                     if let Ok(conn) = conn_res {
                                         let _ = s
@@ -180,10 +214,10 @@ impl Discovery<'_> {
                                                 conn,
                                                 PathIdentity {
                                                     transport: TransportKind::Quic,
-                                                    family: AddressFamily::from_addr(cand.addr),
+                                                    family: AddressFamily::from_addr(addr),
                                                     local_addr: local_ip
                                                         .map(|ip| SocketAddr::new(ip, 0)),
-                                                    remote_addr: cand.addr,
+                                                    remote_addr: addr,
                                                 },
                                             )
                                             .await;
@@ -191,7 +225,7 @@ impl Discovery<'_> {
                                 }
                                 TransportKind::Tcp => {
                                     if let Ok(conn) = connect_tcp_peer_from(
-                                        local_ip, cand.addr, peer_id, tls, inner_mtu,
+                                        local_ip, addr, peer_id, tls, inner_mtu,
                                     )
                                     .await
                                     {
@@ -200,18 +234,20 @@ impl Discovery<'_> {
                                                 conn,
                                                 PathIdentity {
                                                     transport: TransportKind::Tcp,
-                                                    family: AddressFamily::from_addr(cand.addr),
+                                                    family: AddressFamily::from_addr(addr),
                                                     local_addr: local_ip
                                                         .map(|ip| SocketAddr::new(ip, 0)),
-                                                    remote_addr: cand.addr,
+                                                    remote_addr: addr,
                                                 },
                                             )
                                             .await;
                                     }
                                 }
                             }
-                        });
-                    }
+                        })
+                        .await;
+                    });
+                    pending.active.insert(key, task);
                 }
             }
         }
