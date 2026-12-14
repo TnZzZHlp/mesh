@@ -6,9 +6,30 @@ use std::time::{Duration, Instant};
 const SILENCE: Duration = Duration::from_millis(1200);
 const TTL: Duration = Duration::from_secs(30);
 const MAX_FLOWS: usize = 64;
+const HISTORY_FRAMES: usize = 64;
+const RECOVERY_FRAMES: usize = 16;
 
 #[derive(Default)]
-pub(super) struct Tails(VecDeque<(u32, VecDeque<(Instant, u64, Bytes)>)>);
+pub(super) struct Tails {
+    pending: VecDeque<(u32, VecDeque<(Instant, u64, Bytes)>)>,
+    history: VecDeque<(Instant, u64, u32, Bytes)>,
+}
+
+fn segment(frame: &[u8]) -> Option<(u32, u32)> {
+    let ip = frame.get(mesh_protocol::DATA_HEADER_LEN..)?;
+    if ip.get(9) != Some(&mesh_protocol::IPPROTO_TCP) {
+        return None;
+    }
+    let ihl = usize::from(ip[0] & 15) * 4;
+    let tcp = ip.get(ihl..)?;
+    let header = usize::from(*tcp.get(12)? >> 4) * 4;
+    if ihl < 20 || header < 20 || ip[6] & 0x3f != 0 || ip[7] != 0 {
+        return None;
+    }
+    let len = tcp.len().checked_sub(header)?;
+    let seq = u32::from_be_bytes(tcp.get(4..8)?.try_into().ok()?);
+    (len > 0).then_some((seq, seq.wrapping_add(len as u32)))
+}
 
 fn pure_ack(ip: &[u8]) -> bool {
     if ip.len() < 40 || ip[9] != mesh_protocol::IPPROTO_TCP {
@@ -35,58 +56,96 @@ impl Tails {
         {
             return false;
         }
-        if path.state == PathState::Degraded
-            || now.saturating_duration_since(path.last_rx_at) >= SILENCE
+        if frame
+            .get(mesh_protocol::DATA_HEADER_LEN..)
+            .is_some_and(pure_ack)
         {
+            return false;
+        }
+        let silent = now.saturating_duration_since(path.last_rx_at) >= SILENCE;
+        if path.shared_underlay && flow != 0 && !silent && segment(frame).is_some() {
+            if self.history.len() == HISTORY_FRAMES {
+                self.history.pop_front();
+            }
+            self.history
+                .push_back((now, path.path_id, flow, Bytes::copy_from_slice(frame)));
+        }
+        if path.state == PathState::Degraded || silent {
             let mut tail = self
-                .0
+                .pending
                 .iter()
                 .position(|(id, _)| *id == flow)
-                .and_then(|i| self.0.remove(i))
+                .and_then(|i| self.pending.remove(i))
                 .map(|(_, frames)| frames)
                 .unwrap_or_else(|| VecDeque::with_capacity(2));
+            if let Some((seq, _)) = segment(frame) {
+                tail.retain(|(_, _, old)| segment(old).is_none_or(|(s, _)| s != seq));
+            }
             if tail.len() == 2 {
                 tail.pop_front();
             }
             tail.push_back((now, path.path_id, Bytes::copy_from_slice(frame)));
-            if self.0.len() == MAX_FLOWS {
-                self.0.pop_front();
+            if self.pending.len() == MAX_FLOWS {
+                self.pending.pop_front();
             }
-            self.0.push_back((flow, tail));
+            self.pending.push_back((flow, tail));
         }
-        interactive
-            && frame.len() <= mesh_protocol::DATA_HEADER_LEN + 160
-            && path.loss_rate >= 0.02
-            && !frame
-                .get(mesh_protocol::DATA_HEADER_LEN..)
-                .is_some_and(pure_ack)
+        interactive && frame.len() <= mesh_protocol::DATA_HEADER_LEN + 160 && path.loss_rate >= 0.02
     }
 
-    pub(super) fn recovery_probe(&self, path: &PathStats, now: Instant) -> Option<Bytes> {
+    pub(super) fn probing(path: &PathStats, now: Instant) -> bool {
+        path.identity.transport == TransportKind::Quic
+            && path.shared_underlay
+            && path.state != PathState::Down
+            && path.tx_packets > 0
+            && (SILENCE..TTL).contains(&now.saturating_duration_since(path.last_rx_at))
+    }
+
+    pub(super) fn recovery_burst(
+        &self,
+        path: &PathStats,
+        now: Instant,
+    ) -> Option<(Bytes, Vec<Bytes>)> {
         if path.identity.transport != TransportKind::Quic
             || now.saturating_duration_since(path.last_rx_at) < SILENCE
         {
             return None;
         }
-        self.0
-            .iter()
-            .rev()
-            .flat_map(|(_, tail)| tail.iter().rev())
-            .find_map(|(at, id, frame)| {
+        let (flow, head, mut next) = self.pending.iter().rev().find_map(|(flow, tail)| {
+            tail.iter().rev().find_map(|(at, id, frame)| {
                 if *id != path.path_id
                     || *at < path.last_rx_at
                     || now.saturating_duration_since(*at) >= TTL
                 {
                     return None;
                 }
-                let ip = frame.get(mesh_protocol::DATA_HEADER_LEN..)?;
-                (ip.get(9) == Some(&mesh_protocol::IPPROTO_TCP) && !pure_ack(ip))
-                    .then(|| frame.clone())
+                Some((flow, frame, segment(frame)?.0))
             })
+        })?;
+        let mut burst = Vec::with_capacity(RECOVERY_FRAMES);
+        for (at, id, fid, frame) in &self.history {
+            if *id == path.path_id
+                && fid == flow
+                && now.saturating_duration_since(*at) < TTL
+                && let Some((seq, end)) = segment(frame)
+                && seq == next
+            {
+                burst.push(frame.clone());
+                next = end;
+                if burst.len() == RECOVERY_FRAMES {
+                    break;
+                }
+            }
+        }
+        if burst.len() < 2 {
+            burst.clear();
+            burst.push(head.clone());
+        }
+        Some((head.clone(), burst))
     }
 
     fn drain(&mut self, now: Instant) -> Vec<Bytes> {
-        self.0
+        self.pending
             .drain(..)
             .flat_map(|(_, frames)| frames)
             .filter(|(at, _, _)| now.saturating_duration_since(*at) < TTL)
@@ -96,7 +155,7 @@ impl Tails {
 }
 
 impl TxState {
-    pub(super) fn protect_silent_stream(
+    pub(super) fn protect_shared_stream(
         &mut self,
         idx: usize,
         header: &mesh_protocol::DataHeader,
@@ -105,7 +164,7 @@ impl TxState {
     ) {
         let tcp = &self.path_stats[idx];
         if !tcp.shared_underlay
-            || now.saturating_duration_since(tcp.last_rx_at) < SILENCE
+            || (tcp.srtt_us < 1_000. && now.saturating_duration_since(tcp.last_rx_at) < SILENCE)
             || payload.get(9) != Some(&mesh_protocol::IPPROTO_TCP)
             || pure_ack(payload)
         {
@@ -115,7 +174,8 @@ impl TxState {
             p.identity.transport == TransportKind::Quic
                 && p.state != PathState::Down
                 && tcp.same_underlay(p)
-                && now.saturating_duration_since(p.last_rx_at) >= SILENCE
+                && (now.saturating_duration_since(p.last_rx_at) < SILENCE
+                    || now.saturating_duration_since(tcp.last_rx_at) >= SILENCE)
                 && p.max_inner_payload >= payload.len()
         }) && let Ok(frame) =
             mesh_protocol::encode_data_datagram(header, payload, self.inner_mtu)
@@ -156,12 +216,13 @@ impl TxState {
             .find(|p| p.path_id == id && p.state != PathState::Down)?;
         let silent = now.saturating_duration_since(p.last_rx_at) >= SILENCE;
         let degraded = p.state == PathState::Degraded;
+        let burst = self.tails.recovery_burst(p, now);
         if let Some(rtt) = rtt {
             p.record_probe_rtt(rtt, now);
         } else {
             p.record_rx(now);
         }
-        if self.tails.0.is_empty() || !(silent || degraded && p.state == PathState::Healthy) {
+        if self.tails.pending.is_empty() || !(silent || degraded && p.state == PathState::Healthy) {
             return None;
         }
         let sender = self
@@ -177,7 +238,13 @@ impl TxState {
                     .map(|idx| &self.path_senders[idx].sender)
             })?
             .clone();
-        Some((sender, self.tails.drain(now)))
+        let pending = self.tails.drain(now);
+        if let Some((head, mut frames)) = burst {
+            frames.extend(pending.into_iter().filter(|frame| frame != &head));
+            Some((sender, frames))
+        } else {
+            Some((sender, pending))
+        }
     }
 }
 
@@ -239,13 +306,24 @@ mod tests {
         ip[9] = mesh_protocol::IPPROTO_TCP;
         ip[32] = 0x50;
         ip[33] = 0x10;
+        path.shared_underlay = true;
         let frame = Bytes::from(data);
+        let mut next = frame.to_vec();
+        next[mesh_protocol::DATA_HEADER_LEN + 27] = 1;
+        let next = Bytes::from(next);
+        tails.protect(&path, 1, &frame, false, now);
+        tails.protect(&path, 1, &next, false, now);
         let sent = now + SILENCE;
         tails.protect(&path, 1, &frame, true, sent);
-        tails.protect(&path, 2, &frame.slice(..frame.len() - 1), true, sent);
-        assert_eq!(tails.recovery_probe(&path, sent), Some(frame));
+        for _ in 0..2 {
+            tails.protect(&path, 1, &frame.slice(..frame.len() - 1), true, sent);
+        }
+        assert_eq!(
+            tails.recovery_burst(&path, sent),
+            Some((frame.clone(), vec![frame, next]))
+        );
         path.record_rx(sent + Duration::from_millis(1));
-        assert!(tails.recovery_probe(&path, sent + SILENCE * 2).is_none());
+        assert!(tails.recovery_burst(&path, sent + SILENCE * 2).is_none());
     }
 
     #[test]
@@ -270,7 +348,10 @@ mod tests {
                 tails.protect(&path, flow, &frame, false, now + SILENCE);
             }
         }
-        let mut copy = Tails(tails.0.clone());
+        let mut copy = Tails {
+            pending: tails.pending.clone(),
+            ..Default::default()
+        };
         assert!(copy.drain(now + SILENCE + TTL).is_empty());
         let frames = tails.drain(now + Duration::from_secs(12));
         assert_eq!(frames.len(), 128);

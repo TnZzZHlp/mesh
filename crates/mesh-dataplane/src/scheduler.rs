@@ -443,7 +443,7 @@ pub fn estimate_arrival(
 fn reserve_slot(p: &mut PathStats, wire_bytes: usize, max_horizon: Duration, now: Instant) {
     let ready_at = now.max(p.writable_at).max(p.reserved_until);
     let rate = p.effective_rate_bps.max(MIN_EFFECTIVE_RATE_BPS);
-    let tx_dur = Duration::from_secs_f64((wire_bytes as f64) / rate);
+    let tx_dur = Duration::from_secs_f64((wire_bytes as f64) * p.pacing_gain / rate);
     let next_reserved = ready_at + tx_dur;
     // Clamp virtual reservation horizon so a fast link can ramp above its old estimate
     // when the actual underlying transport has free buffer space.

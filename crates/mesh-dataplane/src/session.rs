@@ -785,7 +785,7 @@ impl PeerSession {
                     .map(|at| now.saturating_duration_since(at))
                     .unwrap_or(Duration::MAX);
                 let queued = match sender {
-                    PathSender::Quic(_) => {
+                    PathSender::Quic(q) => {
                         if !path.queue_saturated(now)
                             && (elapsed < Duration::from_micros(400)
                                 || (path.tx_bytes == path.queue_sample_bytes
@@ -794,6 +794,12 @@ impl PeerSession {
                             continue;
                         }
                         path.last_queue_probe = Some(now);
+                        if path.low_latency() && path.effective_rate_bps < 32_000_000. {
+                            let delay = q.rtt().as_secs_f64() * 1000.;
+                            path.pacing_gain = (1. + 0.02 * (delay - 9.)).clamp(0.85, 1.5);
+                        } else {
+                            path.pacing_gain = 1.;
+                        }
                         sender.queued_bytes_approx()
                     }
                     PathSender::Tcp(t) => {
@@ -1116,6 +1122,10 @@ impl PeerSession {
             loop {
                 match c_data.recv_data().await {
                     Ok(dgram) => {
+                        if dgram.is_empty() {
+                            sess.record_inbound(path_id, Instant::now(), None);
+                            continue;
+                        }
                         frames.push(dgram);
                         while frames.len() < 64 {
                             let mut next = std::pin::pin!(c_data.recv_data());
@@ -1124,6 +1134,10 @@ impl PeerSession {
                             else {
                                 break;
                             };
+                            if frame.is_empty() {
+                                sess.record_inbound(path_id, Instant::now(), None);
+                                break;
+                            }
                             frames.push(frame);
                         }
                         sess.handle_inbound_batch(
@@ -1225,14 +1239,15 @@ impl PeerSession {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {},
-                    _ = tokio::time::sleep(Duration::from_millis(50)), if recovering => {
+                    _ = tokio::time::sleep(Duration::from_millis(20)), if recovering => {
                         let Some(sess)=weak.upgrade() else {break};
                         let st=sess.tx.lock().unwrap();
                         let Some(idx)=st.path_stats.iter().position(|p|p.path_id==path_id) else{break};
                         let sender=&st.path_senders[idx].sender;
-                        if !sender.is_congested() && let Some(frame)=st.tails.recovery_probe(&st.path_stats[idx],Instant::now()) {
-                            let _=sender.send_data(frame);
-                        } else {recovering=false;}
+                        recovering = protection::Tails::probing(&st.path_stats[idx], Instant::now());
+                        if recovering && !sender.is_congested() {
+                            let _ = sender.send_data(Bytes::new());
+                        }
                         continue;
                     }
                     changed = cadence.changed() => {
@@ -1302,10 +1317,11 @@ impl PeerSession {
                     };
                     let sender = &st.path_senders[idx].sender;
                     let recovery_probe = if !sender.is_congested() {
-                        st.tails.recovery_probe(&st.path_stats[idx], now)
+                        st.tails.recovery_burst(&st.path_stats[idx], now)
                     } else {
                         None
                     };
+                    recovering = protection::Tails::probing(&st.path_stats[idx], now);
                     (sender.clone(), report, down, recovery_probe)
                 };
 
@@ -1313,9 +1329,10 @@ impl PeerSession {
                     sess.mark_path_down(path_id).await;
                     break;
                 }
-                recovering = recovery_probe.is_some();
-                if let Some(frame) = recovery_probe {
-                    let _ = sender.send_data(frame);
+                if let Some((_, frames)) = recovery_probe {
+                    for frame in frames.into_iter().take(4) {
+                        let _ = sender.send_data(frame);
+                    }
                 }
                 if do_probe {
                     let ping = ControlMessage::ProbePing(ProbePing {

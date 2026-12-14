@@ -182,7 +182,7 @@ impl PeerSession {
                             let Prepared::Ip(header, payload, _) = prepared else {
                                 unreachable!()
                             };
-                            st.protect_silent_stream(idx, &header, payload, now);
+                            st.protect_shared_stream(idx, &header, payload, now);
                             packets.push((header, payload));
                             let count = st.extend_tcp_run(idx, now, parsed, packets, remaining);
                             remaining = &remaining[count..];
