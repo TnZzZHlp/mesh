@@ -170,9 +170,11 @@ impl TcpPeerSender {
     }
 
     pub fn queued_bytes(&self, include_unacked: bool) -> usize {
-        self.backlog.bytes.load(Ordering::Relaxed)
-            + self.backlog.writing.load(Ordering::Relaxed)
-            + self.backlog.socket_queue(include_unacked)
+        self.buffered_bytes() + self.backlog.socket_queue(include_unacked)
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.backlog.bytes.load(Ordering::Relaxed) + self.backlog.writing.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -213,7 +215,14 @@ impl TcpDataReceiver {
         if self.pending.len() > 0 {
             return Some(self.pending.by_ref().collect());
         }
-        self.batches.recv().await
+        let mut frames = self.batches.recv().await?;
+        while frames.len() < 64 {
+            let Ok(next) = self.batches.try_recv() else {
+                break;
+            };
+            frames.extend(next);
+        }
+        Some(frames)
     }
 }
 
@@ -787,6 +796,11 @@ where
         #[cfg(target_os = "linux")]
         let _socket = socket;
         let mut stream = stream;
+        let limit = Some(WRITE_BATCH_MAX_BYTES * 2);
+        match &mut stream {
+            tokio_rustls::TlsStream::Client(tls) => tls.get_mut().1.set_buffer_limit(limit),
+            tokio_rustls::TlsStream::Server(tls) => tls.get_mut().1.set_buffer_limit(limit),
+        }
         let mut read_buf = BytesMut::with_capacity(READ_BUF_CAP);
         let mut retired = std::collections::VecDeque::<BytesMut>::new();
         let drive = async {

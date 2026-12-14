@@ -59,7 +59,7 @@ pub struct RecvBatch {
 impl RecvBatch {
     fn new(mtu: u16, offload: bool) -> Self {
         #[cfg(target_os = "linux")]
-        let count = if offload { IDEAL_BATCH_SIZE + 31 } else { 64 };
+        let count = if offload { IDEAL_BATCH_SIZE + 63 } else { 64 };
         #[cfg(not(target_os = "linux"))]
         let count = {
             let _ = offload;
@@ -259,7 +259,7 @@ impl MeshTun {
             #[cfg(target_os = "linux")]
             if self.offload_enabled {
                 let mut end = 0;
-                for _ in 0..32 {
+                for _ in 0..64 {
                     let count = {
                         let mut read = std::pin::pin!(self.dev.recv_multiple(
                             &mut batch.original,
@@ -286,7 +286,7 @@ impl MeshTun {
                     {
                         end += count;
                     }
-                    if end >= 32 {
+                    if end >= 64 {
                         break;
                     }
                 }

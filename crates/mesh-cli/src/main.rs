@@ -909,7 +909,7 @@ async fn main() -> Result<()> {
                 let raw = std::fs::read_to_string(&config)
                     .with_context(|| format!("read config {:?}", config))?;
                 let cfg: StaticDaemonConfig = serde_json::from_str(&raw)?;
-                run_static_daemon(cfg).await?;
+                tokio::spawn(run_static_daemon(cfg)).await??;
             }
         },
         Commands::GenStaticPair {

@@ -771,17 +771,38 @@ impl PeerSession {
                     continue;
                 }
                 let sender = &st.path_senders[i].sender;
-                let path = &st.path_stats[i];
+                let path = &mut st.path_stats[i];
+                let elapsed = path
+                    .last_queue_probe
+                    .map(|at| now.saturating_duration_since(at))
+                    .unwrap_or(Duration::MAX);
                 let queued = match sender {
-                    PathSender::Quic(_)
+                    PathSender::Quic(_) => {
                         if !path.queue_saturated(now)
-                            && path.tx_bytes == path.queue_sample_bytes
-                            && path.queue_until <= now =>
-                    {
-                        continue;
+                            && (elapsed < Duration::from_micros(400)
+                                || (path.tx_bytes == path.queue_sample_bytes
+                                    && path.queue_until <= now))
+                        {
+                            continue;
+                        }
+                        path.last_queue_probe = Some(now);
+                        sender.queued_bytes_approx()
                     }
-                    PathSender::Tcp(t) if path.include_inflight() => t.queued_bytes(true),
-                    _ => sender.queued_bytes_approx(),
+                    PathSender::Tcp(t) => {
+                        let interval = if interactive || path.effective_rate_bps > 32_000_000. {
+                            Duration::from_millis(8)
+                        } else {
+                            Duration::from_micros(500)
+                        };
+                        if elapsed >= interval {
+                            path.last_queue_probe = Some(now);
+                            t.queued_bytes(path.include_inflight())
+                        } else {
+                            let remaining = path.queue_until.saturating_duration_since(now);
+                            t.buffered_bytes()
+                                .max((remaining.as_secs_f64() * path.effective_rate_bps) as usize)
+                        }
+                    }
                 };
                 let congested = match sender {
                     PathSender::Quic(_) => {

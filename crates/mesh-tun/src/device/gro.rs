@@ -13,18 +13,18 @@ fn sum_avx2(data: &[u8]) -> u32 {
     use std::arch::x86_64::*;
 
     let (blocks, tail) = data.as_chunks::<32>();
-    let zero = _mm256_setzero_si256();
-    let mask = _mm256_set1_epi16(255);
-    let mut high = zero;
-    let mut low = zero;
+    let sign = _mm256_set1_epi16(i16::MIN);
+    let ones = _mm256_set1_epi16(1);
+    let mut total = _mm256_setzero_si256();
     for block in blocks {
-        let bytes = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
-        high = _mm256_add_epi64(high, _mm256_sad_epu8(_mm256_and_si256(bytes, mask), zero));
-        low = _mm256_add_epi64(low, _mm256_sad_epu8(_mm256_andnot_si256(mask, bytes), zero));
+        let words = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+        let pairs = _mm256_madd_epi16(_mm256_xor_si256(words, sign), ones);
+        total = _mm256_add_epi32(total, pairs);
     }
-    let sums = _mm256_add_epi64(_mm256_slli_epi64(high, 8), low);
-    let lanes: [u64; 4] = unsafe { std::mem::transmute(sums) };
-    fold(lanes.iter().sum::<u64>() as u32 + scalar_sum(tail)) as u32
+    let lanes: [i32; 8] = unsafe { std::mem::transmute(total) };
+    let bias = blocks.len() as i64 * 16 * 32768;
+    let partial = bias + lanes.into_iter().map(i64::from).sum::<i64>();
+    fold(u16::from_be(fold(partial as u32)) as u32 + scalar_sum(tail)) as u32
 }
 
 #[inline]
