@@ -2,6 +2,9 @@ pub const CAP_TCP_GSO: u32 = 1 << 4;
 pub const VNET_LEN: usize = 10;
 pub const MAX_GSO_FRAME: usize = crate::DATA_HEADER_LEN + VNET_LEN + u16::MAX as usize;
 
+pub const HEADROOM: usize = 6 + crate::DATA_HEADER_LEN;
+pub const BUFFER_LEN: usize = 6 + MAX_GSO_FRAME;
+
 pub fn ip_payload(packet: &[u8]) -> &[u8] {
     if packet.first() == Some(&1) {
         packet.get(VNET_LEN..).unwrap_or_default()

@@ -97,7 +97,13 @@ impl PeerSession {
         }
     }
 
-    pub fn try_send_gso(&self, raw: &[u8], parsed: &ParsedIpv4) -> bool {
+    pub fn try_send_gso(&self, buffer: &mut Vec<u8>, n: usize, parsed: &ParsedIpv4) -> bool {
+        let Some(raw) = buffer
+            .get(mesh_protocol::gso::HEADROOM..)
+            .and_then(|b| b.get(..n))
+        else {
+            return false;
+        };
         let mut st = self.tx.lock().unwrap();
         let mtu = usize::from(st.inner_mtu);
         let Some(key) = parsed.flow_key else {
@@ -138,7 +144,7 @@ impl PeerSession {
         if decision.recent_multipath {
             header.flags |= mesh_protocol::FLAG_REORDER_ELIGIBLE;
         }
-        if let Err(err) = sender.try_send_gso(header, raw) {
+        if let Err(err) = sender.try_send_gso(header, buffer, n) {
             Self::record_failure(&mut st, decision.path_id, &err, now);
             st.flow_ids.get_mut(&key).unwrap().1 -= 1;
             return false;
@@ -176,6 +182,7 @@ impl PeerSession {
                             let Prepared::Ip(header, payload, _) = prepared else {
                                 unreachable!()
                             };
+                            st.protect_silent_stream(idx, &header, payload, now);
                             packets.push((header, payload));
                             let count = st.extend_tcp_run(idx, now, parsed, packets, remaining);
                             remaining = &remaining[count..];

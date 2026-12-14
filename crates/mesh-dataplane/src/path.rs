@@ -363,6 +363,7 @@ impl PathStats {
         reported_lost_packets: u64,
         now: Instant,
     ) {
+        let offered = self.tx_bytes.saturating_sub(self.tx_bytes_at_last_report);
         self.tx_bytes_at_last_report = self.tx_bytes;
         self.tx_packets_at_last_report = self.tx_packets;
         let sample_loss = reported_lost_packets as f64
@@ -391,7 +392,14 @@ impl PathStats {
                 || self.recent_queued_bytes >= 256 * 1024
                 || (self.recent_queued_bytes >= 64 * 1024
                     && self.srtt_us > self.min_rtt_us * 1.5 + 1_000.0);
-            let stale = (delivered_packets >= 32 || delivered_bytes >= 64 * 1024)
+            let app_limited = self.identity.transport == TransportKind::Quic
+                && self.low_latency()
+                && self.effective_rate_bps < 32_000_000.
+                && offered <= delivered_bytes.saturating_add(delivered_bytes / 8)
+                && !self.recent_backpressure
+                && self.loss_rate < 0.01;
+            let stale = !app_limited
+                && (delivered_packets >= 32 || delivered_bytes >= 64 * 1024)
                 && (queued
                     || (rtt_bloated
                         && (!self.low_latency()
@@ -501,6 +509,28 @@ fn persistent_backlog_replaces_stale_gigabit_rate() {
     path.tx_bytes += 60_000;
     path.observe_tcp_drain(195_000, now + Duration::from_millis(8));
     assert_eq!(path.effective_rate_bps, 7_500_000.);
+}
+
+#[test]
+fn underfed_quic_does_not_treat_lingering_rtt_as_capacity() {
+    let now = Instant::now();
+    let mut path = PathStats::new(
+        1,
+        PathIdentity {
+            transport: TransportKind::Quic,
+            family: AddressFamily::V4,
+            local_addr: None,
+            remote_addr: "127.0.0.1:1".parse().unwrap(),
+        },
+        1120,
+        now,
+    );
+    path.record_probe_rtt(Duration::from_micros(200), now);
+    path.srtt_us = 8_000.;
+    path.effective_rate_bps = 5_000_000.;
+    path.tx_bytes = 200_000;
+    path.apply_delivery_report(200_000, 200_000, 200, 0, now);
+    assert_eq!(path.effective_rate_bps, 5_000_000.);
 }
 
 #[test]

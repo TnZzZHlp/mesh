@@ -430,7 +430,8 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             peer.pace_bulk().await;
         }
         let mut received = tun
-            .recv_with_gso(|raw| {
+            .recv_with_gso(|buffer, n| {
+                let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
                 let Ok(ip) = parse_ipv4(mesh_protocol::gso::ip_payload(raw)) else {
                     return false;
                 };
@@ -438,7 +439,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                     .lookup(ip.dst_ip)
                     .filter(|nh| *nh != local_node_id)
                     .and_then(|nh| static_sessions.get(&nh))
-                    .is_some_and(|s| s.try_send_gso(raw, &ip))
+                    .is_some_and(|s| s.try_send_gso(buffer, n, &ip))
             })
             .await?;
         let packets = received.packets();

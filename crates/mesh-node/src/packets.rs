@@ -117,11 +117,12 @@ pub(crate) async fn outbound(
         let mut received = tokio::select! {
             biased;
             _ = tun_rx.changed() => continue,
-            result = tun.recv_with_gso(|raw| {
+            result = tun.recv_with_gso(|buffer, n| {
+                let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
                 if interceptor.is_some() || policy_expired.load(Ordering::Relaxed) {return false;}
                 let Some((rev,dst,sess,None))=&cached_route else{return false};
                 if *rev!=policy_revision.load(Ordering::Acquire){return false;}
-                parse_ipv4(mesh_protocol::gso::ip_payload(raw)).is_ok_and(|ip|ip.dst_ip==*dst && sess.try_send_gso(raw,&ip))
+                parse_ipv4(mesh_protocol::gso::ip_payload(raw)).is_ok_and(|ip|ip.dst_ip==*dst && sess.try_send_gso(buffer, n,&ip))
             }) => result?,
         };
         let packets = received.packets();

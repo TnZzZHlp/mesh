@@ -74,7 +74,7 @@ impl RecvBatch {
             deferred: None,
             #[cfg(target_os = "linux")]
             original: if offload {
-                vec![0; 65535 + VIRTIO_NET_HDR_LEN]
+                vec![0; mesh_protocol::gso::BUFFER_LEN]
             } else {
                 Vec::new()
             },
@@ -260,12 +260,12 @@ impl MeshTun {
     }
 
     pub async fn recv_batch(&self) -> io::Result<MutexGuard<'_, RecvBatch>> {
-        self.recv_with_gso(|_| false).await
+        self.recv_with_gso(|_, _| false).await
     }
 
     pub async fn recv_with_gso(
         &self,
-        mut accept: impl FnMut(&[u8]) -> bool,
+        mut accept: impl FnMut(&mut Vec<u8>, usize) -> bool,
     ) -> io::Result<MutexGuard<'_, RecvBatch>> {
         #[cfg(not(target_os = "linux"))]
         let _ = &mut accept;
@@ -274,30 +274,31 @@ impl MeshTun {
         while batch.pending.is_empty() {
             #[cfg(target_os = "linux")]
             if self.offload_enabled {
+                use mesh_protocol::gso::HEADROOM;
                 let mut end = 0;
                 for _ in 0..64 {
                     let n = if let Some(n) = batch.deferred.take() {
                         n
                     } else if end == 0 {
-                        self.dev.recv(&mut batch.original).await?
-                    } else if let Ok(n) = self.dev.try_recv(&mut batch.original) {
+                        self.dev.recv(&mut batch.original[HEADROOM..]).await?
+                    } else if let Ok(n) = self.dev.try_recv(&mut batch.original[HEADROOM..]) {
                         n
                     } else {
                         break;
                     };
                     if n >= VIRTIO_NET_HDR_LEN
-                        && batch.original[1] == tun_rs::VIRTIO_NET_HDR_GSO_TCPV4
+                        && batch.original[HEADROOM + 1] == tun_rs::VIRTIO_NET_HDR_GSO_TCPV4
                     {
                         if end != 0 {
                             batch.deferred = Some(n);
                             break;
                         }
-                        if accept(&batch.original[..n]) {
+                        if accept(&mut batch.original, n) {
                             return Ok(reader);
                         }
                     }
                     let count = split::unpack(
-                        &mut batch.original[..n],
+                        &mut batch.original[HEADROOM..HEADROOM + n],
                         &mut batch.buffers[end..],
                         &mut batch.sizes[end..],
                     )?;

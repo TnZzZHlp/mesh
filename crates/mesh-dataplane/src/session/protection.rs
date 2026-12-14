@@ -57,7 +57,9 @@ impl Tails {
         interactive
             && frame.len() <= mesh_protocol::DATA_HEADER_LEN + 160
             && path.loss_rate >= 0.02
-            && !frame.get(mesh_protocol::DATA_HEADER_LEN..).is_some_and(pure_ack)
+            && !frame
+                .get(mesh_protocol::DATA_HEADER_LEN..)
+                .is_some_and(pure_ack)
     }
 
     pub(super) fn recovery_probe(&self, path: &PathStats, now: Instant) -> Option<Bytes> {
@@ -66,16 +68,21 @@ impl Tails {
         {
             return None;
         }
-        let (_, tail) = self.0.back()?;
-        let (at, id, frame) = tail.back()?;
-        if *id != path.path_id || *at < path.last_rx_at {
-            return None;
-        }
-        let ip = frame.get(mesh_protocol::DATA_HEADER_LEN..)?;
-        (now.saturating_duration_since(*at) < TTL
-            && ip.get(9) == Some(&mesh_protocol::IPPROTO_TCP)
-            && !pure_ack(ip))
-            .then(|| frame.clone())
+        self.0
+            .iter()
+            .rev()
+            .flat_map(|(_, tail)| tail.iter().rev())
+            .find_map(|(at, id, frame)| {
+                if *id != path.path_id
+                    || *at < path.last_rx_at
+                    || now.saturating_duration_since(*at) >= TTL
+                {
+                    return None;
+                }
+                let ip = frame.get(mesh_protocol::DATA_HEADER_LEN..)?;
+                (ip.get(9) == Some(&mesh_protocol::IPPROTO_TCP) && !pure_ack(ip))
+                    .then(|| frame.clone())
+            })
     }
 
     fn drain(&mut self, now: Instant) -> Vec<Bytes> {
@@ -89,6 +96,34 @@ impl Tails {
 }
 
 impl TxState {
+    pub(super) fn protect_silent_stream(
+        &mut self,
+        idx: usize,
+        header: &mesh_protocol::DataHeader,
+        payload: &[u8],
+        now: Instant,
+    ) {
+        let tcp = &self.path_stats[idx];
+        if !tcp.shared_underlay
+            || now.saturating_duration_since(tcp.last_rx_at) < SILENCE
+            || payload.get(9) != Some(&mesh_protocol::IPPROTO_TCP)
+            || pure_ack(payload)
+        {
+            return;
+        }
+        if let Some(path) = self.path_stats.iter().find(|p| {
+            p.identity.transport == TransportKind::Quic
+                && p.state != PathState::Down
+                && tcp.same_underlay(p)
+                && now.saturating_duration_since(p.last_rx_at) >= SILENCE
+                && p.max_inner_payload >= payload.len()
+        }) && let Ok(frame) =
+            mesh_protocol::encode_data_datagram(header, payload, self.inner_mtu)
+        {
+            self.tails.protect(path, header.flow_id, &frame, false, now);
+        }
+    }
+
     pub(super) fn protection_path(
         &self,
         exclude: Option<usize>,
@@ -207,6 +242,7 @@ mod tests {
         let frame = Bytes::from(data);
         let sent = now + SILENCE;
         tails.protect(&path, 1, &frame, true, sent);
+        tails.protect(&path, 2, &frame.slice(..frame.len() - 1), true, sent);
         assert_eq!(tails.recovery_probe(&path, sent), Some(frame));
         path.record_rx(sent + Duration::from_millis(1));
         assert!(tails.recovery_probe(&path, sent + SILENCE * 2).is_none());

@@ -431,7 +431,7 @@ pub fn estimate_arrival(
         && p.low_latency()
         && rate > 12_500_000.
     {
-        (2_000. - p.srtt_us * 0.5).max(0.)
+        (4_000. - p.srtt_us * 0.5).max(0.)
     } else {
         0.
     };

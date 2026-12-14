@@ -26,6 +26,9 @@ pub const ALPN_MESH_CONTROL: &[u8] = b"mesh-control/1";
 /// Pure X25519 / classic-only key exchange is disabled with no silent downgrade.
 pub fn hybrid_pq_crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = aws_lc_rs::default_provider();
+    provider
+        .cipher_suites
+        .sort_by_key(|s| s.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
     provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
     Arc::new(provider)
 }

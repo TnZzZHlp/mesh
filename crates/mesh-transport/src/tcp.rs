@@ -136,21 +136,38 @@ impl TcpPeerSender {
             .map_err(|_| TransportError::Closed("tcp writer closed".into()))
     }
 
-    pub fn try_send_gso(&self, header: DataHeader, payload: &[u8]) -> Result<(), TransportError> {
-        if !mesh_protocol::gso::valid(payload, self.max_inner_mtu) {
+    pub fn try_send_gso(
+        &self,
+        header: DataHeader,
+        buffer: &mut Vec<u8>,
+        n: usize,
+    ) -> Result<(), TransportError> {
+        use mesh_protocol::gso::{BUFFER_LEN, HEADROOM};
+        if buffer.len() != BUFFER_LEN
+            || n > BUFFER_LEN - HEADROOM
+            || !mesh_protocol::gso::valid(&buffer[HEADROOM..][..n], self.max_inner_mtu)
+        {
             return Err(TransportError::Tls("invalid TCP GSO payload".into()));
         }
-        let mut wire = self.backlog.take_buffer();
-        wire.put_u16(0);
-        wire.put_u32((DATA_HEADER_LEN + payload.len()) as u32);
-        let mut encoded = [0; DATA_HEADER_LEN];
-        header.encode(&mut encoded);
-        wire.put_slice(&encoded);
-        wire.put_slice(payload);
-        self.data_tx.try_send(TxItem::Wire(
-            wire,
-            payload.len().div_ceil(usize::from(self.max_inner_mtu)),
-        ))
+        let frames = n.div_ceil(usize::from(self.max_inner_mtu));
+        let len = HEADROOM + n;
+        self.data_tx.try_enqueue(frames, len, || {
+            buffer[..2].fill(0);
+            buffer[2..6].copy_from_slice(&((len - 6) as u32).to_be_bytes());
+            header.encode((&mut buffer[6..HEADROOM]).try_into().unwrap());
+            let next = self
+                .backlog
+                .gso
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| vec![0; BUFFER_LEN]);
+            TxItem::Gso {
+                buffer: std::mem::replace(buffer, next),
+                len,
+                frames,
+            }
+        })
     }
 
     pub fn try_send_ip_batch(&self, packets: &[(DataHeader, &[u8])]) -> Result<(), TransportError> {
@@ -244,6 +261,7 @@ impl TcpDataReceiver {
 }
 
 struct Backlog {
+    gso: std::sync::Mutex<Vec<Vec<u8>>>,
     pool: std::sync::Mutex<Vec<BytesMut>>,
     slots: Semaphore,
     bytes: AtomicUsize,
@@ -400,7 +418,10 @@ where
     let connector = TlsConnector::from(client_cfg);
     let server_name = server_name_for_node(&expected_peer)?;
     let tls = connector
-        .connect(server_name, stream)
+        .connect(
+            server_name,
+            tokio::io::BufReader::with_capacity(65536, stream),
+        )
         .await
         .map_err(|e| TransportError::Tls(format!("tls client handshake failed: {e}")))?;
 
@@ -441,7 +462,7 @@ where
 {
     let acceptor = TlsAcceptor::from(server_cfg);
     let tls = acceptor
-        .accept(stream)
+        .accept(tokio::io::BufReader::with_capacity(65536, stream))
         .await
         .map_err(|e| TransportError::Tls(format!("tls server handshake failed: {e}")))?;
 
@@ -534,6 +555,11 @@ enum TxItem {
     One(Bytes),
     Batch(Vec<Bytes>),
     Wire(BytesMut, usize),
+    Gso {
+        buffer: Vec<u8>,
+        len: usize,
+        frames: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -545,6 +571,15 @@ struct DataTx {
 impl DataTx {
     fn try_send(&self, item: TxItem) -> Result<(), TransportError> {
         let (count, bytes) = item.size();
+        self.try_enqueue(count, bytes, || item)
+    }
+
+    fn try_enqueue(
+        &self,
+        count: usize,
+        bytes: usize,
+        make: impl FnOnce() -> TxItem,
+    ) -> Result<(), TransportError> {
         let slots = self
             .backlog
             .slots
@@ -559,6 +594,7 @@ impl DataTx {
             .tx
             .try_reserve()
             .map_err(|_| TransportError::Closed("tcp writer closed".into()))?;
+        let item = make();
         self.backlog.bytes.fetch_add(bytes, Ordering::Relaxed);
         slots.forget();
         permit.send(item);
@@ -587,6 +623,7 @@ impl TxItem {
         let frames = match self {
             Self::One(frame) => std::slice::from_ref(frame),
             Self::Batch(frames) => frames.as_slice(),
+            Self::Gso { len, frames, .. } => return (*frames, *len),
             Self::Wire(wire, count) => return (*count, wire.len()),
         };
         (frames.len(), frames.iter().map(|f| f.len() + 2).sum())
@@ -598,6 +635,7 @@ struct FrameWriter {
     data: mpsc::Receiver<TxItem>,
     pending: std::vec::IntoIter<Bytes>,
     batch: BytesMut,
+    gso: Option<(Vec<u8>, usize)>,
     offset: usize,
     max_len: usize,
     backlog: Arc<Backlog>,
@@ -645,6 +683,16 @@ impl FrameWriter {
                     };
                     match item {
                         TxItem::One(frame) => frame,
+                        TxItem::Gso {
+                            buffer: buf,
+                            len,
+                            frames,
+                        } => {
+                            count += frames;
+                            bytes += len;
+                            self.gso = Some((buf, len));
+                            break;
+                        }
                         TxItem::Wire(mut wire, frames) => {
                             bytes += wire.len();
                             count += frames;
@@ -677,9 +725,10 @@ impl FrameWriter {
             self.backlog.slots.add_permits(count);
             self.backlog.bytes.fetch_sub(bytes, Ordering::Relaxed);
         }
-        self.backlog
-            .writing
-            .store(self.batch.len(), Ordering::Relaxed);
+        self.backlog.writing.store(
+            self.batch.len() + self.gso.as_ref().map_or(0, |g| g.1),
+            Ordering::Relaxed,
+        );
         Poll::Ready(true)
     }
 
@@ -689,17 +738,30 @@ impl FrameWriter {
         stream: &mut S,
     ) -> Poll<std::io::Result<()>> {
         for _ in 0..4 {
-            if self.batch.is_empty() && !ready!(self.fill_batch(cx)) {
+            if self.batch.is_empty() && self.gso.is_none() && !ready!(self.fill_batch(cx)) {
                 return Poll::Ready(Ok(()));
             }
-            while self.offset < self.batch.len() {
-                let n = ready!(Pin::new(&mut *stream).poll_write(cx, &self.batch[self.offset..]))?;
+            let end = self.batch.len();
+            let gso = self.gso.as_ref().map_or(&[][..], |(buf, len)| &buf[..*len]);
+            while self.offset < end + gso.len() {
+                let data = if self.offset < end {
+                    &self.batch[self.offset..]
+                } else {
+                    &gso[self.offset - end..]
+                };
+                let n = ready!(Pin::new(&mut *stream).poll_write(cx, data))?;
                 if n == 0 {
                     return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
                 }
                 self.offset += n;
             }
             ready!(Pin::new(&mut *stream).poll_flush(cx))?;
+            if let Some((buf, _)) = self.gso.take() {
+                let mut pool = self.backlog.gso.lock().unwrap();
+                if pool.len() < 16 {
+                    pool.push(buf);
+                }
+            }
             self.offset = 0;
             self.batch.clear();
             self.backlog.writing.store(0, Ordering::Relaxed);
@@ -788,7 +850,7 @@ async fn deliver_frames(
 }
 
 fn spawn_framed_driver<S>(
-    stream: tokio_rustls::TlsStream<S>,
+    stream: tokio_rustls::TlsStream<tokio::io::BufReader<S>>,
     peer_node_id: NodeId,
     negotiated_kx: Option<String>,
     max_inner_mtu: u16,
@@ -797,7 +859,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     #[cfg(target_os = "linux")]
-    let socket = (stream.get_ref().0 as &dyn std::any::Any)
+    let socket = (stream.get_ref().0.get_ref() as &dyn std::any::Any)
         .downcast_ref::<TcpStream>()
         .and_then(|tcp| SockRef::from(tcp).try_clone().ok())
         .map(Arc::new);
@@ -805,6 +867,7 @@ where
         #[cfg(target_os = "linux")]
         socket: socket.as_ref().map(Arc::downgrade).unwrap_or_default(),
         pool: Default::default(),
+        gso: Default::default(),
         slots: Semaphore::new(DATA_QUEUE_CAP),
         bytes: AtomicUsize::new(0),
         writing: AtomicUsize::new(0),
@@ -822,6 +885,7 @@ where
         data,
         pending: Vec::new().into_iter(),
         batch: BytesMut::with_capacity(WRITE_BUFFER_CAP),
+        gso: None,
         offset: 0,
         max_len: MAX_CONTROL_FRAME_LEN.max(DATA_HEADER_LEN + usize::from(max_inner_mtu)),
         backlog: backlog.clone(),
@@ -990,6 +1054,22 @@ mod tests {
             let (a, b) = tokio::join!(connect, listener.accept());
             let (a_tx, mut a_rx) = a.unwrap().split();
             let (b_tx, mut b_rx) = b.unwrap().0.split();
+            use mesh_protocol::gso::{BUFFER_LEN, HEADROOM, VNET_LEN};
+            let mut buffer = vec![0; BUFFER_LEN];
+            let raw = &mut buffer[HEADROOM..];
+            raw[..VNET_LEN].copy_from_slice(&[1, 1, 40, 0, 56, 4, 20, 0, 16, 0]);
+            raw[10] = 0x45;
+            raw[12..14].copy_from_slice(&u16::MAX.to_be_bytes());
+            raw[19] = 6;
+            raw[42] = 0x50;
+            let expected = raw.to_vec();
+            a_tx.try_send_gso(DataHeader::new(0, 42, 1, 1), &mut buffer, expected.len())
+                .unwrap();
+            buffer.fill(0xff);
+            let frame = b_rx.data_rx.recv().await.unwrap();
+            assert_eq!(DataHeader::decode(&frame).unwrap().packet_seq, 42);
+            assert_eq!(&frame[DATA_HEADER_LEN..], expected);
+
             tokio::join!(send(&a_tx, 1), async {
                 while b_rx.data_rx.batches.capacity() != 0 {
                     tokio::task::yield_now().await;

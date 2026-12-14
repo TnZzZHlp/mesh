@@ -91,13 +91,54 @@ ip netns exec mesh-bench-b tc qdisc add dev vb-b1 root tbf rate 40mbit burst 64k
 ip netns exec mesh-bench-a tc qdisc add dev vb-a2 root tbf rate 60mbit burst 96kbit latency 40ms
 ip netns exec mesh-bench-b tc qdisc add dev vb-b2 root tbf rate 60mbit burst 96kbit latency 40ms
 
-echo "--- Shaped 40+60M iperf3 -P 1 (6s) ---"
-ip netns exec mesh-bench-a iperf3 -c 10.203.0.141 -p 5201 -P 1 -t 6 | tail -n 5
-sleep 0.5
+for streams in 1 4; do
+    echo "--- Shaped 40+60M iperf3 -P $streams (6s) ---"
+    ip netns exec mesh-bench-a python3 - "$MESH_BIN" "$streams" <<'PY'
+import json
+import subprocess
+import sys
+import time
 
-echo "--- Shaped 40+60M iperf3 -P 4 (6s) ---"
-ip netns exec mesh-bench-a iperf3 -c 10.203.0.141 -p 5201 -P 4 -t 6 | tail -n 5
-sleep 0.5
+
+def counters():
+    stats = json.loads(subprocess.check_output(["tc", "-j", "-s", "qdisc", "show"]))
+    return {q["dev"]: q for q in stats if q["kind"] == "tbf"}, time.monotonic()
+
+
+devices = {"Quic": "vb-a1", "Tcp": "vb-a2"}
+previous, start = counters()
+last = start
+with subprocess.Popen(["iperf3", "-c", "10.203.0.141", "-p", "5201", "-P", sys.argv[2],
+                       "-t", "6"], stdout=subprocess.PIPE, text=True) as client:
+    for second in range(1, 7):
+        try:
+            client.wait(timeout=max(0, start + second - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+        current, now = counters()
+        rates = {dev: (q["bytes"] - previous[dev]["bytes"]) * 8e-6 / (now - last)
+                 for dev, q in current.items()}
+        paths = subprocess.check_output([sys.argv[1], "path", "show", "B", "--admin",
+                                         "127.0.0.1:19401"], text=True)
+        for line in paths.splitlines():
+            fields = line.split()
+            if len(fields) < 6 or fields[1] not in devices:
+                continue
+            dev = devices[fields[1]]
+            share = rates[dev] / (sum(rates.values()) or 1)
+            drops = current[dev]["drops"] - previous[dev]["drops"]
+            print(f"{now-start:.1f}s {fields[1]} {rates[dev]:.2f} Mbps wire "
+                  f"RTT {fields[5]} ms share {share:.1%} drops {drops} "
+                  f"backlog {current[dev]['backlog']} B", flush=True)
+        previous, last = current, now
+        if client.poll() is not None:
+            break
+    output, _ = client.communicate()
+    print("\n".join(output.splitlines()[-5:]))
+    sys.exit(client.returncode)
+PY
+    sleep 0.5
+done
 
 echo "=== [3b] Path breakdown after 40+60M ==="
 ip netns exec mesh-bench-a "$MESH_BIN" path show B --admin 127.0.0.1:19401
