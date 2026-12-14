@@ -139,7 +139,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                 return None;
             }
             packets.retain(|pkt| {
-                mesh_protocol::parse_ipv4_source(pkt)
+                mesh_protocol::parse_ipv4_source(mesh_protocol::gso::ip_payload(pkt))
                     .is_ok_and(|ip| rt_batch.is_source_authorized(&peer, ip))
             });
             let tun = tun_batch.clone();
@@ -166,6 +166,9 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             );
             sess.set_fast_rx_sink(fast_sink.clone());
             sess.set_fast_rx_batch_sink(batch_sink.clone());
+            if tun.offload_enabled() {
+                sess.enable_tcp_gso();
+            }
             map.insert(p.node_id, sess);
         }
     }
@@ -423,7 +426,21 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let mut received = tun.recv_batch().await?;
+        if let Some((_, peer)) = &cached_dst {
+            peer.pace_bulk().await;
+        }
+        let mut received = tun
+            .recv_with_gso(|raw| {
+                let Ok(ip) = parse_ipv4(mesh_protocol::gso::ip_payload(raw)) else {
+                    return false;
+                };
+                routing_table
+                    .lookup(ip.dst_ip)
+                    .filter(|nh| *nh != local_node_id)
+                    .and_then(|nh| static_sessions.get(&nh))
+                    .is_some_and(|s| s.try_send_gso(raw, &ip))
+            })
+            .await?;
         let packets = received.packets();
         let mut batch = mesh_dataplane::IpBatch::with_capacity(packets.len());
         for pkt in packets {

@@ -1,0 +1,54 @@
+pub const CAP_TCP_GSO: u32 = 1 << 4;
+pub const VNET_LEN: usize = 10;
+pub const MAX_GSO_FRAME: usize = crate::DATA_HEADER_LEN + VNET_LEN + u16::MAX as usize;
+
+pub fn ip_payload(packet: &[u8]) -> &[u8] {
+    if packet.first() == Some(&1) {
+        packet.get(VNET_LEN..).unwrap_or_default()
+    } else {
+        packet
+    }
+}
+
+pub fn valid(packet: &[u8], mtu: u16) -> bool {
+    if packet.len() < VNET_LEN + 40 || packet[..2] != [1, 1] {
+        return false;
+    }
+    let ip = &packet[VNET_LEN..];
+    let word = |i| u16::from_le_bytes([packet[i], packet[i + 1]]) as usize;
+    let ihl = usize::from(ip[0] & 15) * 4;
+    if ip[0] >> 4 != 4
+        || ihl < 20
+        || ip.len() < ihl + 20
+        || ip[9] != 6
+        || u16::from_be_bytes([ip[2], ip[3]]) as usize != ip.len()
+        || ip[6] & 0x3f != 0
+        || ip[7] != 0
+        || word(6) != ihl
+        || word(8) != 16
+    {
+        return false;
+    }
+    let tcp = usize::from(ip[ihl + 12] >> 4) * 4;
+    let header = ihl + tcp;
+    let mss = word(4);
+    tcp >= 20
+        && word(2) == header
+        && mss > 0
+        && header + mss <= usize::from(mtu)
+        && ip.len() > header + mss
+        && ip.len() - header <= 128 * mss
+}
+
+#[test]
+fn full_size_tcp_gso_requires_consistent_checksum_offsets() {
+    let mut raw = vec![0; VNET_LEN + 65535];
+    raw[..VNET_LEN].copy_from_slice(&[1, 1, 40, 0, 56, 4, 20, 0, 16, 0]);
+    raw[10] = 0x45;
+    raw[12..14].copy_from_slice(&u16::MAX.to_be_bytes());
+    raw[19] = 6;
+    raw[42] = 0x50;
+    assert!(valid(&raw, 1120));
+    raw[8] = 18;
+    assert!(!valid(&raw, 1120));
+}

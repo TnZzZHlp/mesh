@@ -88,6 +88,8 @@ pub struct PathStats {
     pub(crate) queue_sample_bytes: u64,
     pub(crate) last_queue_probe: Option<Instant>,
     queue_saturated: bool,
+    pub(crate) tcp_gso: bool,
+    drain_sample: Option<(Instant, u64, usize)>,
     slow_window: bool,
     pub(crate) shared_underlay: bool,
 }
@@ -136,6 +138,8 @@ impl PathStats {
             queue_sample_bytes: 0,
             last_queue_probe: None,
             queue_saturated: false,
+            tcp_gso: false,
+            drain_sample: None,
             slow_window: false,
             shared_underlay: false,
         }
@@ -169,6 +173,40 @@ impl PathStats {
             && self.min_rtt_us < 1_000.
     }
 
+    pub(crate) fn observe_tcp_drain(&mut self, queued: usize, now: Instant) {
+        if !self.include_inflight() {
+            return;
+        }
+        if self
+            .drain_sample
+            .is_some_and(|(at, _, _)| now.duration_since(at) < Duration::from_millis(8))
+        {
+            return;
+        }
+        let Some((at, bytes, previous)) = self.drain_sample.replace((now, self.tx_bytes, queued))
+        else {
+            return;
+        };
+        let dt = now.duration_since(at);
+        if dt > Duration::from_millis(32) || previous < 32 * 1024 {
+            return;
+        }
+        let sent = self.tx_bytes.saturating_sub(bytes);
+        let drained = (sent + previous as u64).saturating_sub(queued as u64);
+        let rate = drained as f64 / dt.as_secs_f64();
+        if queued >= 96 * 1024
+            && self.effective_rate_bps > 32_000_000.
+            && rate < self.effective_rate_bps * 0.25
+        {
+            self.effective_rate_bps = rate
+                .max(self.effective_rate_bps * 0.05)
+                .max(MIN_EFFECTIVE_RATE_BPS);
+            self.last_congestion_at = Some(now);
+        } else if queued < previous / 2 && rate > self.effective_rate_bps * 2. && sent > 64 * 1024 {
+            self.effective_rate_bps = rate.min(MAX_EFFECTIVE_RATE_BPS);
+        }
+    }
+
     pub(crate) fn observe_queue(&mut self, queued: usize, congested: bool, now: Instant) {
         self.queue_sample_bytes = self.tx_bytes;
         self.queue_saturated = congested;
@@ -181,8 +219,13 @@ impl PathStats {
         self.reserved_until = if self.include_inflight() {
             horizon
         } else {
+            let budget = if self.low_latency() && self.effective_rate_bps < 32_000_000. {
+                16
+            } else {
+                6
+            };
             self.reserved_until
-                .min(now + Duration::from_millis(6))
+                .min(now + Duration::from_millis(budget))
                 .max(horizon)
         };
         if delay >= Duration::from_millis(15) {
@@ -330,7 +373,7 @@ impl PathStats {
             self.update_loss(sample_loss);
         }
 
-        let idle_tail = now.saturating_duration_since(self.reserved_until)
+        let idle_tail = now.saturating_duration_since(self.reserved_until.max(self.queue_until))
             > Duration::from_micros(window_us / 8);
         let was_slow = std::mem::take(&mut self.slow_window);
         if window_us > 0 && delivered_bytes > 0 && !idle_tail {
@@ -340,14 +383,19 @@ impl PathStats {
             self.slow_window = self.include_inflight()
                 && self.recent_queued_bytes >= 64 * 1024
                 && clamped < self.effective_rate_bps * 0.25;
+            let transition = was_slow
+                && self.slow_window
+                && self.recent_queued_bytes >= 128 * 1024
+                && self.effective_rate_bps > 32_000_000.;
             let queued = (was_slow && self.slow_window)
                 || self.recent_queued_bytes >= 256 * 1024
                 || (self.recent_queued_bytes >= 64 * 1024
                     && self.srtt_us > self.min_rtt_us * 1.5 + 1_000.0);
-            let stale = delivered_packets >= 32
+            let stale = (delivered_packets >= 32 || delivered_bytes >= 64 * 1024)
                 && (queued
                     || (rtt_bloated
-                        && (!self.low_latency() || self.identity.transport == TransportKind::Quic)))
+                        && (!self.low_latency()
+                            || self.identity.transport == TransportKind::Quic)))
                 && clamped < self.effective_rate_bps * 0.75;
             let in_cooldown = self
                 .last_congestion_at
@@ -364,6 +412,7 @@ impl PathStats {
                 let target = clamped * if sample_loss > 0.02 { 0.92 } else { 0.95 };
                 self.effective_rate_bps = if sample_loss <= 0.02
                     && clamped < self.effective_rate_bps
+                    && !transition
                     && (in_cooldown
                         || (self.low_latency() && clamped > self.effective_rate_bps * 0.5))
                 {
@@ -429,6 +478,29 @@ pub struct PathDiagnostic {
     pub rx_bytes: u64,
     pub tx_packets: u64,
     pub rx_packets: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn persistent_backlog_replaces_stale_gigabit_rate() {
+    let now = Instant::now();
+    let mut path = PathStats::new(
+        1,
+        PathIdentity {
+            transport: TransportKind::Tcp,
+            family: AddressFamily::V4,
+            local_addr: None,
+            remote_addr: "127.0.0.1:1".parse().unwrap(),
+        },
+        1120,
+        now,
+    );
+    path.record_probe_rtt(Duration::from_micros(200), now);
+    path.effective_rate_bps = 125_000_000.;
+    path.observe_tcp_drain(195_000, now);
+    path.tx_bytes += 60_000;
+    path.observe_tcp_drain(195_000, now + Duration::from_millis(8));
+    assert_eq!(path.effective_rate_bps, 7_500_000.);
 }
 
 #[test]

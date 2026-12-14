@@ -221,6 +221,7 @@ struct RxHandlers {
 }
 
 struct RxLoop {
+    tcp_gso: bool,
     updates: watch::Receiver<RxHandlers>,
     handlers: RxHandlers,
     ready: Vec<Bytes>,
@@ -232,6 +233,7 @@ impl RxLoop {
     fn new(mut updates: watch::Receiver<RxHandlers>) -> Self {
         let handlers = updates.borrow_and_update().clone();
         Self {
+            tcp_gso: false,
             updates,
             handlers,
             ready: Vec::with_capacity(64),
@@ -262,6 +264,7 @@ pub struct PeerSession {
     paths_closed: watch::Sender<()>,
     next_path_id: AtomicU64,
     recent_packets: [AtomicU64; 1024],
+    local_gso: std::sync::atomic::AtomicBool,
     peer_capabilities: std::sync::atomic::AtomicU32,
     probe_waiters: Arc<probe::Waiters>,
     tx: Arc<StdMutex<TxState>>,
@@ -339,6 +342,7 @@ impl PeerSession {
             peer_node_id,
             next_path_id: AtomicU64::new(1),
             recent_packets: [const { AtomicU64::new(0) }; 1024],
+            local_gso: Default::default(),
             peer_capabilities: Default::default(),
             probe_waiters: Default::default(),
             tx: Arc::new(StdMutex::new(TxState {
@@ -391,6 +395,13 @@ impl PeerSession {
 
     pub async fn set_scheduling_mode(&self, mode: SchedulingMode) {
         self.tx.lock().unwrap().scheduler.set_mode(mode);
+    }
+
+    pub fn enable_tcp_gso(&self) {
+        self.local_gso.store(
+            cfg!(all(target_os = "linux", target_endian = "little")),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn set_fast_rx_batch_sink(&self, sink: FastRxBatchSink) {
@@ -513,9 +524,15 @@ impl PeerSession {
             });
         }
 
-        let hello = self.build_peer_hello(inner_mtu);
+        let mut hello = self.build_peer_hello(inner_mtu);
+        let local = self.local_gso.load(Ordering::Relaxed);
+        if local {
+            hello.capabilities |= mesh_protocol::gso::CAP_TCP_GSO;
+        }
         conn.send_control(&ControlMessage::PeerHello(hello)).await?;
         let remote_msg = conn.recv_control().await?;
+        let tcp_gso = local
+            && matches!(&remote_msg,ControlMessage::PeerHello(h) if h.capabilities & mesh_protocol::gso::CAP_TCP_GSO !=0 && h.max_recv_payload==inner_mtu);
         self.validate_peer_hello(remote_msg, peer_id)?;
 
         // Simultaneous-dial deduplication keyed by (local_ip, remote_ip, transport)
@@ -537,6 +554,7 @@ impl PeerSession {
         let path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let mut stats = PathStats::new(path_id, identity.clone(), usize::from(inner_mtu), now);
+        stats.tcp_gso = tcp_gso;
         let rx = Arc::new(PathRxCounters::default());
         stats.state = PathState::Healthy;
 
@@ -573,7 +591,7 @@ impl PeerSession {
         self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
         info!(%peer_id, path_id, ?identity, "attached TCP/TLS path to PeerSession");
 
-        self.spawn_tcp_path_loops(path_id, generation, receiver, inner_mtu, rx);
+        self.spawn_tcp_path_loops(path_id, generation, receiver, inner_mtu, rx, tcp_gso);
         Ok(path_id)
     }
 
@@ -605,6 +623,15 @@ impl PeerSession {
             .into());
         }
 
+        let hdr = Self::next_ip_header(st, parsed);
+        Ok(Prepared::Ip(
+            hdr,
+            ip_pkt,
+            hdr.flow_id != 0 && parsed.proto == IPPROTO_TCP,
+        ))
+    }
+
+    fn next_ip_header(st: &mut TxState, parsed: &ParsedIpv4) -> DataHeader {
         let (flow_id, flow_seq, flags) = if parsed.is_fragment || parsed.flow_key.is_none() {
             let seq = st.fragment_flow_seq;
             st.fragment_flow_seq += 1;
@@ -641,12 +668,7 @@ impl PeerSession {
 
         let pkt_seq = st.next_packet_seq;
         st.next_packet_seq += 1;
-        let hdr = DataHeader::new(flags, pkt_seq, flow_id, flow_seq);
-        Ok(Prepared::Ip(
-            hdr,
-            ip_pkt,
-            flow_id != 0 && parsed.proto == IPPROTO_TCP,
-        ))
+        DataHeader::new(flags, pkt_seq, flow_id, flow_seq)
     }
 
     pub fn set_forward_rx_handler(&self, handler: ForwardRxHandler) {
@@ -735,21 +757,7 @@ impl PeerSession {
         }
     }
 
-    fn schedule(
-        st: &mut TxState,
-        prepared: &mut Prepared<'_>,
-        now: Instant,
-        batch_size: u8,
-    ) -> Option<crate::ScheduleDecision> {
-        let (wire_bytes, flow_id, interactive, reorder) = match &prepared {
-            Prepared::Ip(hdr, pkt, tcp) => (
-                DATA_HEADER_LEN + pkt.len(),
-                hdr.flow_id,
-                hdr.is_interactive(),
-                *tcp,
-            ),
-            Prepared::Raw(frame, interactive) => (frame.len(), 0, *interactive, false),
-        };
+    fn sample_queues(st: &mut TxState, now: Instant, batch_size: u8, interactive: bool) {
         // Reflect actual transport queue depth into `reserved_until` / `writable_at` before scheduling
         let sample_queues = match &mut st.queue_sample {
             _ if batch_size == 0 => false,
@@ -796,7 +804,9 @@ impl PeerSession {
                         };
                         if elapsed >= interval {
                             path.last_queue_probe = Some(now);
-                            t.queued_bytes(path.include_inflight())
+                            let queued = t.queued_bytes(path.include_inflight());
+                            path.observe_tcp_drain(queued, now);
+                            queued
                         } else {
                             let remaining = path.queue_until.saturating_duration_since(now);
                             t.buffered_bytes()
@@ -822,7 +832,24 @@ impl PeerSession {
                 st.path_stats[i].observe_queue(queued, congested, now);
             }
         }
+    }
 
+    fn schedule(
+        st: &mut TxState,
+        prepared: &mut Prepared<'_>,
+        now: Instant,
+        batch_size: u8,
+    ) -> Option<crate::ScheduleDecision> {
+        let (wire_bytes, flow_id, interactive, reorder) = match &prepared {
+            Prepared::Ip(hdr, pkt, tcp) => (
+                DATA_HEADER_LEN + pkt.len(),
+                hdr.flow_id,
+                hdr.is_interactive(),
+                *tcp,
+            ),
+            Prepared::Raw(frame, interactive) => (frame.len(), 0, *interactive, false),
+        };
+        Self::sample_queues(st, now, batch_size, interactive);
         let TxState {
             ref mut scheduler,
             ref mut path_stats,
@@ -1144,8 +1171,10 @@ impl PeerSession {
         mut receiver: mesh_transport::TcpPeerReceiver,
         inner_mtu: u16,
         rx: Arc<PathRxCounters>,
+        tcp_gso: bool,
     ) {
         let mut state = RxLoop::new(self.handlers.subscribe());
+        state.tcp_gso = tcp_gso;
         let sess = self.clone();
         tokio::spawn(async move {
             loop {
@@ -1188,7 +1217,7 @@ impl PeerSession {
             let mut tick_count: u64 = 0;
             let mut probe_seq: u64 = 1;
             let mut previous_quic = None;
-            let mut last_recovery_probe = Instant::now();
+            let mut recovering = false;
             let mut last_rx_bytes: u64 = 0;
             let mut last_rx_pkts: u64 = 0;
             let mut last_report_time = Instant::now();
@@ -1196,6 +1225,16 @@ impl PeerSession {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(50)), if recovering => {
+                        let Some(sess)=weak.upgrade() else {break};
+                        let st=sess.tx.lock().unwrap();
+                        let Some(idx)=st.path_stats.iter().position(|p|p.path_id==path_id) else{break};
+                        let sender=&st.path_senders[idx].sender;
+                        if !sender.is_congested() && let Some(frame)=st.tails.recovery_probe(&st.path_stats[idx],Instant::now()) {
+                            let _=sender.send_data(frame);
+                        } else {recovering=false;}
+                        continue;
+                    }
                     changed = cadence.changed() => {
                         if changed.is_err() { break; }
                         interval = tokio::time::interval(*cadence.borrow_and_update() / 5);
@@ -1262,10 +1301,7 @@ impl PeerSession {
                         None
                     };
                     let sender = &st.path_senders[idx].sender;
-                    let recovery_probe = if now.saturating_duration_since(last_recovery_probe)
-                        >= Duration::from_millis(150)
-                        && !sender.is_congested()
-                    {
+                    let recovery_probe = if !sender.is_congested() {
                         st.tails.recovery_probe(&st.path_stats[idx], now)
                     } else {
                         None
@@ -1277,8 +1313,8 @@ impl PeerSession {
                     sess.mark_path_down(path_id).await;
                     break;
                 }
+                recovering = recovery_probe.is_some();
                 if let Some(frame) = recovery_probe {
-                    last_recovery_probe = now;
                     let _ = sender.send_data(frame);
                 }
                 if do_probe {
@@ -1325,7 +1361,17 @@ impl PeerSession {
                     forward(peer_id, frame);
                 }
             } else {
-                let (hdr, payload) = match decode_data_frame(&frame, inner_mtu) {
+                let decoded = if frame.get(DATA_HEADER_LEN) == Some(&1) {
+                    if !state.tcp_gso
+                        || !mesh_protocol::gso::valid(&frame[DATA_HEADER_LEN..], inner_mtu)
+                    {
+                        continue;
+                    }
+                    DataHeader::decode(&frame).map(|h| (h, &frame[DATA_HEADER_LEN..]))
+                } else {
+                    decode_data_frame(&frame, inner_mtu)
+                };
+                let (hdr, payload) = match decoded {
                     Ok(v) => v,
                     Err(e) => {
                         warn!(path_id, error = %e, "dropped malformed data frame");
@@ -1381,7 +1427,7 @@ impl PeerSession {
 
     async fn deliver_ready(&self, handlers: &RxHandlers, ready: &mut Vec<Bytes>) {
         let peer_id = self.peer_node_id;
-        if ready.len() > 1
+        if (ready.len() > 1 || ready.first().and_then(|p| p.first()) == Some(&1))
             && let Some(sink) = &handlers.batch_sink
         {
             let handled = if let Some(write) = sink(peer_id, ready) {
@@ -1396,6 +1442,9 @@ impl PeerSession {
             }
         }
         for pkt in ready.drain(..) {
+            if pkt.first() == Some(&1) {
+                continue;
+            }
             if let Some(sink) = &handlers.sink
                 && sink(peer_id, &pkt)
             {

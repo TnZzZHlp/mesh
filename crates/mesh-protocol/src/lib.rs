@@ -2,6 +2,7 @@ pub mod cbor;
 pub mod control;
 pub mod error;
 pub mod frame;
+pub mod gso;
 pub mod identity;
 pub mod ipv4;
 pub mod network_id;

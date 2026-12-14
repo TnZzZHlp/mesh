@@ -136,6 +136,23 @@ impl TcpPeerSender {
             .map_err(|_| TransportError::Closed("tcp writer closed".into()))
     }
 
+    pub fn try_send_gso(&self, header: DataHeader, payload: &[u8]) -> Result<(), TransportError> {
+        if !mesh_protocol::gso::valid(payload, self.max_inner_mtu) {
+            return Err(TransportError::Tls("invalid TCP GSO payload".into()));
+        }
+        let mut wire = self.backlog.take_buffer();
+        wire.put_u16(0);
+        wire.put_u32((DATA_HEADER_LEN + payload.len()) as u32);
+        let mut encoded = [0; DATA_HEADER_LEN];
+        header.encode(&mut encoded);
+        wire.put_slice(&encoded);
+        wire.put_slice(payload);
+        self.data_tx.try_send(TxItem::Wire(
+            wire,
+            payload.len().div_ceil(usize::from(self.max_inner_mtu)),
+        ))
+    }
+
     pub fn try_send_ip_batch(&self, packets: &[(DataHeader, &[u8])]) -> Result<(), TransportError> {
         if packets.is_empty() {
             return Ok(());
@@ -247,7 +264,7 @@ impl Backlog {
     fn recycle(&self, mut buf: BytesMut) {
         if buf.capacity() <= 2 * WRITE_BUFFER_CAP
             && let Ok(mut pool) = self.pool.try_lock()
-            && pool.len() < 8
+            && pool.len() < 16
         {
             buf.clear();
             pool.push(buf);
@@ -705,18 +722,36 @@ async fn deliver_frames(
             break;
         }
         let wire_len = u16::from_be_bytes([read_buf[0], read_buf[1]]);
-        let frame_len = match validate_tcp_frame_len(wire_len, max_inner_mtu) {
-            Ok(n) => n,
-            Err(e) => {
-                debug!(%peer_node_id, error = %e, wire_len, "rejected oversized/invalid tcp frame length");
+        let (prefix, frame_len) = if wire_len == 0 {
+            if read_buf.len() < 6 {
+                break;
+            }
+            let size = u32::from_be_bytes(read_buf[2..6].try_into().unwrap()) as usize;
+            if !(DATA_HEADER_LEN + 1..=mesh_protocol::gso::MAX_GSO_FRAME).contains(&size) {
                 return false;
             }
+            (6, size)
+        } else {
+            (
+                2,
+                match validate_tcp_frame_len(wire_len, max_inner_mtu) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        debug!(%peer_node_id, error = %e, wire_len, "rejected oversized/invalid tcp frame length");
+                        return false;
+                    }
+                },
+            )
         };
-        if read_buf.len() < 2 + frame_len {
+        if read_buf.len() < prefix + frame_len {
             break;
         }
-        read_buf.advance(2);
+        read_buf.advance(prefix);
         let frame = read_buf.split_to(frame_len).freeze();
+        let raw = frame[0] == FrameKind::Data as u8 && frame.get(DATA_HEADER_LEN) == Some(&1);
+        if prefix == 6 && !raw {
+            return false;
+        }
         match FrameKind::try_from(frame[0]) {
             Ok(FrameKind::Control) => match ControlMessage::decode_frame(&frame) {
                 Ok(msg) => {
@@ -813,7 +848,7 @@ where
                         .unwrap_or_else(|| BytesMut::with_capacity(READ_BUF_CAP));
                     slab.extend_from_slice(&read_buf);
                     read_buf.clear();
-                    if retired.len() == 8 {
+                    if retired.len() == 16 {
                         retired.pop_front();
                     }
                     retired.push_back(std::mem::replace(&mut read_buf, slab));

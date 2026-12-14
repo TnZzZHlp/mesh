@@ -111,10 +111,18 @@ pub(crate) async fn outbound(
             }
             continue;
         };
+        if let Some((_, _, peer, None)) = &cached_route {
+            peer.pace_bulk().await;
+        }
         let mut received = tokio::select! {
             biased;
             _ = tun_rx.changed() => continue,
-            result = tun.recv_batch() => result?,
+            result = tun.recv_with_gso(|raw| {
+                if interceptor.is_some() || policy_expired.load(Ordering::Relaxed) {return false;}
+                let Some((rev,dst,sess,None))=&cached_route else{return false};
+                if *rev!=policy_revision.load(Ordering::Acquire){return false;}
+                parse_ipv4(mesh_protocol::gso::ip_payload(raw)).is_ok_and(|ip|ip.dst_ip==*dst && sess.try_send_gso(raw,&ip))
+            }) => result?,
         };
         let packets = received.packets();
         let batch_count = packets.len();
@@ -203,7 +211,16 @@ pub(crate) fn make_dynamic_fast_sink(
     rt: Arc<RwLock<RoutingTable>>,
     policy_expired: Arc<AtomicBool>,
     datagram_drops: Arc<AtomicU64>,
-) -> (mesh_dataplane::FastRxSink, mesh_dataplane::FastRxBatchSink) {
+) -> (
+    mesh_dataplane::FastRxSink,
+    mesh_dataplane::FastRxBatchSink,
+    bool,
+) {
+    let offload = tun.upgrade().is_some_and(|tx| {
+        tx.borrow()
+            .as_ref()
+            .is_some_and(|dev| dev.offload_enabled())
+    });
     let batch_sink: mesh_dataplane::FastRxBatchSink = {
         let tun = tun.clone();
         let rt = rt.clone();
@@ -214,18 +231,21 @@ pub(crate) fn make_dynamic_fast_sink(
             if !device.offload_enabled() {
                 return None;
             }
-            let guard = rt.try_read().ok()?;
-            let count = packets.len();
-            packets.retain(|pkt| {
-                !expired.load(Ordering::Relaxed)
-                    && mesh_protocol::parse_ipv4_source(pkt)
-                        .is_ok_and(|ip| guard.is_source_authorized(&peer, ip))
-            });
-            if packets.len() < count {
-                drops.fetch_add((count - packets.len()) as u64, Ordering::Relaxed);
-            }
+            let rt = rt.clone();
+            let expired = expired.clone();
             let drops = drops.clone();
             Some(Box::pin(async move {
+                let guard = rt.read().await;
+                let count = packets.len();
+                packets.retain(|pkt| {
+                    !expired.load(Ordering::Relaxed)
+                        && mesh_protocol::parse_ipv4_source(mesh_protocol::gso::ip_payload(pkt))
+                            .is_ok_and(|ip| guard.is_source_authorized(&peer, ip))
+                });
+                if packets.len() < count {
+                    drops.fetch_add((count - packets.len()) as u64, Ordering::Relaxed);
+                }
+                drop(guard);
                 if device.send_batch(packets).await.is_err() {
                     drops.fetch_add(1, Ordering::Relaxed);
                 }
@@ -258,5 +278,5 @@ pub(crate) fn make_dynamic_fast_sink(
         };
         device.try_send(pkt).is_ok()
     });
-    (single, batch_sink)
+    (single, batch_sink, offload)
 }

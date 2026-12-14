@@ -20,6 +20,8 @@ use crate::routes::{OwnedRouteTracker, check_local_route_conflict};
 
 #[cfg(target_os = "linux")]
 mod gro;
+#[cfg(target_os = "linux")]
+mod split;
 
 #[derive(Debug, Clone)]
 pub struct TunConfig {
@@ -51,6 +53,8 @@ impl TunConfig {
 pub struct RecvBatch {
     #[cfg(target_os = "linux")]
     original: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    deferred: Option<usize>,
     buffers: Vec<Vec<u8>>,
     sizes: Vec<usize>,
     pending: std::ops::Range<usize>,
@@ -66,6 +70,8 @@ impl RecvBatch {
             64
         };
         Self {
+            #[cfg(target_os = "linux")]
+            deferred: None,
             #[cfg(target_os = "linux")]
             original: if offload {
                 vec![0; 65535 + VIRTIO_NET_HDR_LEN]
@@ -149,9 +155,10 @@ impl MeshTun {
         }
 
         let builder = || {
-            let builder = DeviceBuilder::new()
-                .name(&cfg.name)
-                .ipv4(cfg.virtual_ip, cfg.prefix_len, None);
+            let builder =
+                DeviceBuilder::new()
+                    .name(&cfg.name)
+                    .ipv4(cfg.virtual_ip, cfg.prefix_len, None);
             // On Windows, mtu() also sets IPv6 MTU, which cannot be below 1280.
             #[cfg(target_os = "windows")]
             let builder = builder.mtu_v4(cfg.mtu);
@@ -253,6 +260,15 @@ impl MeshTun {
     }
 
     pub async fn recv_batch(&self) -> io::Result<MutexGuard<'_, RecvBatch>> {
+        self.recv_with_gso(|_| false).await
+    }
+
+    pub async fn recv_with_gso(
+        &self,
+        mut accept: impl FnMut(&[u8]) -> bool,
+    ) -> io::Result<MutexGuard<'_, RecvBatch>> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = &mut accept;
         let mut reader = self.reader.lock().await;
         let batch = &mut *reader;
         while batch.pending.is_empty() {
@@ -260,26 +276,31 @@ impl MeshTun {
             if self.offload_enabled {
                 let mut end = 0;
                 for _ in 0..64 {
-                    let count = {
-                        let mut read = std::pin::pin!(self.dev.recv_multiple(
-                            &mut batch.original,
-                            &mut batch.buffers[end..],
-                            &mut batch.sizes[end..],
-                            0,
-                        ));
-                        if end == 0 {
-                            read.await?
-                        } else {
-                            let next = std::future::poll_fn(|cx| {
-                                std::task::Poll::Ready(read.as_mut().poll(cx))
-                            })
-                            .await;
-                            let std::task::Poll::Ready(result) = next else {
-                                break;
-                            };
-                            result?
-                        }
+                    let n = if let Some(n) = batch.deferred.take() {
+                        n
+                    } else if end == 0 {
+                        self.dev.recv(&mut batch.original).await?
+                    } else if let Ok(n) = self.dev.try_recv(&mut batch.original) {
+                        n
+                    } else {
+                        break;
                     };
+                    if n >= VIRTIO_NET_HDR_LEN
+                        && batch.original[1] == tun_rs::VIRTIO_NET_HDR_GSO_TCPV4
+                    {
+                        if end != 0 {
+                            batch.deferred = Some(n);
+                            break;
+                        }
+                        if accept(&batch.original[..n]) {
+                            return Ok(reader);
+                        }
+                    }
+                    let count = split::unpack(
+                        &mut batch.original[..n],
+                        &mut batch.buffers[end..],
+                        &mut batch.sizes[end..],
+                    )?;
                     if batch.sizes[end..end + count]
                         .iter()
                         .all(|&n| n <= usize::from(self.mtu))
@@ -314,7 +335,23 @@ impl MeshTun {
                 table: GROTable::new(),
                 buffers: Vec::new(),
             });
-            for chunk in packets.chunks(IDEAL_BATCH_SIZE) {
+            let mut remaining = packets;
+            while !remaining.is_empty() {
+                if remaining[0].first() == Some(&1) {
+                    if !mesh_protocol::gso::valid(&remaining[0], self.mtu) {
+                        return Err(io::Error::other("invalid TCP GSO packet"));
+                    }
+                    self.dev.send(&remaining[0]).await?;
+                    remaining = &remaining[1..];
+                    continue;
+                }
+                let n = remaining
+                    .iter()
+                    .take(IDEAL_BATCH_SIZE)
+                    .take_while(|p| p.first() != Some(&1))
+                    .count();
+                let chunk = &remaining[..n];
+                remaining = &remaining[n..];
                 if buffers.len() < chunk.len() {
                     buffers.resize_with(chunk.len(), || {
                         Vec::with_capacity(65535 + 2 * VIRTIO_NET_HDR_LEN)

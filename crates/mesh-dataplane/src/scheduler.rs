@@ -167,47 +167,22 @@ impl EedScheduler {
 
     /// Select the best eligible path for a single packet in-place and immediately reserve its send slot.
     #[inline]
-    pub fn select_path(
-        &mut self,
-        paths: &mut [PathStats],
+    fn choose(
+        &self,
+        paths: &[PathStats],
         wire_bytes: usize,
         flow_id: u32,
         is_interactive: bool,
         is_reorder_eligible: bool,
         now: Instant,
-    ) -> Option<ScheduleDecision> {
-        let n = paths.len();
-        if n == 0 {
-            return None;
-        }
-
+    ) -> Option<(usize, Instant)> {
         let prev_aff = self.flow_state.get(&flow_id).copied();
-        let recent = |at: Option<Instant>| {
-            at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
-        };
-
-        // Per-flow fallback mode: stick to flow's last healthy path if available.
         if let Some(idx) = self.pinned_path(paths, wire_bytes, flow_id) {
-            let est = estimate_arrival(&paths[idx], wire_bytes, is_interactive, now);
-            reserve_slot(&mut paths[idx], wire_bytes, self.cfg.max_queue_delay, now);
-            self.flow_state.insert(
-                flow_id,
-                FlowAffinity {
-                    last_path_id: paths[idx].path_id,
-                    last_est_arrival: est,
-                    last_sent: now,
-                    other_path_sent: prev_aff.and_then(|a| a.other_path_sent),
-                },
-            );
-            return Some(ScheduleDecision {
-                path_id: paths[idx].path_id,
-                path_idx: idx,
-                est_arrival_us_from_now: est.saturating_duration_since(now).as_micros() as u64,
-                switched_from_prev: false,
-                recent_multipath: recent(prev_aff.and_then(|a| a.other_path_sent)),
-            });
+            return Some((
+                idx,
+                estimate_arrival(&paths[idx], wire_bytes, is_interactive, now),
+            ));
         }
-
         let eligible = |p: &PathStats| {
             !is_reorder_eligible
                 || self.cfg.mode != SchedulingMode::PerPacket
@@ -241,6 +216,78 @@ impl EedScheduler {
             chosen_arrival = estimate_arrival(&paths[prev_idx], wire_bytes, is_interactive, now);
         }
 
+        Some((chosen_idx, chosen_arrival))
+    }
+
+    pub fn select_path(
+        &mut self,
+        paths: &mut [PathStats],
+        wire_bytes: usize,
+        flow_id: u32,
+        is_interactive: bool,
+        is_reorder_eligible: bool,
+        now: Instant,
+    ) -> Option<ScheduleDecision> {
+        let (idx, arrival) = self.choose(
+            paths,
+            wire_bytes,
+            flow_id,
+            is_interactive,
+            is_reorder_eligible,
+            now,
+        )?;
+        Some(self.commit(paths, idx, arrival, wire_bytes, flow_id, now))
+    }
+
+    pub(crate) fn bulk_pause(paths: &[PathStats], now: Instant) -> Option<Duration> {
+        let active = paths.iter().filter(|p| p.state != PathState::Down);
+        if active.clone().nth(1).is_none()
+            || active.clone().any(|p| {
+                p.shared_underlay || p.min_rtt_us >= 1_000. || p.effective_rate_bps > 32_000_000.
+            })
+        {
+            return None;
+        }
+        let earliest = active.map(|p| p.reserved_until).min()?;
+        let backlog = earliest.saturating_duration_since(now);
+        (backlog > Duration::from_millis(6))
+            .then(|| (backlog - Duration::from_millis(4)).min(Duration::from_millis(4)))
+    }
+
+    pub(crate) fn select_gso(
+        &mut self,
+        paths: &mut [PathStats],
+        segment: usize,
+        wire_bytes: usize,
+        flow_id: u32,
+        now: Instant,
+    ) -> Option<ScheduleDecision> {
+        let (idx, _) = self.choose(paths, segment, flow_id, false, true, now)?;
+        let path = &paths[idx];
+        if !path.tcp_gso
+            || (paths.len() > 1
+                && (path.shared_underlay || wire_bytes as f64 > path.effective_rate_bps * 0.010))
+        {
+            return None;
+        }
+        let arrival = estimate_arrival(path, wire_bytes, false, now);
+        Some(self.commit(paths, idx, arrival, wire_bytes, flow_id, now))
+    }
+
+    fn commit(
+        &mut self,
+        paths: &mut [PathStats],
+        chosen_idx: usize,
+        chosen_arrival: Instant,
+        wire_bytes: usize,
+        flow_id: u32,
+        now: Instant,
+    ) -> ScheduleDecision {
+        let n = paths.len();
+        let prev_aff = self.flow_state.get(&flow_id).copied();
+        let recent = |at: Option<Instant>| {
+            at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
+        };
         let chosen_id = paths[chosen_idx].path_id;
         reserve_slot(
             &mut paths[chosen_idx],
@@ -277,14 +324,14 @@ impl EedScheduler {
             self.flow_state.clear();
         }
 
-        Some(ScheduleDecision {
+        ScheduleDecision {
             path_id: chosen_id,
             path_idx: chosen_idx,
             est_arrival_us_from_now: chosen_arrival.saturating_duration_since(now).as_micros()
                 as u64,
             switched_from_prev: switched,
             recent_multipath: recent(other_path_sent),
-        })
+        }
     }
 }
 
@@ -344,9 +391,12 @@ pub fn estimate_arrival(
     let include_inflight = !is_interactive && p.include_inflight();
     let forward_delay_us = if include_inflight {
         p.min_rtt_us * 0.5
-    } else if is_interactive
-        || (p.low_latency() && p.identity.transport == crate::path::TransportKind::Quic)
+    } else if !is_interactive
+        && p.low_latency()
+        && p.identity.transport == crate::path::TransportKind::Quic
     {
+        p.min_rtt_us * 0.5 + excess_rtt
+    } else if is_interactive {
         p.srtt_us * 0.5
     } else {
         p.min_rtt_us * 0.5 + excess_rtt.min(12_000.0) * 0.25

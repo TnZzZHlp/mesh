@@ -89,6 +89,63 @@ impl TxState {
 }
 
 impl PeerSession {
+    pub async fn pace_bulk(&self) {
+        let delay =
+            super::EedScheduler::bulk_pause(&self.tx.lock().unwrap().path_stats, Instant::now());
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    pub fn try_send_gso(&self, raw: &[u8], parsed: &ParsedIpv4) -> bool {
+        let mut st = self.tx.lock().unwrap();
+        let mtu = usize::from(st.inner_mtu);
+        let Some(key) = parsed.flow_key else {
+            return false;
+        };
+        if raw.len() <= mtu
+            || parsed.is_interactive_hint
+            || !mesh_protocol::gso::valid(raw, st.inner_mtu)
+            || !st
+                .path_stats
+                .iter()
+                .any(|p| p.tcp_gso && !p.shared_underlay)
+        {
+            return false;
+        }
+        let fid = st.flow_ids.get(&key).map_or(st.next_flow_id, |p| p.0);
+        let now = Instant::now();
+        Self::sample_queues(&mut st, now, 64, false);
+        let wire = mtu + mesh_protocol::DATA_HEADER_LEN;
+        let TxState {
+            scheduler,
+            path_stats,
+            ..
+        } = &mut *st;
+        let Some(decision) = scheduler.select_gso(
+            path_stats,
+            wire,
+            raw.len() + mesh_protocol::DATA_HEADER_LEN,
+            fid,
+            now,
+        ) else {
+            return false;
+        };
+        let PathSender::Tcp(sender) = st.path_senders[decision.path_idx].sender.clone() else {
+            unreachable!()
+        };
+        let mut header = Self::next_ip_header(&mut st, parsed);
+        if decision.recent_multipath {
+            header.flags |= mesh_protocol::FLAG_REORDER_ELIGIBLE;
+        }
+        if let Err(err) = sender.try_send_gso(header, raw) {
+            Self::record_failure(&mut st, decision.path_id, &err, now);
+            st.flow_ids.get_mut(&key).unwrap().1 -= 1;
+            return false;
+        }
+        true
+    }
+
     pub fn send_ip_batch(&self, packets: &[(&[u8], ParsedIpv4)]) -> usize {
         let mut sent = 0;
         for chunk in packets.chunks(64) {

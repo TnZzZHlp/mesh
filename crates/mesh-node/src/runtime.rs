@@ -719,7 +719,11 @@ async fn sync_peer_sessions(
     boot_epoch: u64,
     sched_mode: SchedulingMode,
     inbound_tx: &mpsc::Sender<(NodeId, bytes::Bytes)>,
-    fast_sink: &(mesh_dataplane::FastRxSink, mesh_dataplane::FastRxBatchSink),
+    fast_sink: &(
+        mesh_dataplane::FastRxSink,
+        mesh_dataplane::FastRxBatchSink,
+        bool,
+    ),
     forward_rx: &mesh_dataplane::ForwardRxHandler,
 ) {
     let active_ids: HashSet<NodeId> = snapshot
@@ -763,6 +767,9 @@ async fn sync_peer_sessions(
             );
             sess.set_fast_rx_sink(fast_sink.0.clone());
             sess.set_fast_rx_batch_sink(fast_sink.1.clone());
+            if fast_sink.2 {
+                sess.enable_tcp_gso();
+            }
             sess.set_forward_rx_handler(forward_rx.clone());
             sess
         });
