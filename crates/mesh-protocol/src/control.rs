@@ -2,10 +2,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::cbor::{from_cbor, to_deterministic_cbor};
 use crate::error::ProtocolError;
-use crate::frame::{decode_control_frame, encode_control_frame, PROTOCOL_VERSION};
+use crate::frame::{PROTOCOL_VERSION, decode_control_frame, encode_control_frame};
 use crate::identity::{NodeId, RootKeyFingerprint};
 
 /// Capability bitmask advertised in PeerHello.
+pub const CAP_TCP_MULTI_LANE: u32 = 1 << 5;
+pub const CAP_TCP_DATA_LANE: u32 = 1 << 6;
 pub const CAP_MESH_PING: u32 = 1 << 3;
 pub const CAP_QUIC_DATAGRAM: u32 = 1 << 0;
 pub const CAP_TCP_FRAMED: u32 = 1 << 1;

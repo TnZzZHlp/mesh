@@ -32,9 +32,30 @@ const WRITE_BATCH_MAX_FRAMES: usize = 128;
 const READ_BUF_CAP: usize = 192 * 1024;
 const TCP_SOCK_BUF_BYTES: usize = 2 * 1024 * 1024;
 
+#[derive(Clone)]
+pub struct TcpDial {
+    local: IpAddr,
+    remote: SocketAddr,
+    config: Arc<ClientConfig>,
+}
+
+impl TcpDial {
+    pub async fn connect(&self, peer: NodeId, mtu: u16) -> Result<TcpPeerConn, TransportError> {
+        connect_tcp_peer_from(
+            Some(self.local),
+            self.remote,
+            peer,
+            self.config.clone(),
+            mtu,
+        )
+        .await
+    }
+}
+
 /// Authenticated TCP/TLS peer connection with bounded control-prioritized coalescing writer
 /// and zero-copy batched framing reader.
 pub struct TcpPeerConn {
+    pub dial: Option<TcpDial>,
     peer_node_id: NodeId,
     negotiated_kx: Option<String>,
     max_inner_mtu: u16,
@@ -402,7 +423,14 @@ pub async fn connect_tcp_peer_from(
         TcpStream::connect(addr).await?
     };
     tune_tcp_stream(&stream);
-    connect_tls_stream(stream, expected_peer, client_cfg, max_inner_mtu).await
+    let dial = TcpDial {
+        local: stream.local_addr()?.ip(),
+        remote: addr,
+        config: client_cfg.clone(),
+    };
+    let mut conn = connect_tls_stream(stream, expected_peer, client_cfg, max_inner_mtu).await?;
+    conn.dial = Some(dial);
+    Ok(conn)
 }
 
 /// Upgrade any bidirectional byte stream (direct TCP or relayed byte channel) as a TLS client.
@@ -983,6 +1011,7 @@ where
     });
 
     TcpPeerConn {
+        dial: None,
         peer_node_id,
         negotiated_kx,
         max_inner_mtu,

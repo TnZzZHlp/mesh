@@ -177,6 +177,22 @@ impl EedScheduler {
         now: Instant,
     ) -> Option<(usize, Instant)> {
         let prev_aff = self.flow_state.get(&flow_id).copied();
+        if is_reorder_eligible
+            && !is_interactive
+            && let Some(previous) = prev_aff
+            && let Some(idx) = paths.iter().position(|p| {
+                p.fast_tcp
+                    && p.path_id == previous.last_path_id
+                    && p.state == PathState::Healthy
+                    && p.low_latency()
+                    && p.effective_rate_bps > 62_500_000.
+                    && p.writable_at <= now
+                    && p.reserved_until <= now + Duration::from_millis(4)
+                    && is_path_usable(p, wire_bytes)
+            })
+        {
+            return Some((idx, estimate_arrival(&paths[idx], wire_bytes, false, now)));
+        }
         if let Some(idx) = self.pinned_path(paths, wire_bytes, flow_id) {
             return Some((
                 idx,

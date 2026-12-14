@@ -20,6 +20,8 @@ use tracing::{debug, info, warn};
 use crate::path::{PathDiagnostic, PathIdentity, PathState, PathStats, TransportKind};
 use crate::reorder::ReorderBuffer;
 mod batch;
+mod lanes;
+use lanes::Lanes;
 mod probe;
 mod protection;
 use crate::scheduler::{EedScheduler, SchedulerConfig, SchedulingMode};
@@ -196,12 +198,14 @@ impl TxState {
 }
 
 struct PathIo {
+    lanes: Option<Box<Lanes>>,
     sender: PathSender,
     rx: Arc<PathRxCounters>,
 }
 
 #[derive(Default)]
 struct PathRxCounters {
+    bulk_flows: AtomicU64,
     bytes: AtomicU64,
     packets: AtomicU64,
 }
@@ -221,6 +225,7 @@ struct RxHandlers {
 }
 
 struct RxLoop {
+    secondary: bool,
     tcp_gso: bool,
     updates: watch::Receiver<RxHandlers>,
     handlers: RxHandlers,
@@ -233,6 +238,7 @@ impl RxLoop {
     fn new(mut updates: watch::Receiver<RxHandlers>) -> Self {
         let handlers = updates.borrow_and_update().clone();
         Self {
+            secondary: false,
             tcp_gso: false,
             updates,
             handlers,
@@ -493,6 +499,7 @@ impl PeerSession {
             );
             st.path_stats.push(stats);
             st.path_senders.push(PathIo {
+                lanes: None,
                 sender: PathSender::Quic(conn.clone()),
                 rx: rx.clone(),
             });
@@ -527,12 +534,28 @@ impl PeerSession {
         let mut hello = self.build_peer_hello(inner_mtu);
         let local = self.local_gso.load(Ordering::Relaxed);
         if local {
-            hello.capabilities |= mesh_protocol::gso::CAP_TCP_GSO;
+            hello.capabilities |=
+                mesh_protocol::gso::CAP_TCP_GSO | mesh_protocol::CAP_TCP_MULTI_LANE;
         }
+        let nonce = hello.conn_nonce;
         conn.send_control(&ControlMessage::PeerHello(hello)).await?;
         let remote_msg = conn.recv_control().await?;
         let tcp_gso = local
             && matches!(&remote_msg,ControlMessage::PeerHello(h) if h.capabilities & mesh_protocol::gso::CAP_TCP_GSO !=0 && h.max_recv_payload==inner_mtu);
+        let mut lanes = None;
+        if let ControlMessage::PeerHello(h) = &remote_msg {
+            if h.capabilities & mesh_protocol::CAP_TCP_DATA_LANE != 0 {
+                if !tcp_gso || conn.dial.is_some() {
+                    return Err(TransportError::Tls("incompatible data lane".into()));
+                }
+                return self
+                    .accept_lane(conn, h, nonce, identity.remote_addr.ip())
+                    .await;
+            }
+            if tcp_gso && h.capabilities & mesh_protocol::CAP_TCP_MULTI_LANE != 0 {
+                lanes = Some(Box::new(Lanes::new(conn.dial.take(), nonce, h.conn_nonce)));
+            }
+        }
         self.validate_peer_hello(remote_msg, peer_id)?;
 
         // Simultaneous-dial deduplication keyed by (local_ip, remote_ip, transport)
@@ -583,6 +606,7 @@ impl PeerSession {
             );
             st.path_stats.push(stats);
             st.path_senders.push(PathIo {
+                lanes,
                 sender: PathSender::Tcp(sender.clone()),
                 rx: rx.clone(),
             });
@@ -723,35 +747,40 @@ impl PeerSession {
         prepare: impl FnOnce(&mut TxState) -> Result<Prepared<'a>, TransportError>,
     ) -> Result<u64, TransportError> {
         let now = Instant::now();
-        let (id, sender, frame, duplicate) = {
+        let (id, copy) = {
             let mut st = self.tx.lock().unwrap();
             let mut prepared = prepare(&mut st)?;
             let decision = Self::schedule(&mut st, &mut prepared, now, 1)
                 .ok_or_else(|| TransportError::Closed("no healthy path available".into()))?;
+            let (lane, sender) = st.path_senders[decision.path_idx].route(&prepared);
+            let sender = sender.clone();
             let (frame, duplicate) = Self::datagram(&mut st, prepared, decision.path_idx, now);
-            (
-                decision.path_id,
-                st.path_senders[decision.path_idx].sender.clone(),
-                frame,
-                duplicate,
-            )
+            let copy = duplicate.map(|backup| (backup, frame.clone()));
+            sender.send_data(frame).inspect_err(|err| {
+                Self::record_failure(&mut st, decision.path_id, lane, err, now);
+            })?;
+            (decision.path_id, copy)
         };
-        let copy = duplicate.map(|backup| (backup, frame.clone()));
-        sender.send_data(frame).inspect_err(|err| {
-            Self::record_failure(&mut self.tx.lock().unwrap(), id, err, now);
-        })?;
         if let Some((backup, copy)) = copy {
             let _ = backup.send_data(copy);
         }
         Ok(id)
     }
 
-    fn record_failure(st: &mut TxState, id: u64, err: &TransportError, now: Instant) {
-        if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == id) {
+    fn record_failure(st: &mut TxState, id: u64, lane: usize, err: &TransportError, now: Instant) {
+        if let Some(i) = st.path_stats.iter().position(|p| p.path_id == id) {
+            if lane != 0 && !matches!(err, TransportError::QueueFull) {
+                if let Some(lanes) = &mut st.path_senders[i].lanes {
+                    lanes.remove(lane);
+                }
+                return;
+            }
+            let p = &mut st.path_stats[i];
             if matches!(err, TransportError::QueueFull) {
                 p.record_backpressure(Duration::from_millis(2), now);
             } else {
                 p.mark_down();
+                st.path_senders[i].lanes = None;
                 st.refresh_underlays();
             }
         }
@@ -796,7 +825,11 @@ impl PeerSession {
                         path.last_queue_probe = Some(now);
                         if path.low_latency() && path.effective_rate_bps < 32_000_000. {
                             let delay = q.rtt().as_secs_f64() * 1000.;
-                            path.pacing_gain = (1. + 0.02 * (delay - 9.)).clamp(0.85, 1.5);
+                            if elapsed > Duration::from_millis(100) {
+                                path.restart_until = now + Duration::from_millis(100);
+                            }
+                            let floor = if now < path.restart_until { 1.1 } else { 0.85 };
+                            path.pacing_gain = (1. + 0.02 * (delay - 9.)).clamp(floor, 1.5);
                         } else {
                             path.pacing_gain = 1.;
                         }
@@ -810,12 +843,13 @@ impl PeerSession {
                         };
                         if elapsed >= interval {
                             path.last_queue_probe = Some(now);
-                            let queued = t.queued_bytes(path.include_inflight());
+                            let queued = t.queued_bytes(path.include_inflight())
+                                + st.path_senders[i].extra_queue(Some(path.include_inflight()));
                             path.observe_tcp_drain(queued, now);
                             queued
                         } else {
                             let remaining = path.queue_until.saturating_duration_since(now);
-                            t.buffered_bytes()
+                            (t.buffered_bytes() + st.path_senders[i].extra_queue(None))
                                 .max((remaining.as_secs_f64() * path.effective_rate_bps) as usize)
                         }
                     }
@@ -830,7 +864,13 @@ impl PeerSession {
                         };
                         queued >= budget
                     }
-                    PathSender::Tcp(t) => t.queue_len_approx() >= t.queue_cap() * 3 / 4,
+                    PathSender::Tcp(t) => {
+                        t.queue_len_approx() >= t.queue_cap() * 3 / 4
+                            || st.path_senders[i]
+                                .lanes
+                                .as_ref()
+                                .is_some_and(|l| l.congested())
+                    }
                 };
                 if congested {
                     st.queue_sample = None;
@@ -960,6 +1000,7 @@ impl PeerSession {
             let mut st = self.tx.lock().unwrap();
             if let Some(idx) = st.path_stats.iter().position(|p| p.path_id == path_id) {
                 st.path_stats[idx].mark_down_at(now);
+                st.path_senders[idx].lanes = None;
                 st.refresh_underlays();
                 if let PathSender::Quic(q) = &st.path_senders[idx].sender {
                     downed_quic = Some(q.clone());
@@ -1198,7 +1239,12 @@ impl PeerSession {
                     maybe_data = receiver.data_rx.recv_batch() => {
                         match maybe_data {
                             Some(frames) => {
-                                sess.handle_inbound_batch(path_id, frames, inner_mtu, &mut state, &rx).await;
+                                let barrier = frames.iter().any(|f| lanes::marker(f).is_some());
+                                if barrier {
+                                    sess.receive_barriers(path_id, frames, inner_mtu, &mut state, &rx).await;
+                                } else {
+                                    sess.handle_inbound_batch(path_id, frames, inner_mtu, &mut state, &rx).await;
+                                }
                             },
                             None => {
                                 sess.mark_path_down(path_id).await;
@@ -1315,6 +1361,13 @@ impl PeerSession {
                     } else {
                         None
                     };
+                    let io = &mut st.path_senders[idx];
+                    if let Some(lanes) = &mut io.lanes {
+                        lanes.observe(delta_bytes, win_us);
+                        let incoming = io.rx.bulk_flows.swap(0, Ordering::Relaxed);
+                        lanes.tick(&sess, path_id, now, incoming);
+                        st.path_stats[idx].fast_tcp = lanes.fast(now);
+                    }
                     let sender = &st.path_senders[idx].sender;
                     let recovery_probe = if !sender.is_congested() {
                         st.tails.recovery_burst(&st.path_stats[idx], now)
@@ -1402,6 +1455,10 @@ impl PeerSession {
                         == hdr.packet_seq
                 {
                     continue;
+                }
+                if len > u64::from(inner_mtu) + DATA_HEADER_LEN as u64 && !state.secondary {
+                    rx.bulk_flows
+                        .fetch_or(1 << (hdr.flow_id % 64), Ordering::Relaxed);
                 }
                 frame.advance(DATA_HEADER_LEN);
                 let key = hdr
@@ -1523,8 +1580,11 @@ impl PeerSession {
             ControlMessage::DeliveryReport(rep) => {
                 let now = Instant::now();
                 let mut st = self.tx.lock().unwrap();
-                if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == path_id) {
-                    p.apply_delivery_report(
+                if let Some(i) = st.path_stats.iter().position(|p| p.path_id == path_id) {
+                    if let Some(lanes) = &mut st.path_senders[i].lanes {
+                        lanes.observe(rep.delivered_bytes, rep.window_us);
+                    }
+                    st.path_stats[i].apply_delivery_report(
                         rep.window_us,
                         rep.delivered_bytes,
                         rep.delivered_packets,

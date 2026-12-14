@@ -137,7 +137,12 @@ impl PeerSession {
         ) else {
             return false;
         };
-        let PathSender::Tcp(sender) = st.path_senders[decision.path_idx].sender.clone() else {
+        let io = &mut st.path_senders[decision.path_idx];
+        if let Some(lanes) = &mut io.lanes {
+            lanes.bulk_flow(fid);
+        }
+        let (lane, sender) = io.lane(fid);
+        let PathSender::Tcp(sender) = sender.clone() else {
             unreachable!()
         };
         let mut header = Self::next_ip_header(&mut st, parsed);
@@ -145,7 +150,7 @@ impl PeerSession {
             header.flags |= mesh_protocol::FLAG_REORDER_ELIGIBLE;
         }
         if let Err(err) = sender.try_send_gso(header, buffer, n) {
-            Self::record_failure(&mut st, decision.path_id, &err, now);
+            Self::record_failure(&mut st, decision.path_id, lane, &err, now);
             st.flow_ids.get_mut(&key).unwrap().1 -= 1;
             return false;
         }
@@ -155,7 +160,7 @@ impl PeerSession {
     pub fn send_ip_batch(&self, packets: &[(&[u8], ParsedIpv4)]) -> usize {
         let mut sent = 0;
         for chunk in packets.chunks(64) {
-            let mut groups: Vec<(u64, Burst<'_>)> = Vec::new();
+            let mut groups: Vec<((u64, usize), Burst<'_>)> = Vec::new();
             let mut copies = Vec::new();
             let now = Instant::now();
             {
@@ -172,9 +177,10 @@ impl PeerSession {
                     };
                     sample = 0;
                     let idx = decision.path_idx;
-                    let id = decision.path_id;
+                    let (lane, sender) = st.path_senders[idx].route(&prepared);
+                    let id = (decision.path_id, lane);
                     let group = groups.iter().position(|g| g.0 == id).unwrap_or_else(|| {
-                        groups.push((id, Burst::new(&st.path_senders[idx].sender, chunk.len())));
+                        groups.push((id, Burst::new(sender, chunk.len())));
                         groups.len() - 1
                     });
                     match &mut groups[group].1 {
@@ -196,10 +202,17 @@ impl PeerSession {
                         }
                     }
                 }
+                for ((id, lane), burst) in
+                    groups.extract_if(.., |(_, burst)| matches!(burst, Burst::Tcp(..)))
+                {
+                    if let Err(err) = burst.send(&mut sent) {
+                        Self::record_failure(&mut st, id, lane, &err, now);
+                    }
+                }
             }
-            for (id, burst) in groups {
+            for ((id, lane), burst) in groups {
                 if let Err(err) = burst.send(&mut sent) {
-                    Self::record_failure(&mut self.tx.lock().unwrap(), id, &err, now);
+                    Self::record_failure(&mut self.tx.lock().unwrap(), id, lane, &err, now);
                 }
             }
             for (backup, frame) in copies {

@@ -331,11 +331,6 @@ impl MeshTun {
     pub async fn send_batch(&self, packets: &[bytes::Bytes]) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if self.offload_enabled {
-            let mut writer = self.writer.lock().await;
-            let GroWriter { table, buffers } = writer.get_or_insert_with(|| GroWriter {
-                table: GROTable::new(),
-                buffers: Vec::new(),
-            });
             let mut remaining = packets;
             while !remaining.is_empty() {
                 if remaining[0].first() == Some(&1) {
@@ -346,6 +341,11 @@ impl MeshTun {
                     remaining = &remaining[1..];
                     continue;
                 }
+                let mut writer = self.writer.lock().await;
+                let GroWriter { table, buffers } = writer.get_or_insert_with(|| GroWriter {
+                    table: GROTable::new(),
+                    buffers: Vec::new(),
+                });
                 let n = remaining
                     .iter()
                     .take(IDEAL_BATCH_SIZE)
