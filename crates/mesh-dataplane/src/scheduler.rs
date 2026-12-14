@@ -66,54 +66,36 @@ impl EedScheduler {
         }
     }
 
-    pub fn mode(&self) -> SchedulingMode {
-        self.cfg.mode
+    pub(crate) fn interactive_path(&self, paths: &[PathStats]) -> Option<usize> {
+        self.pinned_path(paths, 64, 0).or_else(|| {
+            self.best_path(paths, 64, true, Instant::now())
+                .map(|(i, _)| i)
+        })
     }
 
-    pub fn set_mode(&mut self, mode: SchedulingMode) {
-        self.cfg.mode = mode;
-    }
-
-    /// Select the best eligible path for a single packet in-place and immediately reserve its send slot.
     #[inline]
-    pub fn select_path(
-        &mut self,
-        paths: &mut [PathStats],
+    fn pinned_path(&self, paths: &[PathStats], wire_bytes: usize, flow_id: u32) -> Option<usize> {
+        if self.cfg.mode != SchedulingMode::PerFlowFallback {
+            return None;
+        }
+        let aff = self.flow_state.get(&flow_id)?;
+        paths
+            .iter()
+            .position(|p| p.path_id == aff.last_path_id && is_path_usable(p, wire_bytes))
+    }
+
+    #[inline]
+    fn best_path(
+        &self,
+        paths: &[PathStats],
         wire_bytes: usize,
-        flow_id: u32,
         is_interactive: bool,
-        is_reorder_eligible: bool,
         now: Instant,
-    ) -> Option<ScheduleDecision> {
+    ) -> Option<(usize, Instant)> {
         let n = paths.len();
         if n == 0 {
             return None;
         }
-
-        // Per-flow fallback mode: stick to flow's last healthy path if available.
-        if self.cfg.mode == SchedulingMode::PerFlowFallback
-            && let Some(aff) = self.flow_state.get(&flow_id)
-            && let Some(idx) = paths
-                .iter()
-                .position(|p| p.path_id == aff.last_path_id && is_path_usable(p, wire_bytes))
-        {
-            let est = estimate_arrival(&paths[idx], wire_bytes, is_interactive, now);
-            reserve_slot(&mut paths[idx], wire_bytes, self.cfg.max_queue_delay, now);
-            self.flow_state.insert(
-                flow_id,
-                FlowAffinity {
-                    last_path_id: paths[idx].path_id,
-                    last_est_arrival: est,
-                },
-            );
-            return Some(ScheduleDecision {
-                path_id: paths[idx].path_id,
-                path_idx: idx,
-                est_arrival_us_from_now: est.saturating_duration_since(now).as_micros() as u64,
-                switched_from_prev: false,
-            });
-        }
-
         let start = self.rr_cursor % n;
         let mut best_idx: Option<usize> = None;
         let mut best_arrival: Option<Instant> = None;
@@ -149,8 +131,54 @@ impl EedScheduler {
             }
         }
 
-        let mut chosen_idx = best_idx?;
-        let mut chosen_arrival = best_arrival?;
+        best_idx.zip(best_arrival)
+    }
+
+    pub fn mode(&self) -> SchedulingMode {
+        self.cfg.mode
+    }
+
+    pub fn set_mode(&mut self, mode: SchedulingMode) {
+        self.cfg.mode = mode;
+    }
+
+    /// Select the best eligible path for a single packet in-place and immediately reserve its send slot.
+    #[inline]
+    pub fn select_path(
+        &mut self,
+        paths: &mut [PathStats],
+        wire_bytes: usize,
+        flow_id: u32,
+        is_interactive: bool,
+        is_reorder_eligible: bool,
+        now: Instant,
+    ) -> Option<ScheduleDecision> {
+        let n = paths.len();
+        if n == 0 {
+            return None;
+        }
+
+        // Per-flow fallback mode: stick to flow's last healthy path if available.
+        if let Some(idx) = self.pinned_path(paths, wire_bytes, flow_id) {
+            let est = estimate_arrival(&paths[idx], wire_bytes, is_interactive, now);
+            reserve_slot(&mut paths[idx], wire_bytes, self.cfg.max_queue_delay, now);
+            self.flow_state.insert(
+                flow_id,
+                FlowAffinity {
+                    last_path_id: paths[idx].path_id,
+                    last_est_arrival: est,
+                },
+            );
+            return Some(ScheduleDecision {
+                path_id: paths[idx].path_id,
+                path_idx: idx,
+                est_arrival_us_from_now: est.saturating_duration_since(now).as_micros() as u64,
+                switched_from_prev: false,
+            });
+        }
+
+        let (mut chosen_idx, mut chosen_arrival) =
+            self.best_path(paths, wire_bytes, is_interactive, now)?;
 
         // Order protection for inner TCP (reorder-eligible):
         // If choosing a much faster path would jump ahead of this flow's already-in-flight packet

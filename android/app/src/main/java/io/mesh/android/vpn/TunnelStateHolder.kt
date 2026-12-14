@@ -4,6 +4,7 @@ import io.mesh.android.storage.Profile
 import org.json.JSONObject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicLong
 
 enum class TunnelStatus { STOPPED, STARTING, RUNNING, STOPPING, ERROR }
 
@@ -18,11 +19,25 @@ data class TunnelState(
     val snapshot = diagnostics?.let { runCatching { JSONObject(it) }.getOrNull() }
 }
 
+data class ApplyResult(val id: Long, val profileId: String, val error: String? = null)
+
+fun JSONObject.optStringOrNull(key: String): String? =
+    if (isNull(key)) null else optString(key).ifBlank { null }
+
 object TunnelStateHolder {
     private val mutable = MutableStateFlow(TunnelState())
     val state = mutable.asStateFlow()
+    private val applySeq = AtomicLong(0L)
+    private val applyMutable = MutableStateFlow<ApplyResult?>(null)
+    val applyResult = applyMutable.asStateFlow()
+
+    fun nextApplyId(): Long = applySeq.incrementAndGet()
 
     internal fun publish(value: TunnelState) {
         mutable.value = value
+    }
+
+    internal fun publishApply(result: ApplyResult) {
+        applyMutable.value = result
     }
 }

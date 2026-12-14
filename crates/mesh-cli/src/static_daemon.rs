@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::extract::State;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use mesh_dataplane::{
     AddressFamily, PathDiagnostic, PathIdentity, PeerSession, SchedulerConfig, SchedulingMode,
     TransportKind,
 };
+use mesh_node::ping::{PingRequest, PingResponse};
 use mesh_protocol::{DEFAULT_INNER_MTU, DeviceIdentity, NodeId, RootKeyFingerprint, parse_ipv4};
 use mesh_transport::{
     ALPN_MESH_DATA, MemberCertBundle, NetworkCa, QuicTransport, TcpPeerListener,
@@ -358,6 +359,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
     };
     let admin_app = Router::new()
         .route("/admin/peers", get(admin_peers))
+        .route("/admin/ping", post(admin_ping))
         .route("/metrics", get(admin_metrics))
         .with_state(admin_state);
     let admin_listener = tokio::net::TcpListener::bind(cfg.admin_listen).await?;
@@ -444,6 +446,39 @@ struct PeerAdminView {
     node_id: String,
     virtual_ip: String,
     paths: Vec<PathDiagnostic>,
+}
+
+async fn admin_ping(
+    State(st): State<AdminState>,
+    Json(req): Json<PingRequest>,
+) -> Result<Json<PingResponse>, (axum::http::StatusCode, String)> {
+    let result = async {
+        let (id, target) = mesh_node::ping::resolve(
+            &req.target,
+            st.peer_meta.values().map(|p| {
+                (
+                    p.node_id,
+                    mesh_node::ping::PingPeer::new(
+                        p.node_id,
+                        p.virtual_ip,
+                        Some(p.nickname.clone()),
+                    ),
+                )
+            }),
+        )?;
+        let session = st
+            .sessions
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .context("unreachable: no session")?;
+        PingResponse::direct(&req, target, &session).await
+    }
+    .await;
+    result
+        .map(Json)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 async fn admin_peers(State(st): State<AdminState>) -> Json<serde_json::Value> {

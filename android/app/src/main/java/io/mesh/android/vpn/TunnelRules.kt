@@ -20,12 +20,22 @@ fun appRules(mode: SplitTunnelMode, packages: Set<String>, self: String): AppRul
 
 data class Route(val address: String, val prefix: Int)
 
-fun routes(overlay: String, subnets: List<String>, dns: String?): Set<Route> = buildSet {
-    for (cidr in subnets + overlay) {
-        val (address, prefix) = cidr.split('/', limit = 2)
-        add(Route(address, prefix.toInt()))
+fun routes(overlay: String, subnets: List<String>, dns: String?, exitNode: Boolean = false): Set<Route> = buildSet {
+    if (exitNode) {
+        add(Route("0.0.0.0", 0))
+    } else {
+        for (cidr in subnets + overlay) {
+            val (address, prefix) = cidr.split('/', limit = 2)
+            add(Route(address, prefix.toInt()))
+        }
+        if (dns != null) add(Route(dns, 32))
     }
-    if (dns != null) add(Route(dns, 32))
+}
+
+fun dnsServers(dnsIp: String, dnsEnabled: Boolean, exitNode: Boolean): List<String> = when {
+    dnsEnabled -> listOf(dnsIp)
+    exitNode -> listOf("1.1.1.1", "8.8.8.8")
+    else -> emptyList()
 }
 
 fun idleMode(interactive: Boolean, dozing: Boolean) = !interactive || dozing

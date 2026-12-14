@@ -4,6 +4,169 @@ use crate::error::ProtocolError;
 
 use std::net::Ipv4Addr;
 
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HopTrace {
+    pub from_vip: Ipv4Addr,
+    pub to_vip: Ipv4Addr,
+    pub transport: String,
+    pub family: String,
+    pub local_addr: Option<String>,
+    pub remote_addr: Option<String>,
+    pub link_rtt_ms: Option<f32>,
+    pub loss_rate: Option<f32>,
+    pub effective_mbps: Option<f32>,
+    pub hop_overhead_us: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PingFrame {
+    pub ping_id: u64,
+    pub seq: u32,
+    pub is_reply: bool,
+    pub src_vip: Ipv4Addr,
+    pub dst_vip: Ipv4Addr,
+    pub hop_idx: u8,
+    pub hop_count: u8,
+    pub ttl: u8,
+    pub hops: Vec<Ipv4Addr>,
+    #[serde(with = "traces")]
+    pub forward_trace: Vec<HopTrace>,
+    #[serde(with = "traces")]
+    pub return_trace: Vec<HopTrace>,
+}
+
+mod traces {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    type WireHop = (
+        Ipv4Addr,
+        Ipv4Addr,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<f32>,
+        Option<f32>,
+        Option<f32>,
+        Option<u64>,
+    );
+
+    pub fn serialize<S: Serializer>(hops: &[HopTrace], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(hops.iter().map(|h| {
+            (
+                h.from_vip,
+                h.to_vip,
+                &h.transport,
+                &h.family,
+                &h.local_addr,
+                &h.remote_addr,
+                h.link_rtt_ms,
+                h.loss_rate,
+                h.effective_mbps,
+                h.hop_overhead_us,
+            )
+        }))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<HopTrace>, D::Error> {
+        Ok(Vec::<WireHop>::deserialize(d)?
+            .into_iter()
+            .map(
+                |(
+                    from_vip,
+                    to_vip,
+                    transport,
+                    family,
+                    local_addr,
+                    remote_addr,
+                    link_rtt_ms,
+                    loss_rate,
+                    effective_mbps,
+                    hop_overhead_us,
+                )| HopTrace {
+                    from_vip,
+                    to_vip,
+                    transport,
+                    family,
+                    local_addr,
+                    remote_addr,
+                    link_rtt_ms,
+                    loss_rate,
+                    effective_mbps,
+                    hop_overhead_us,
+                },
+            )
+            .collect())
+    }
+}
+
+impl PingFrame {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if !(1..=MAX_FORWARD_HOPS).contains(&self.hops.len())
+            || self.hops.len() != self.hop_count as usize
+            || self.hop_idx >= self.hop_count
+            || self.ttl == 0
+            || self.hops.last() != Some(&self.dst_vip)
+            || self.forward_trace.len() > MAX_FORWARD_HOPS
+            || self.return_trace.len() > MAX_FORWARD_HOPS
+            || (!self.is_reply && !self.return_trace.is_empty())
+        {
+            return Err(ProtocolError::InvalidPing);
+        }
+        for h in self.forward_trace.iter().chain(&self.return_trace) {
+            if !matches!(h.transport.as_str(), "tcp" | "quic" | "unknown")
+                || !matches!(h.family.as_str(), "v4" | "v6" | "unknown")
+                || [&h.local_addr, &h.remote_addr]
+                    .into_iter()
+                    .flatten()
+                    .any(|a| a.parse::<std::net::SocketAddr>().is_err())
+                || [h.link_rtt_ms, h.loss_rate, h.effective_mbps]
+                    .into_iter()
+                    .flatten()
+                    .any(|x| !x.is_finite() || x < 0.)
+                || h.loss_rate.is_some_and(|x| x > 1.)
+            {
+                return Err(ProtocolError::InvalidPing);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_ping_size(size: usize, mtu: u16) -> Result<(), ProtocolError> {
+    if size > mtu as usize {
+        return Err(ProtocolError::FrameTooLarge {
+            size,
+            limit: mtu as usize,
+        });
+    }
+    Ok(())
+}
+
+pub fn encode_ping_frame(frame: &PingFrame, mtu: u16) -> Result<Bytes, ProtocolError> {
+    frame.validate()?;
+    let mut buf = vec![FrameKind::Ping as u8];
+    buf.extend_from_slice(&crate::cbor::to_deterministic_cbor(frame)?);
+    check_ping_size(buf.len(), mtu)?;
+    Ok(buf.into())
+}
+
+pub fn decode_ping_frame(buf: &[u8], mtu: u16) -> Result<PingFrame, ProtocolError> {
+    check_ping_size(buf.len(), mtu)?;
+    let mut payload = buf
+        .strip_prefix(&[FrameKind::Ping as u8])
+        .ok_or(ProtocolError::InvalidPing)?;
+    let frame: PingFrame =
+        ciborium::from_reader(&mut payload).map_err(|_| ProtocolError::InvalidPing)?;
+    if !payload.is_empty() {
+        return Err(ProtocolError::InvalidPing);
+    }
+    frame.validate()?;
+    Ok(frame)
+}
+
 pub const MAX_FORWARD_HOPS: usize = 4;
 pub const FORWARD_BASE_HEADER_LEN: usize = 8;
 pub const MAX_FORWARD_HEADER_LEN: usize = FORWARD_BASE_HEADER_LEN + MAX_FORWARD_HOPS * 4;
@@ -111,6 +274,7 @@ pub enum FrameKind {
     Data = 1,
     Control = 2,
     Forward = 3,
+    Ping = 4,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -121,6 +285,7 @@ impl TryFrom<u8> for FrameKind {
             1 => Ok(Self::Data),
             2 => Ok(Self::Control),
             3 => Ok(Self::Forward),
+            4 => Ok(Self::Ping),
             other => Err(ProtocolError::InvalidFrameKind(other)),
         }
     }

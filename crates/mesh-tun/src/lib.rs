@@ -77,6 +77,69 @@ mod tests {
     }
 
     #[test]
+    fn routing_table_exit_node_precedence_and_anti_spoof() {
+        let a = DeviceIdentity::from_secret_bytes([1u8; 32]).node_id();
+        let b = DeviceIdentity::from_secret_bytes([2u8; 32]).node_id();
+        let gw = DeviceIdentity::from_secret_bytes([3u8; 32]).node_id();
+        let exit = DeviceIdentity::from_secret_bytes([4u8; 32]).node_id();
+
+        let mut rt = RoutingTable::new(
+            [
+                (Ipv4Addr::new(10, 203, 0, 11), a),
+                (Ipv4Addr::new(10, 203, 0, 141), b),
+                (Ipv4Addr::new(10, 203, 0, 69), gw),
+                (Ipv4Addr::new(10, 203, 0, 99), exit),
+            ],
+            vec![("192.168.50.0/24".parse().unwrap(), gw)],
+        )
+        .with_overlay_cidr("10.203.0.0/24".parse().unwrap())
+        .with_exit_node(Some(exit));
+
+        // Member VIP and approved subnet still take precedence over exit node
+        assert_eq!(rt.lookup_with_kind(Ipv4Addr::new(10, 203, 0, 141)), Some((b, false)));
+        assert_eq!(rt.lookup_with_kind(Ipv4Addr::new(192, 168, 50, 42)), Some((gw, false)));
+        // Unassigned overlay CIDR addresses (including network/broadcast) are dropped, never leaked or spoofable
+        for overlay_unassigned in [
+            Ipv4Addr::new(10, 203, 0, 0),
+            Ipv4Addr::new(10, 203, 0, 200),
+            Ipv4Addr::new(10, 203, 0, 255),
+        ] {
+            assert_eq!(rt.lookup(overlay_unassigned), None);
+            assert!(!rt.is_source_authorized(&exit, overlay_unassigned));
+        }
+        // Public and other unicast IPs fall back to exit node
+        assert_eq!(rt.lookup_with_kind(Ipv4Addr::new(1, 1, 1, 1)), Some((exit, true)));
+        assert_eq!(rt.lookup_with_kind(Ipv4Addr::new(192, 168, 1, 1)), Some((exit, true)));
+        // Non-routable local/multicast/broadcast/reserved IPs are never forwarded to exit node
+        for blocked in [
+            Ipv4Addr::new(0, 1, 2, 3),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 1, 1),
+            Ipv4Addr::new(224, 0, 0, 251),
+            Ipv4Addr::new(240, 0, 0, 1),
+            Ipv4Addr::new(255, 255, 255, 255),
+            Ipv4Addr::new(0, 0, 0, 0),
+        ] {
+            assert_eq!(rt.lookup(blocked), None, "expected {blocked} to be dropped");
+            assert!(!rt.is_source_authorized(&exit, blocked));
+        }
+
+        // Exit node can return external traffic, but cannot spoof member VIPs or another gateway's subnet
+        assert!(rt.is_source_authorized(&exit, Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!rt.is_member_or_subnet_source_authorized(&exit, Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(rt.is_source_authorized(&exit, Ipv4Addr::new(10, 203, 0, 99)));
+        assert!(rt.is_member_or_subnet_source_authorized(&exit, Ipv4Addr::new(10, 203, 0, 99)));
+        assert!(!rt.is_source_authorized(&exit, Ipv4Addr::new(10, 203, 0, 141)));
+        assert!(!rt.is_source_authorized(&exit, Ipv4Addr::new(192, 168, 50, 10)));
+        assert!(!rt.is_source_authorized(&b, Ipv4Addr::new(1, 1, 1, 1)));
+
+        // Clearing exit node restores strict behavior
+        rt.set_exit_node(None);
+        assert_eq!(rt.lookup(Ipv4Addr::new(1, 1, 1, 1)), None);
+        assert!(!rt.is_source_authorized(&exit, Ipv4Addr::new(1, 1, 1, 1)));
+    }
+
+    #[test]
     fn route_validation_rejects_default_and_overlaps() {
         let gw1 = DeviceIdentity::from_secret_bytes([10u8; 32]).node_id();
         let gw2 = DeviceIdentity::from_secret_bytes([11u8; 32]).node_id();

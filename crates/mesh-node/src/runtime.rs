@@ -38,11 +38,15 @@ pub struct NodeConfig {
     pub exclude_cidr: Vec<ipnet::IpNet>,
     pub per_flow_fallback: bool,
     pub skip_conflict_check: bool,
+    pub exit_node: Option<NodeId>,
 }
 
 #[derive(Clone)]
 pub struct NodeRuntimeHandle {
     pub(crate) diagnostics: Diagnostics,
+    routing_table: Arc<RwLock<RoutingTable>>,
+    policy_revision: Arc<AtomicU64>,
+    policy_lock: Arc<tokio::sync::Mutex<()>>,
     power: watch::Sender<PowerMode>,
     network: watch::Sender<()>,
     stop: watch::Sender<bool>,
@@ -51,6 +55,23 @@ pub struct NodeRuntimeHandle {
 }
 
 impl NodeRuntimeHandle {
+    pub async fn configured_exit_node(&self) -> Option<NodeId> {
+        *self.diagnostics.exit_node.read().await
+    }
+
+    pub async fn set_exit_node(&self, exit_node: Option<NodeId>) -> Result<()> {
+        anyhow::ensure!(
+            exit_node != Some(self.diagnostics.local_node_id),
+            "cannot use local node as exit node"
+        );
+        let _guard = self.policy_lock.lock().await;
+        *self.diagnostics.exit_node.write().await = exit_node;
+        let snap = self.diagnostics.snapshot.read().await;
+        let effective = resolve_exit_node(self.diagnostics.local_node_id, exit_node, &snap);
+        self.routing_table.write().await.set_exit_node(effective);
+        self.policy_revision.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
     pub fn set_power_mode(&self, mode: PowerMode) {
         self.power.send_if_modified(|old| {
             let changed = *old != mode;
@@ -241,7 +262,13 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     ensure_tun(&tun, &tun_cfg)?;
 
     // Build initial routing table & reconcile approved subnet routes
-    let initial_rt = build_routing_table(overlay_net, &initial_snapshot)?;
+    anyhow::ensure!(
+        args.exit_node != Some(local_node_id),
+        "cannot use local node as exit node"
+    );
+    let exit_node = Arc::new(RwLock::new(args.exit_node));
+    let initial_exit = resolve_exit_node(local_node_id, args.exit_node, &initial_snapshot);
+    let initial_rt = build_routing_table(overlay_net, &initial_snapshot, initial_exit)?;
     let mut applied_routes = None;
     let mut reconcile = move |tun: &MeshTun, snapshot: &NetworkSnapshot| {
         let desired = extract_subnet_set(overlay_net, snapshot);
@@ -330,12 +357,16 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         local_node_id,
         virtual_ip,
     )));
+    let pings = crate::ping::PingWaiters::default();
     let forward_rx = crate::forwarding::Forwarder {
+        pings: pings.clone(),
+        topology: topology_router.clone(),
         local: virtual_ip,
         mtu: inner_mtu,
         allow_relay,
         expired: policy_expired.clone(),
         members: vip_to_node.clone(),
+        routing_table: Some(routing_table.clone()),
         sessions: Arc::downgrade(&sessions),
         fast_sink: Some(fast_sink.0.clone()),
         inbound: inbound_tx.clone(),
@@ -353,7 +384,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     )
     .await;
 
+    let policy_lock = Arc::new(tokio::sync::Mutex::new(()));
     let diagnostics = Diagnostics {
+        pings,
         local_node_id,
         local_ip: virtual_ip,
         mtu: inner_mtu,
@@ -362,7 +395,10 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         datagram_drops: datagram_drops.clone(),
         sessions: sessions.clone(),
         snapshot: current_snapshot.clone(),
+        routing_table: routing_table.clone(),
         topology: topology_router.clone(),
+        exit_node: exit_node.clone(),
+        policy_lock: policy_lock.clone(),
     };
 
     let (power, mut modes) = watch::channel(PowerMode::Active);
@@ -374,6 +410,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let (finished, done) = watch::channel(None);
     let handle = NodeRuntimeHandle {
         diagnostics: diagnostics.clone(),
+        routing_table: routing_table.clone(),
+        policy_revision: policy_revision.clone(),
+        policy_lock: policy_lock.clone(),
         power,
         network,
         stop,
@@ -506,8 +545,32 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                     &forward_rx,
                                 )
                                 .await;
-                                if let Ok(new_rt) = build_routing_table(overlay_net, &new_snap) {
-                                    *routing_table.write().await = new_rt;
+                                {
+                                    let _guard = policy_lock.lock().await;
+                                    let configured_exit = *exit_node.read().await;
+                                    let effective_exit = resolve_exit_node(
+                                        local_node_id,
+                                        configured_exit,
+                                        &new_snap,
+                                    );
+                                    if let Ok(new_rt) = build_routing_table(
+                                        overlay_net,
+                                        &new_snap,
+                                        effective_exit,
+                                    ) {
+                                        *routing_table.write().await = new_rt;
+                                    }
+                                    let members = crate::forwarding::members(&new_snap);
+                                    if *vip_to_node.read().await != members {
+                                        *vip_to_node.write().await = members;
+                                    }
+                                    if let Some(hook) = &platform.interceptor
+                                        && current_snapshot.read().await.members != new_snap.members
+                                    {
+                                        hook.update_members(&new_snap.members);
+                                    }
+                                    *current_snapshot.write().await = new_snap.clone();
+                                    policy_revision.fetch_add(1, Ordering::Release);
                                 }
                                 let current = tun_tx.borrow().clone();
                                 reconcile(&current, &new_snap);
@@ -515,17 +578,6 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                 for session in sessions.read().await.values() {
                                     session.set_probe_interval(mode.probe_interval());
                                 }
-                                let members = crate::forwarding::members(&new_snap);
-                                if *vip_to_node.read().await != members {
-                                    *vip_to_node.write().await = members;
-                                }
-                                if let Some(hook) = &platform.interceptor
-                                    && current_snapshot.read().await.members != new_snap.members
-                                {
-                                    hook.update_members(&new_snap.members);
-                                }
-                                *current_snapshot.write().await = new_snap;
-                                policy_revision.fetch_add(1, Ordering::Release);
                             }
                             Err(e) => warn!(error = %e, "rejected invalid/rollback snapshot"),
                         },
@@ -669,14 +721,28 @@ async fn sync_peer_sessions(
     }
 }
 
-fn build_routing_table(overlay_net: Ipv4Net, snapshot: &NetworkSnapshot) -> Result<RoutingTable> {
+fn resolve_exit_node(
+    local_node_id: NodeId,
+    configured: Option<NodeId>,
+    snapshot: &NetworkSnapshot,
+) -> Option<NodeId> {
+    configured.filter(|id| *id != local_node_id && snapshot.member_by_node_id(id).is_some())
+}
+
+fn build_routing_table(
+    overlay_net: Ipv4Net,
+    snapshot: &NetworkSnapshot,
+    exit_node: Option<NodeId>,
+) -> Result<RoutingTable> {
     let members = snapshot.members.iter().map(|m| (m.virtual_ip, m.node_id));
     let validated = validate_subnet_routes(overlay_net, &snapshot.routes)?;
     let subnets = validated
         .into_iter()
         .map(|(net, gw, _)| (net, gw))
         .collect();
-    Ok(RoutingTable::new(members, subnets))
+    Ok(RoutingTable::new(members, subnets)
+        .with_overlay_cidr(overlay_net)
+        .with_exit_node(exit_node))
 }
 
 fn extract_subnet_set(overlay_net: Ipv4Net, snapshot: &NetworkSnapshot) -> BTreeSet<Ipv4Net> {

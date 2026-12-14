@@ -626,7 +626,7 @@ async fn deliver_frames(
                     return false;
                 }
             },
-            Ok(FrameKind::Data | FrameKind::Forward) => {
+            Ok(FrameKind::Data | FrameKind::Forward | FrameKind::Ping) => {
                 if frames.is_empty() {
                     frames.reserve(READ_BATCH_FRAMES);
                 }

@@ -6,6 +6,7 @@ use crate::frame::{decode_control_frame, encode_control_frame, PROTOCOL_VERSION}
 use crate::identity::{NodeId, RootKeyFingerprint};
 
 /// Capability bitmask advertised in PeerHello.
+pub const CAP_MESH_PING: u32 = 1 << 3;
 pub const CAP_QUIC_DATAGRAM: u32 = 1 << 0;
 pub const CAP_TCP_FRAMED: u32 = 1 << 1;
 pub const CAP_PER_PACKET_SCHED: u32 = 1 << 2;

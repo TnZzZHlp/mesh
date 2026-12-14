@@ -42,6 +42,7 @@ pub struct TopologyRouter {
     local: NodeId,
     vip: Ipv4Addr,
     routes: HashMap<NodeId, ComputedPath>,
+    edges_metrics: HashMap<(NodeId, NodeId), LinkMetric>,
     selected: HashMap<NodeId, Vec<NodeId>>,
 }
 
@@ -52,7 +53,12 @@ impl TopologyRouter {
             vip,
             routes: HashMap::new(),
             selected: HashMap::new(),
+            edges_metrics: HashMap::new(),
         }
+    }
+
+    pub fn edge_metric(&self, from: NodeId, to: NodeId) -> Option<&LinkMetric> {
+        self.edges_metrics.get(&(from, to))
     }
 
     pub fn routes(&self) -> &HashMap<NodeId, ComputedPath> {
@@ -71,11 +77,9 @@ impl TopologyRouter {
                 updated_at: 0,
             },
         );
+        self.edges_metrics.clear();
         let mut edges = HashMap::new();
         for (&id, n) in &nodes {
-            if !n.allow_relay {
-                continue;
-            }
             let penalty = if id == self.local {
                 0.0
             } else {
@@ -84,19 +88,19 @@ impl TopologyRouter {
             let mut out = HashMap::new();
             for m in &n.links {
                 let to = m.neighbor_node_id;
-                if !nodes.contains_key(&to)
-                    || to == self.local
-                    || !m.rtt_ms.is_finite()
-                    || !m.loss_rate.is_finite()
-                {
+                if !m.rtt_ms.is_finite() || !m.loss_rate.is_finite() {
                     continue;
                 }
                 let cost = m.rtt_ms.max(0.5) + m.loss_rate.clamp(0., 1.) * 300. + penalty;
-                out.entry(to)
-                    .and_modify(|v: &mut f32| *v = v.min(cost))
-                    .or_insert(cost);
+                if out.get(&to).is_none_or(|&old| cost < old) {
+                    self.edges_metrics.insert((id, to), m.clone());
+                    out.insert(to, cost);
+                }
             }
-            edges.insert(id, out);
+            if n.allow_relay {
+                out.retain(|to, _| *to != self.local && nodes.contains_key(to));
+                edges.insert(id, out);
+            }
         }
 
         let mut queue = BinaryHeap::from([Reverse((0u32, self.local, Vec::new()))]);

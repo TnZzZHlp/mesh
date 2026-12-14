@@ -63,6 +63,7 @@ pub struct PathStats {
     pub reserved_until: Instant,
     pub writable_at: Instant,
     pub last_probe_ok: Instant,
+    pub down_since: Option<Instant>,
     pub last_delivery_report: Option<Instant>,
     pub last_congestion_at: Option<Instant>,
     pub consecutive_probe_failures: u32,
@@ -98,6 +99,7 @@ impl PathStats {
             reserved_until: now,
             writable_at: now,
             last_probe_ok: now,
+            down_since: None,
             last_delivery_report: None,
             last_congestion_at: None,
             consecutive_probe_failures: 0,
@@ -180,16 +182,25 @@ impl PathStats {
     }
 
     pub fn record_probe_failure(&mut self) {
+        self.record_probe_failure_at(Instant::now());
+    }
+
+    pub fn record_probe_failure_at(&mut self, now: Instant) {
         self.consecutive_probe_failures += 1;
         if self.consecutive_probe_failures >= PROBE_FAILURES_FOR_DOWN {
-            self.state = PathState::Down;
+            self.mark_down_at(now);
         } else if self.state == PathState::Healthy {
             self.state = PathState::Degraded;
         }
     }
 
     pub fn mark_down(&mut self) {
+        self.mark_down_at(Instant::now());
+    }
+
+    pub fn mark_down_at(&mut self, now: Instant) {
         self.state = PathState::Down;
+        self.down_since.get_or_insert(now);
     }
 
     pub fn record_backpressure(&mut self, backoff: Duration, now: Instant) {

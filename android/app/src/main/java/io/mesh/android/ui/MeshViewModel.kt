@@ -123,12 +123,61 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private suspend fun persistAndApply(next: Profile) {
+        val previous = repo.profile(next.id)
+        repo.update(next)
+        if (tunnel.value.profile?.id == next.id && tunnel.value.status == TunnelStatus.RUNNING) {
+            val applyId = TunnelStateHolder.nextApplyId()
+            val result = try {
+                app.startService(
+                    command(MeshVpnService.ACTION_APPLY)
+                        .putExtra(MeshVpnService.EXTRA_PROFILE_ID, next.id)
+                        .putExtra(MeshVpnService.EXTRA_APPLY_ID, applyId)
+                )
+                withTimeoutOrNull(10000) {
+                    TunnelStateHolder.applyResult.first { it?.id == applyId && it.profileId == next.id }
+                }
+            } catch (e: Throwable) {
+                repo.update(previous)
+                throw e
+            }
+            if (result == null) {
+                repo.update(previous)
+                val rollbackId = TunnelStateHolder.nextApplyId()
+                val rollbackResult = runCatching {
+                    app.startService(
+                        command(MeshVpnService.ACTION_APPLY)
+                            .putExtra(MeshVpnService.EXTRA_PROFILE_ID, previous.id)
+                            .putExtra(MeshVpnService.EXTRA_APPLY_ID, rollbackId)
+                    )
+                    withTimeoutOrNull(5000) {
+                        TunnelStateHolder.applyResult.first { it?.id == rollbackId && it.profileId == previous.id }
+                    }
+                }.getOrNull()
+                if (rollbackResult != null && rollbackResult.error == null) {
+                    error("应用配置超时，已回滚至原配置")
+                } else {
+                    val detail = rollbackResult?.error?.let { "：$it" }.orEmpty()
+                    error("应用配置超时，且无法确认运行中 VPN 已恢复原配置$detail，请检查连接状态或重新连接")
+                }
+            }
+            if (result.error != null) {
+                repo.update(previous)
+                error(result.error)
+            }
+        }
+    }
+
     fun save(profile: Profile, excluded: String) = work(done = { page = Page.HOME }) {
         val cidrs = excluded.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
         val next = profile.checked().copy(excludedCidrs = normalizeExcludedCidrs(cidrs))
-        repo.update(next)
-        if (tunnel.value.profile?.id == profile.id && tunnel.value.status == TunnelStatus.RUNNING) {
-            app.startService(command(MeshVpnService.ACTION_APPLY))
-        }
+        persistAndApply(next)
+    }
+
+    fun setExitNode(profileId: String, nodeId: String?) = work {
+        val current = checkNotNull(active)
+        require(current.id == profileId) { "当前网络已切换，请重试" }
+        val next = current.copy(exitNodeId = nodeId).checked()
+        persistAndApply(next)
     }
 }

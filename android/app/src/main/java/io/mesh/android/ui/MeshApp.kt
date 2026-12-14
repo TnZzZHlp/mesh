@@ -103,7 +103,7 @@ fun MeshApp(vm: MeshViewModel = viewModel()) {
                 HorizontalDivider(color = black)
                 key(page) {
                     if (page == Page.SETTINGS) Settings(vm)
-                    else if (page == Page.DIAGNOSTICS) Diagnostics(state)
+                    else if (page == Page.DIAGNOSTICS) Diagnostics(vm, state)
                     else Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         when (page) {

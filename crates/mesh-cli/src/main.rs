@@ -1,6 +1,7 @@
 mod advertisement;
 mod dynamic_daemon;
 mod paths;
+mod ping;
 mod static_daemon;
 mod onboarding;
 mod web_panel;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use advertisement::Advertisement;
@@ -51,6 +52,8 @@ struct PathArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(about = "Probe a mesh peer and report path diagnostics")]
+    Ping(ping::Args),
     /// One-command turnkey mode: auto-create files in OS data dir, create/reuse network,
     /// start controller + bootstrap, auto-approve self, and bring up TUN
     Host {
@@ -746,6 +749,7 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Ping(args) => ping::run(args).await?,
         Commands::Path { action } => match action {
             PathCmd::Show { peer, admin } => {
                 let v = fetch_admin_json(admin, "/admin/peers").await?;
@@ -1014,6 +1018,23 @@ async fn main() -> Result<()> {
 }
 
 pub(crate) async fn fetch_admin_json(admin: SocketAddr, path: &str) -> Result<serde_json::Value> {
+    admin_json(admin, path, Method::GET, Vec::new()).await
+}
+
+async fn post_admin_json(
+    admin: SocketAddr,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> Result<serde_json::Value> {
+    admin_json(admin, path, Method::POST, serde_json::to_vec(body)?).await
+}
+
+async fn admin_json(
+    admin: SocketAddr,
+    path: &str,
+    method: Method,
+    payload: Vec<u8>,
+) -> Result<serde_json::Value> {
     let stream = tokio::net::TcpStream::connect(admin)
         .await
         .with_context(|| format!("connect local daemon admin API at {admin}"))?;
@@ -1023,12 +1044,17 @@ pub(crate) async fn fetch_admin_json(admin: SocketAddr, path: &str) -> Result<se
         let _ = conn.await;
     });
     let req = Request::builder()
-        .method(Method::GET)
+        .method(method)
         .uri(path)
         .header("host", "127.0.0.1")
-        .body(Empty::<bytes::Bytes>::new())?;
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(payload)))?;
     let resp = sender.send_request(req).await?;
+    let status = resp.status();
     let body = resp.into_body().collect().await?.to_bytes();
+    if !status.is_success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&body))
+    }
     Ok(serde_json::from_slice(&body)?)
 }
 

@@ -1,6 +1,7 @@
 mod invite;
 pub use invite::{join_uri, parse_invite};
 mod diagnostics;
+pub mod ping;
 mod discovery;
 mod forwarding;
 mod packets;

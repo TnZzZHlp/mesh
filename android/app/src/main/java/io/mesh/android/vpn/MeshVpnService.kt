@@ -21,6 +21,7 @@ class MeshVpnService : VpnService() {
         const val ACTION_APPLY = "io.mesh.android.APPLY"
         const val ACTION_STOP = "io.mesh.android.STOP"
         const val EXTRA_PROFILE_ID = "profileId"
+        const val EXTRA_APPLY_ID = "applyId"
         private const val CHANNEL = "mesh.vpn"
         private val worker by lazy {
             Handler(HandlerThread("MeshVpn").apply { start() }.looper)
@@ -31,12 +32,17 @@ class MeshVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_APPLY) {
+            val targetProfileId = intent.getStringExtra(EXTRA_PROFILE_ID)
+            val applyId = intent.getLongExtra(EXTRA_APPLY_ID, 0L)
             worker.post {
                 val connection = current
                 if (connection == null) {
+                    if (applyId != 0L) {
+                        TunnelStateHolder.publishApply(ApplyResult(applyId, targetProfileId.orEmpty(), "VPN 未在运行"))
+                    }
                     stopSelfResult(startId)
                 } else {
-                    connection.applySettings(startId)
+                    connection.applySettings(startId, targetProfileId, applyId)
                 }
             }
             return START_NOT_STICKY
@@ -114,7 +120,8 @@ class MeshVpnService : VpnService() {
             TunnelStateHolder.publish(TunnelState(TunnelStatus.STARTING, profile))
             config = prepareTunnel(AndroidConfig(
                 session.identity.absolutePath, session.network.absolutePath,
-                profile.allowRelay, profile.dnsEnabled, profile.dnsUpstreams, profile.excludedCidrs
+                profile.allowRelay, profile.dnsEnabled, profile.dnsUpstreams, profile.excludedCidrs,
+                profile.exitNodeId
             ))
             subnets = config.approvedSubnets
             handle = startTunnel(establishFd(profile, config, subnets), config, this)
@@ -138,35 +145,106 @@ class MeshVpnService : VpnService() {
 
         private val tick = Runnable { enqueue(::refresh) }
 
-        fun applySettings(id: Int) {
+        fun applySettings(id: Int, targetProfileId: String?, applyId: Long) {
             startId = id
+            if (targetProfileId != null && targetProfileId != profile.id) {
+                if (applyId != 0L) {
+                    TunnelStateHolder.publishApply(ApplyResult(applyId, targetProfileId, "当前连接的网络已变更"))
+                }
+                return
+            }
+            val prev = profile
+            var dnsUpdated = false
+            var exitUpdated = false
+            var tunEstablished = false
             try {
                 val next = AndroidProfiles.get(applicationContext).profile(profile.id)
-                handle.setDnsConfig(next.dnsEnabled, next.dnsUpstreams)
-                if (profile.dnsEnabled != next.dnsEnabled ||
-                    profile.splitTunnelMode != next.splitTunnelMode ||
-                    profile.splitTunnelPackages != next.splitTunnelPackages) {
-                    handle.replaceTunFd(establishFd(next, config, subnets))
+                val prevExit = !prev.exitNodeId.isNullOrBlank()
+                val nextExit = !next.exitNodeId.isNullOrBlank()
+                val prevDns = config.dnsIp.takeIf { prev.dnsEnabled }
+                val nextDns = config.dnsIp.takeIf { next.dnsEnabled }
+                val needsTunRebuild =
+                    routes(config.overlayCidr, subnets, prevDns, prevExit) !=
+                        routes(config.overlayCidr, subnets, nextDns, nextExit) ||
+                    dnsServers(config.dnsIp, prev.dnsEnabled, prevExit) !=
+                        dnsServers(config.dnsIp, next.dnsEnabled, nextExit) ||
+                    prev.splitTunnelMode != next.splitTunnelMode ||
+                    prev.splitTunnelPackages != next.splitTunnelPackages
+
+                // Disable conflicting feature before enabling the new one (DNS vs exit node)
+                if (!prevExit && nextExit) {
+                    handle.setDnsConfig(next.dnsEnabled, next.dnsUpstreams)
+                    dnsUpdated = true
+                    if (prev.exitNodeId != next.exitNodeId) {
+                        handle.setExitNode(next.exitNodeId)
+                        exitUpdated = true
+                    }
+                } else {
+                    if (prev.exitNodeId != next.exitNodeId) {
+                        handle.setExitNode(next.exitNodeId)
+                        exitUpdated = true
+                    }
+                    handle.setDnsConfig(next.dnsEnabled, next.dnsUpstreams)
+                    dnsUpdated = true
                 }
+
+                if (needsTunRebuild) {
+                    val newFd = establishFd(next, config, subnets)
+                    tunEstablished = true
+                    handle.replaceTunFd(newFd)
+                }
+
+                // Commit in-memory profile & acknowledge BEFORE non-transactional refresh()
                 profile = next.copy(allowRelay = profile.allowRelay, excludedCidrs = profile.excludedCidrs)
-                refresh()
+                if (applyId != 0L) TunnelStateHolder.publishApply(ApplyResult(applyId, profile.id, null))
+                runCatching { refresh() }
             } catch (error: Throwable) {
-                fail(id, error)
+                val rollbackErrors = mutableListOf<String>()
+                if (tunEstablished) {
+                    runCatching { handle.replaceTunFd(establishFd(prev, config, subnets)) }
+                        .onFailure { rollbackErrors += "TUN 恢复失败: ${it.message}" }
+                }
+                if (!prev.exitNodeId.isNullOrBlank()) {
+                    if (dnsUpdated) runCatching { handle.setDnsConfig(prev.dnsEnabled, prev.dnsUpstreams) }
+                        .onFailure { rollbackErrors += "DNS 回滚失败: ${it.message}" }
+                    if (exitUpdated) runCatching { handle.setExitNode(prev.exitNodeId) }
+                        .onFailure { rollbackErrors += "出口回滚失败: ${it.message}" }
+                } else {
+                    if (exitUpdated) runCatching { handle.setExitNode(prev.exitNodeId) }
+                        .onFailure { rollbackErrors += "出口回滚失败: ${it.message}" }
+                    if (dnsUpdated) runCatching { handle.setDnsConfig(prev.dnsEnabled, prev.dnsUpstreams) }
+                        .onFailure { rollbackErrors += "DNS 回滚失败: ${it.message}" }
+                }
+                profile = prev
+                val base = error.message ?: error.javaClass.simpleName
+                val detail = if (rollbackErrors.isEmpty()) base else "$base（${rollbackErrors.joinToString("；")}）"
+                if (applyId != 0L) {
+                    TunnelStateHolder.publishApply(ApplyResult(applyId, profile.id, detail))
+                }
             }
         }
 
         private fun refresh() {
             worker.removeCallbacks(tick)
-            session.checkpoint()
-            TunnelStateHolder.publish(TunnelState(
-                TunnelStatus.RUNNING, profile, handle.getDiagnostics(), subnets, monitor?.idle == true
-            ))
-            worker.postDelayed(tick, 5000)
+            try {
+                session.checkpoint()
+                TunnelStateHolder.publish(TunnelState(
+                    TunnelStatus.RUNNING, profile, handle.getDiagnostics(), subnets, monitor?.idle == true
+                ))
+            } finally {
+                if (current === this) worker.postDelayed(tick, 5000)
+            }
         }
 
         override fun onRoutesChanged(subnets: List<String>) = enqueue {
             if (subnets.toSet() != this.subnets.toSet()) {
-                handle.replaceTunFd(establishFd(profile, config, subnets))
+                val exitActive = !profile.exitNodeId.isNullOrBlank()
+                val dns = config.dnsIp.takeIf { profile.dnsEnabled }
+                val oldRoutes = routes(config.overlayCidr, this.subnets, dns, exitActive)
+                val newRoutes = routes(config.overlayCidr, subnets, dns, exitActive)
+                if (oldRoutes != newRoutes) {
+                    handle.replaceTunFd(establishFd(profile, config, subnets))
+                }
                 this.subnets = subnets
                 refresh()
             }

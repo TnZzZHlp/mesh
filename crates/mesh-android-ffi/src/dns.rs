@@ -91,6 +91,10 @@ impl LocalDns {
         Ok(dns)
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.config.borrow().is_some()
+    }
+
     pub fn configure(&self, enabled: bool, upstreams: Vec<String>) -> Result<()> {
         ensure!(upstreams.len() <= 8, "too many DNS upstreams");
         let mut servers = Vec::new();

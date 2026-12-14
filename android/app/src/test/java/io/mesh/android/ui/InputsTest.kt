@@ -51,4 +51,20 @@ class InputsTest {
             p.copy(splitTunnelPackages = setOf(selfPackage)).checked()
         }
     }
+
+    @Test fun exitNodeIdValidationAndNormalization() {
+        val selfId = "a".repeat(64)
+        val peerId = "B".repeat(64)
+        assertNull(normalizeExitNodeId(null, selfId))
+        assertNull(normalizeExitNodeId("   ", selfId))
+        assertEquals(peerId.lowercase(), normalizeExitNodeId(" $peerId ", selfId))
+        assertThrows(IllegalArgumentException::class.java) { normalizeExitNodeId("short", selfId) }
+        assertThrows(IllegalArgumentException::class.java) { normalizeExitNodeId("g".repeat(64), selfId) }
+        assertThrows(IllegalArgumentException::class.java) { normalizeExitNodeId(selfId, selfId) }
+        val p = Profile("a", "name", "phone", id, nodeId = selfId, exitNodeId = " $peerId ")
+        assertEquals(peerId.lowercase(), p.checked().exitNodeId)
+        assertThrows(IllegalArgumentException::class.java) {
+            p.copy(dnsEnabled = true).checked()
+        }
+    }
 }

@@ -9,9 +9,10 @@ internal fun VpnService.establishFd(profile: Profile, config: TunnelConfig, subn
         .setSession(profile.name)
         .addAddress(config.virtualIp, config.prefixLen.toInt())
         .setMtu(config.mtu.toInt())
+    val exitActive = !profile.exitNodeId.isNullOrBlank()
     val dns = config.dnsIp.takeIf { profile.dnsEnabled }
-    if (dns != null) builder.addDnsServer(dns)
-    routes(config.overlayCidr, subnets, dns).forEach { builder.addRoute(it.address, it.prefix) }
+    dnsServers(config.dnsIp, profile.dnsEnabled, exitActive).forEach { builder.addDnsServer(it) }
+    routes(config.overlayCidr, subnets, dns, exitActive).forEach { builder.addRoute(it.address, it.prefix) }
     when (val rules = appRules(profile.splitTunnelMode, profile.splitTunnelPackages, packageName)) {
         is AppRules.Allowed -> rules.packages.forEach { builder.addAllowedApplication(it) }
         is AppRules.Disallowed -> rules.packages.forEach { builder.addDisallowedApplication(it) }

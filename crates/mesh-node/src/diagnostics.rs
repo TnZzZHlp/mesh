@@ -14,6 +14,7 @@ use std::{
 use tokio::sync::RwLock;
 #[derive(Clone)]
 pub(crate) struct Diagnostics {
+    pub(crate) pings: crate::ping::PingWaiters,
     pub(crate) topology: Arc<RwLock<mesh_dataplane::TopologyRouter>>,
     pub(crate) local_node_id: NodeId,
     pub(crate) local_ip: Ipv4Addr,
@@ -23,6 +24,9 @@ pub(crate) struct Diagnostics {
     pub(crate) datagram_drops: Arc<AtomicU64>,
     pub(crate) sessions: Arc<RwLock<HashMap<NodeId, Arc<PeerSession>>>>,
     pub(crate) snapshot: Arc<RwLock<NetworkSnapshot>>,
+    pub(crate) routing_table: Arc<RwLock<mesh_tun::RoutingTable>>,
+    pub(crate) exit_node: Arc<RwLock<Option<NodeId>>>,
+    pub(crate) policy_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Serialize)]
@@ -44,7 +48,15 @@ impl NodeRuntimeHandle {
 
     pub async fn snapshot(&self) -> serde_json::Value {
         let st = &self.diagnostics;
-        let snap = st.snapshot.read().await;
+        let (snap, policy_expired, configured_exit, effective_exit) = {
+            let _guard = st.policy_lock.lock().await;
+            (
+                st.snapshot.read().await.clone(),
+                st.policy_expired.load(Ordering::Relaxed),
+                *st.exit_node.read().await,
+                st.routing_table.read().await.exit_node(),
+            )
+        };
         let sessions = st.sessions.read().await;
         let mut peers = Vec::new();
         for m in &snap.members {
@@ -63,12 +75,35 @@ impl NodeRuntimeHandle {
                 paths,
             });
         }
+        let exit_status = match (configured_exit, policy_expired, effective_exit) {
+            (None, _, _) => "disabled",
+            (Some(_), true, _) => "policy_expired",
+            (Some(_), false, None) => "not_member",
+            (Some(_), false, Some(exit_id)) => {
+                let exit_hex = exit_id.to_hex();
+                let reachable = peers.iter().any(|p| {
+                    p.node_id == exit_hex
+                        && p.paths.iter().any(|path| {
+                            matches!(
+                                path.state,
+                                mesh_dataplane::PathState::Healthy
+                                    | mesh_dataplane::PathState::Degraded
+                            )
+                        })
+                });
+                if reachable { "active" } else { "unreachable" }
+            }
+        };
         serde_json::json!({
             "local_node_id": st.local_node_id.to_hex(),
             "local_ip": st.local_ip.to_string(),
             "mtu": st.mtu,
             "revision": snap.revision,
-            "policy_expired": st.policy_expired.load(Ordering::Relaxed),
+            "policy_expired": policy_expired,
+            "exit_node": effective_exit.map(|id| id.to_hex()),
+            "configured_exit_node": configured_exit.map(|id| id.to_hex()),
+            "effective_exit_node": effective_exit.map(|id| id.to_hex()),
+            "exit_status": exit_status,
             "peers": peers
         })
     }

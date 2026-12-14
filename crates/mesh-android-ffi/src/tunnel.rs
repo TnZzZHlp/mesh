@@ -6,12 +6,13 @@ use crate::{
 use anyhow::{Result, ensure};
 use ipnet::{IpNet, Ipv4Net};
 use mesh_node::{InjectedInterfaces, NodeConfig, NodePlatform, NodeRuntimeHandle, PowerMode};
+use mesh_protocol::NodeId;
 use mesh_tun::{MeshTun, TunConfig};
 use std::{
     collections::BTreeSet,
     os::fd::{FromRawFd, IntoRawFd, OwnedFd},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -25,6 +26,17 @@ pub struct AndroidConfig {
     pub dns_enabled: bool,
     pub upstreams: Vec<String>,
     pub excluded_cidrs: Vec<String>,
+    pub exit_node_id: Option<String>,
+}
+
+fn parse_exit_node(value: Option<&str>) -> Result<Option<NodeId>> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let node_id: NodeId = raw
+        .parse()
+        .map_err(|_| anyhow::anyhow!("无效的出口节点 Node ID：{raw}"))?;
+    Ok(Some(node_id))
 }
 
 fn parse_exclusions(values: &[String]) -> Result<Vec<IpNet>> {
@@ -49,6 +61,11 @@ pub fn normalize_excluded_cidrs(values: Vec<String>) -> Result<Vec<String>, Mesh
 impl AndroidConfig {
     fn node(&self) -> Result<NodeConfig> {
         validate_paths(&self.identity_path, &self.state_path)?;
+        let exit_node = parse_exit_node(self.exit_node_id.as_deref())?;
+        ensure!(
+            !(self.dns_enabled && exit_node.is_some()),
+            "开启全局出口节点时不能同时启用本地 DNS，避免上游 DNS 绕过出口节点"
+        );
         Ok(NodeConfig {
             identity_path: self.identity_path.clone().into(),
             state_path: self.state_path.clone().into(),
@@ -61,6 +78,7 @@ impl AndroidConfig {
             exclude_cidr: parse_exclusions(&self.excluded_cidrs)?,
             per_flow_fallback: false,
             skip_conflict_check: true,
+            exit_node,
         })
     }
 }
@@ -141,6 +159,7 @@ pub struct MeshAndroidHandle {
     tun: TunConfig,
     interfaces: Arc<InjectedInterfaces>,
     dns: Arc<LocalDns>,
+    config_lock: Mutex<()>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -201,6 +220,7 @@ pub fn start_tunnel(
         tun,
         interfaces,
         dns,
+        config_lock: Mutex::new(()),
         stopped: stopped.clone(),
     });
     rt.spawn(async move {
@@ -258,7 +278,27 @@ impl MeshAndroidHandle {
 
     pub fn set_dns_config(&self, enabled: bool, upstreams: Vec<String>) -> Result<(), MeshError> {
         self.active()?;
+        let _guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if enabled && runtime()?.block_on(self.node.configured_exit_node()).is_some() {
+            return Err(anyhow::anyhow!(
+                "开启全局出口节点时不能同时启用本地 DNS，避免上游 DNS 绕过出口节点"
+            )
+            .into());
+        }
         Ok(self.dns.configure(enabled, upstreams)?)
+    }
+
+    pub fn set_exit_node(&self, node_id: Option<String>) -> Result<(), MeshError> {
+        self.active()?;
+        let parsed = parse_exit_node(node_id.as_deref())?;
+        let _guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if parsed.is_some() && self.dns.is_enabled() {
+            return Err(anyhow::anyhow!(
+                "开启全局出口节点时不能同时启用本地 DNS，避免上游 DNS 绕过出口节点"
+            )
+            .into());
+        }
+        Ok(runtime()?.block_on(self.node.set_exit_node(parsed))?)
     }
 
     pub fn get_diagnostics(&self) -> Result<String, MeshError> {

@@ -7,6 +7,8 @@ pub enum ProtocolError {
 
     #[error("invalid frame kind: {0}")]
     InvalidFrameKind(u8),
+    #[error("invalid ping frame")]
+    InvalidPing,
     #[error("invalid forward frame")]
     InvalidForward,
 

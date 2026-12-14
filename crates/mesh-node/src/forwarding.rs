@@ -13,6 +13,7 @@ use std::{
 };
 use tokio::sync::{RwLock, mpsc};
 
+pub(crate) mod ping;
 #[cfg(test)]
 mod tests;
 
@@ -82,11 +83,14 @@ pub async fn refresh_topology(
 }
 
 pub struct Forwarder {
+    pub(crate) pings: crate::ping::PingWaiters,
+    pub topology: Arc<RwLock<mesh_dataplane::TopologyRouter>>,
     pub local: Ipv4Addr,
     pub mtu: u16,
     pub allow_relay: bool,
     pub expired: Arc<AtomicBool>,
     pub members: Arc<RwLock<VipMap>>,
+    pub routing_table: Option<Arc<RwLock<mesh_tun::RoutingTable>>>,
     pub sessions: Weak<Sessions>,
     pub fast_sink: Option<mesh_dataplane::FastRxSink>,
     pub inbound: mpsc::Sender<(NodeId, Bytes)>,
@@ -109,6 +113,12 @@ impl Forwarder {
         if self.expired.load(Ordering::Relaxed) {
             return;
         }
+        if frame.first() == Some(&(mesh_protocol::FrameKind::Ping as u8)) {
+            if let Ok(ping) = mesh_protocol::decode_ping_frame(&frame, self.mtu) {
+                let _ = self.receive_ping(peer, ping).await;
+            }
+            return;
+        }
         let Ok((h, payload)) = decode_forward_frame(&frame, self.mtu) else {
             return;
         };
@@ -126,6 +136,18 @@ impl Forwarder {
         }
         if h.hop_idx + 1 == h.hop_count {
             drop(members);
+            if let Some(ref rt) = self.routing_table {
+                let Ok(src_ip) = mesh_protocol::parse_ipv4_source(payload) else {
+                    return;
+                };
+                if !rt
+                    .read()
+                    .await
+                    .is_member_or_subnet_source_authorized(&src, src_ip)
+                {
+                    return;
+                }
+            }
             if let Some(ref sink) = self.fast_sink
                 && sink(src, payload)
             {

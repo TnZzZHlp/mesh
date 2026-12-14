@@ -11,17 +11,17 @@ mod topology;
 pub use topology::{LinkMetric, NodeLinkReport};
 
 pub use control::{
-    CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM, CAP_TCP_FRAMED, ControlMessage,
+    CAP_MESH_PING, CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM, CAP_TCP_FRAMED, ControlMessage,
     DeliveryReport, PeerHello, ProbePing, ProbePong,
 };
 pub use error::ProtocolError;
 pub use frame::{
     CONTROL_HEADER_LEN, DATA_HEADER_LEN, DEFAULT_INNER_MTU, DataHeader, FLAG_INTERACTIVE,
-    FLAG_REORDER_ELIGIBLE, FORWARD_BASE_HEADER_LEN, ForwardHeader, FrameKind,
-    MAX_CONTROL_FRAME_LEN, MAX_FORWARD_HEADER_LEN, MAX_FORWARD_HOPS, PROTOCOL_VERSION,
+    FLAG_REORDER_ELIGIBLE, FORWARD_BASE_HEADER_LEN, ForwardHeader, FrameKind, HopTrace,
+    MAX_CONTROL_FRAME_LEN, MAX_FORWARD_HEADER_LEN, MAX_FORWARD_HOPS, PROTOCOL_VERSION, PingFrame,
     advance_forward_frame, decode_control_frame, decode_data_frame, decode_forward_frame,
-    encode_control_frame, encode_data_datagram, encode_forward_frame, validate_tcp_frame_len,
-    wrap_tcp_frame,
+    decode_ping_frame, encode_control_frame, encode_data_datagram, encode_forward_frame,
+    encode_ping_frame, validate_tcp_frame_len, wrap_tcp_frame,
 };
 pub use identity::{
     DeviceIdentity, NodeId, RootKeyFingerprint, sign_with_domain, verify_with_domain,
@@ -40,6 +40,83 @@ pub use snapshot::{
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn ping_frame_limits_and_roundtrip() {
+        let [src, relay, dst] = [1, 2, 3].map(|n| Ipv4Addr::new(10, 0, 0, n));
+        let frame = PingFrame {
+            ping_id: u64::MAX,
+            seq: 9,
+            is_reply: false,
+            src_vip: src,
+            dst_vip: dst,
+            hop_idx: 0,
+            hop_count: 2,
+            ttl: 4,
+            hops: vec![relay, dst],
+            forward_trace: vec![HopTrace {
+                from_vip: src,
+                to_vip: relay,
+                transport: "tcp".into(),
+                family: "v6".into(),
+                local_addr: None,
+                remote_addr: Some("[::1]:9000".into()),
+                link_rtt_ms: Some(1.5),
+                loss_rate: Some(0.),
+                effective_mbps: Some(90.),
+                hop_overhead_us: None,
+            }],
+            return_trace: vec![],
+        };
+        let encoded = encode_ping_frame(&frame, DEFAULT_INNER_MTU).unwrap();
+        assert_eq!(FrameKind::try_from(encoded[0]).unwrap(), FrameKind::Ping);
+        assert_eq!(
+            decode_ping_frame(&encoded, DEFAULT_INNER_MTU).unwrap(),
+            frame
+        );
+        assert_eq!(
+            encoded,
+            encode_ping_frame(&frame, DEFAULT_INNER_MTU).unwrap()
+        );
+        assert!(encode_ping_frame(&frame, 20).is_err());
+        assert!(decode_ping_frame(&encoded, 20).is_err());
+        let mut trailing = encoded.to_vec();
+        trailing.push(0);
+        assert!(decode_ping_frame(&trailing, DEFAULT_INNER_MTU).is_err());
+        for invalid in [
+            PingFrame {
+                hop_idx: 2,
+                ..frame.clone()
+            },
+            PingFrame {
+                ttl: 0,
+                ..frame.clone()
+            },
+            PingFrame {
+                hop_count: 0,
+                hops: vec![],
+                ..frame.clone()
+            },
+            PingFrame {
+                hop_count: 1,
+                ..frame.clone()
+            },
+            PingFrame {
+                hops: vec![dst; 5],
+                hop_count: 5,
+                ..frame.clone()
+            },
+            PingFrame {
+                forward_trace: vec![frame.forward_trace[0].clone(); 5],
+                ..frame.clone()
+            },
+        ] {
+            assert!(encode_ping_frame(&invalid, DEFAULT_INNER_MTU).is_err());
+            let mut raw = vec![4];
+            ciborium::into_writer(&invalid, &mut raw).unwrap();
+            assert!(decode_ping_frame(&raw, DEFAULT_INNER_MTU).is_err());
+        }
+    }
 
     #[test]
     fn node_id_deterministic_and_debug_redacts_key() {

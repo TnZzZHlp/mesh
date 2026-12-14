@@ -11,19 +11,22 @@ use std::{
 pub trait NetworkInterfaceProvider: Send + Sync {
     fn addresses(&self, own_tun: &str) -> Vec<IpAddr>;
 }
+fn is_ignored_interface(name: &str, own_tun: &str) -> bool {
+    name == own_tun
+        || name.starts_with("zt")
+        || name.starts_with("veth")
+        || name.starts_with("docker")
+        || name.starts_with("podman")
+        || name.starts_with("dae")
+}
+
 pub struct SystemInterfaces;
 impl NetworkInterfaceProvider for SystemInterfaces {
     fn addresses(&self, own_tun: &str) -> Vec<IpAddr> {
         let mut ips: Vec<IpAddr> = Vec::new();
         if let Ok(ifaces) = if_addrs::get_if_addrs() {
             for iface in ifaces {
-                if iface.is_loopback()
-                    || iface.name == own_tun
-                    || iface.name.starts_with("zt")
-                    || iface.name.starts_with("veth")
-                    || iface.name.starts_with("docker")
-                    || iface.name.starts_with("podman")
-                {
+                if iface.is_loopback() || is_ignored_interface(&iface.name, own_tun) {
                     continue;
                 }
                 let ip = iface.ip();
@@ -130,6 +133,21 @@ impl Default for NodePlatform {
             routes: Arc::new(SystemRoutes),
             interceptor: None,
             open_tun: Box::new(|config| Ok(MeshTun::open(config)?)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ignored_interface;
+
+    #[test]
+    fn ignores_virtual_proxy_and_container_interfaces() {
+        for name in ["mesh0", "ztvwh2cuft", "veth1234", "docker0", "podman0", "dae0"] {
+            assert!(is_ignored_interface(name, "mesh0"), "should ignore {name}");
+        }
+        for name in ["eth0", "ens18", "enp3s0", "wlan0", "pppoe-wan"] {
+            assert!(!is_ignored_interface(name, "mesh0"), "should allow {name}");
         }
     }
 }

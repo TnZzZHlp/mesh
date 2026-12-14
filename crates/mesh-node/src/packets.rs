@@ -126,20 +126,26 @@ pub(crate) async fn outbound(
                     _ => false,
                 };
                 if !hit {
-                    let next_hop = routing_table.read().await.lookup(parsed.dst_ip);
-                    cached_route = if let Some(nh) = next_hop
+                    let next_hop = routing_table.read().await.lookup_with_kind(parsed.dst_ip);
+                    cached_route = if let Some((nh, via_exit)) = next_hop
                         && nh != local_node_id
                     {
-                        let (nh, header) = topology_router
-                            .read()
-                            .await
-                            .routes()
-                            .get(&nh)
-                            .and_then(|p| {
-                                p.forward_header(virtual_ip)
-                                    .map(|h| (p.next_hop_node_id, Some(h)))
-                            })
-                            .unwrap_or((nh, None));
+                        let (nh, header) = if via_exit {
+                            // Exit-node traffic must use end-to-end mTLS PeerSession directly
+                            // (including mTLS RelayTcp), never unauthenticated multi-hop forwarding.
+                            (nh, None)
+                        } else {
+                            topology_router
+                                .read()
+                                .await
+                                .routes()
+                                .get(&nh)
+                                .and_then(|p| {
+                                    p.forward_header(virtual_ip)
+                                        .map(|h| (p.next_hop_node_id, Some(h)))
+                                })
+                                .unwrap_or((nh, None))
+                        };
                         sessions
                             .read()
                             .await

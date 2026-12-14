@@ -17,6 +17,23 @@ async fn connect(
     left: &DeviceIdentity,
     right: &DeviceIdentity,
 ) -> (Arc<PeerSession>, Arc<PeerSession>) {
+    let (tx, rx, client, server, a, b) = pair(ca, left, right).await;
+    tokio::try_join!(tx.attach_tcp_path(client, a), rx.attach_tcp_path(server, b)).unwrap();
+    (tx, rx)
+}
+
+async fn pair(
+    ca: &NetworkCa,
+    left: &DeviceIdentity,
+    right: &DeviceIdentity,
+) -> (
+    Arc<PeerSession>,
+    Arc<PeerSession>,
+    mesh_transport::TcpPeerConn,
+    mesh_transport::TcpPeerConn,
+    PathIdentity,
+    PathIdentity,
+) {
     let a = ca.issue_member_cert(left).unwrap();
     let b = ca.issue_member_cert(right).unwrap();
     let listener = TcpPeerListener::bind(
@@ -57,12 +74,7 @@ async fn connect(
         local_addr: None,
         remote_addr,
     };
-    tokio::try_join!(
-        tx.attach_tcp_path(client.unwrap(), path(addr)),
-        rx.attach_tcp_path(server, path(remote))
-    )
-    .unwrap();
-    (tx, rx)
+    (tx, rx, client.unwrap(), server, path(addr), path(remote))
 }
 
 #[tokio::test]
@@ -81,11 +93,17 @@ async fn two_tcp_hops_deliver_original_ipv4_and_source_identity() {
     let (inbound, mut delivery) = mpsc::channel(4);
     let worker = |local, allow_relay, inbound| {
         Forwarder {
+            pings: Default::default(),
+            topology: Arc::new(RwLock::new(TopologyRouter::new(
+                members.try_read().unwrap()[&local],
+                local,
+            ))),
             local,
             mtu: MTU,
             allow_relay,
             expired: Arc::new(AtomicBool::new(false)),
             members: members.clone(),
+            routing_table: None,
             sessions: Arc::downgrade(&sessions),
             fast_sink: None,
             inbound,
@@ -134,4 +152,220 @@ async fn two_tcp_hops_deliver_original_ipv4_and_source_identity() {
     assert_eq!(received.as_ref(), packet);
     let table = mesh_tun::RoutingTable::new([(src, a.node_id()), (relay, r.node_id())], vec![]);
     assert!(table.is_source_authorized(&sender, parse_ipv4(&received).unwrap().src_ip));
+}
+
+use crate::ping::{PingPeer, PingRequest, PingWaiters, relay, topology_trace};
+
+fn request() -> PingRequest {
+    PingRequest {
+        target: "dest".into(),
+        all_paths: false,
+        timeout_ms: 1500,
+        seq: 42,
+    }
+}
+
+#[tokio::test]
+async fn ping_two_and_three_hops_and_denied_relay() {
+    let ca = NetworkCa::generate("ping").unwrap();
+    let devices = [1, 2, 3, 4].map(|n| DeviceIdentity::from_secret_bytes([n; 32]));
+    let ids = devices.each_ref().map(|d| d.node_id());
+    let ips = [1, 2, 3, 4].map(|n| Ipv4Addr::new(10, 0, 0, n));
+    let peers = HashMap::from(ips.map(|ip| {
+        let id = ids[ip.octets()[3] as usize - 1];
+        (ip, (id, PingPeer::new(id, ip, None)))
+    }));
+    let members = Arc::new(RwLock::new(HashMap::from_iter(ips.into_iter().zip(ids))));
+    let link = |i: usize| LinkMetric {
+        neighbor_node_id: ids[i],
+        rtt_ms: 10.,
+        loss_rate: 0.,
+        effective_mbps: 40.,
+    };
+    let mut sessions = ids.map(|_| HashMap::new());
+    for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+        let (ab, ba) = connect(&ca, &devices[a], &devices[b]).await;
+        sessions[a].insert(ids[b], ab);
+        sessions[b].insert(ids[a], ba);
+    }
+    let sessions = sessions.map(|s| Arc::new(RwLock::new(s)));
+    let routers = [0, 1, 2, 3].map(|i| {
+        let mut router = TopologyRouter::new(ids[i], ips[i]);
+        let reports = (0..4)
+            .map(|j| NodeLinkReport {
+                node_id: ids[j],
+                virtual_ip: ips[j],
+                allow_relay: true,
+                links: match j {
+                    1 => vec![link(0), link(2)],
+                    2 => vec![link(3)],
+                    _ => vec![],
+                },
+                updated_at: 0,
+            })
+            .collect();
+        router.update(reports, vec![link(1)]);
+        Arc::new(RwLock::new(router))
+    });
+    let pings = PingWaiters::default();
+    let worker = |i: usize, allow_relay| Forwarder {
+        local: ips[i],
+        mtu: MTU,
+        allow_relay,
+        expired: Arc::new(AtomicBool::new(false)),
+        pings: if i == 0 {
+            pings.clone()
+        } else {
+            PingWaiters::default()
+        },
+        topology: routers[i].clone(),
+        sessions: Arc::downgrade(&sessions[i]),
+        members: members.clone(),
+        routing_table: None,
+        fast_sink: None,
+        inbound: mpsc::channel(1).0,
+    };
+    for i in 0..4 {
+        let handler = worker(i, true).start();
+        for s in sessions[i].read().await.values() {
+            s.set_forward_rx_handler(handler.clone());
+        }
+    }
+    let first = sessions[0].read().await[&ids[1]].clone();
+    let router = routers[0].read().await;
+    for n in [2, 3] {
+        let hops = &router.routes()[&ids[n]].hops_vip;
+        let traces = topology_trace(&peers, &router, ips[0], hops).unwrap();
+        let res = relay(
+            &request(),
+            peers[&ips[n]].1.clone(),
+            &peers,
+            &first,
+            &pings,
+            MTU,
+            traces,
+        )
+        .await
+        .unwrap();
+        assert!(res.rtt_ms.is_some(), "{res:?}");
+        assert_eq!(res.mode, "relay-e2e");
+        assert_eq!(res.forward_hops.len(), n);
+        assert!(res.forward_hops.iter().all(|h| h.trace.transport == "tcp"));
+        assert_eq!(res.return_symmetric, Some(n == 2));
+        assert_eq!(res.return_hops.len(), if n == 2 { 2 } else { 1 });
+    }
+    sessions[1].read().await[&ids[0]].set_forward_rx_handler(worker(1, false).start());
+    let err = pings
+        .exchange(
+            &PingRequest {
+                timeout_ms: 100,
+                ..request()
+            },
+            ips[0],
+            ips[1..3].to_vec(),
+            &first,
+            MTU,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "timeout");
+}
+
+#[tokio::test]
+async fn legacy_first_hop_uses_only_live_control_probe_and_topology() {
+    use mesh_protocol::{ControlMessage, ProbePong};
+    let ca = NetworkCa::generate("legacy").unwrap();
+    let [a, b, c] = [1, 2, 3].map(|n| DeviceIdentity::from_secret_bytes([n; 32]));
+    let (session, _, client, mut server, path, _) = pair(&ca, &a, &b).await;
+    let legacy = async {
+        let ControlMessage::PeerHello(mut hello) = server.recv_control().await.unwrap() else {
+            panic!()
+        };
+        hello.node_id = b.node_id();
+        hello.capabilities &= !mesh_protocol::CAP_MESH_PING;
+        server
+            .send_control(&ControlMessage::PeerHello(hello))
+            .await
+            .unwrap();
+    };
+    let (attached, ()) = tokio::join!(session.attach_tcp_path(client, path), legacy);
+    attached.unwrap();
+    assert!(!session.peer_supports_mesh_ping());
+    let [src, via, dst] = [1, 2, 3].map(|n| Ipv4Addr::new(10, 0, 0, n));
+    let peers = HashMap::from(
+        [(src, &a), (via, &b), (dst, &c)]
+            .map(|(ip, d)| (ip, (d.node_id(), PingPeer::new(d.node_id(), ip, None)))),
+    );
+    let mut router = TopologyRouter::new(a.node_id(), src);
+    let link = |id| LinkMetric {
+        neighbor_node_id: id,
+        rtt_ms: 25.,
+        loss_rate: 0.01,
+        effective_mbps: 45.,
+    };
+    router.update(
+        vec![
+            NodeLinkReport {
+                node_id: b.node_id(),
+                virtual_ip: via,
+                allow_relay: true,
+                links: vec![link(c.node_id())],
+                updated_at: 0,
+            },
+            NodeLinkReport {
+                node_id: c.node_id(),
+                virtual_ip: dst,
+                allow_relay: false,
+                links: vec![],
+                updated_at: 0,
+            },
+        ],
+        vec![link(b.node_id())],
+    );
+    let traces = topology_trace(&peers, &router, src, &[via, dst]).unwrap();
+    let responder = async {
+        loop {
+            if let ControlMessage::ProbePing(p) = server.recv_control().await.unwrap() {
+                server
+                    .send_control(&ControlMessage::ProbePong(ProbePong {
+                        probe_id: p.probe_id,
+                        echo_tx_mono_us: 0,
+                        rx_mono_us: 0,
+                    }))
+                    .await
+                    .unwrap();
+                if p.probe_id >> 63 == 1 {
+                    break;
+                }
+            }
+        }
+    };
+    let req = request();
+    let waiters = PingWaiters::default();
+    let (res, answered) = tokio::join!(
+        relay(
+            &req,
+            peers[&dst].1.clone(),
+            &peers,
+            &session,
+            &waiters,
+            MTU,
+            traces
+        ),
+        tokio::time::timeout(Duration::from_secs(2), responder)
+    );
+    answered.unwrap();
+    let res = res.unwrap();
+    assert_eq!(res.mode, "relay-topology-fallback");
+    assert!(res.rtt_ms.is_none());
+    assert!(res.estimated_rtt_ms.unwrap() >= 25.);
+    assert_eq!(res.forward_hops[1].trace.effective_mbps, Some(45.));
+    let timeout = session
+        .probe_selected_path(Duration::from_millis(20))
+        .await
+        .unwrap();
+    assert_eq!(timeout.error.as_deref(), Some("timeout"));
+    let all = session.probe_all_paths(Duration::from_millis(20)).await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].error.as_deref(), Some("timeout"));
 }

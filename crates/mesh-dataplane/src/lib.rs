@@ -4,7 +4,7 @@ pub mod scheduler;
 pub mod session;
 pub mod topology;
 pub use topology::{ComputedPath, TopologyRouter};
-pub use session::ForwardRxHandler;
+pub use session::{ForwardRxHandler, PathProbeResult};
 
 pub use path::{
     AddressFamily, PathDiagnostic, PathIdentity, PathState, PathStats, TransportKind,
@@ -329,6 +329,18 @@ mod tests {
             .unwrap();
         b_t_task.await.unwrap();
 
+        assert!(sess_a.peer_supports_mesh_ping());
+        let timeout = Duration::from_secs(2);
+        let (selected, all) = tokio::join!(
+            sess_a.probe_selected_path(timeout),
+            sess_a.probe_all_paths(timeout)
+        );
+        let selected = selected.unwrap();
+        assert!(selected.rtt_ms.is_some());
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|p| p.error.is_none() && p.rtt_ms.is_some()));
+        assert!(all.iter().any(|p| p.path.path_id == selected.path.path_id));
+
         // Send packet 1 while both QUIC and TCP are up
         let pkt1 = make_dummy_ipv4_udp([10, 203, 0, 11], [10, 203, 0, 141], b"before-failover");
         sess_a.send_ip_packet(&pkt1).await.unwrap();
@@ -344,11 +356,138 @@ mod tests {
         let pkt2 = make_dummy_ipv4_udp([10, 203, 0, 11], [10, 203, 0, 141], b"after-quic-drop");
         let used_path = sess_a.send_ip_packet(&pkt2).await.unwrap();
         assert_eq!(used_path, tcp_path_id);
+        let remaining = sess_a.probe_all_paths(timeout).await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path.path_id, tcp_path_id);
         let (from2, got2) = tokio::time::timeout(Duration::from_secs(2), b_in_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(from2, a_id.node_id());
         assert_eq!(got2.as_ref(), pkt2.as_slice());
+    }
+
+    #[tokio::test]
+    async fn down_paths_are_deduplicated_on_reconnect_and_capped() {
+        let ca = NetworkCa::generate("down-gc").unwrap();
+        let a_id = DeviceIdentity::from_secret_bytes([21u8; 32]);
+        let b_id = DeviceIdentity::from_secret_bytes([22u8; 32]);
+        let a_bundle = ca.issue_member_cert(&a_id).unwrap();
+        let b_bundle = ca.issue_member_cert(&b_id).unwrap();
+        let root_fp = RootKeyFingerprint([0x66; 32]);
+        let net_uuid = [0x88; 16];
+
+        let (a_in_tx, _a_in_rx) = mpsc::channel(16);
+        let (b_in_tx, _b_in_rx) = mpsc::channel(16);
+        let sess_a = PeerSession::new(
+            a_id.node_id(),
+            1001,
+            b_id.node_id(),
+            net_uuid,
+            root_fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            a_in_tx,
+        );
+        let sess_b = PeerSession::new(
+            b_id.node_id(),
+            2002,
+            a_id.node_id(),
+            net_uuid,
+            root_fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            b_in_tx,
+        );
+
+        let b_tcp = TcpPeerListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            build_server_config(&b_bundle, ALPN_MESH_DATA).unwrap(),
+            DEFAULT_INNER_MTU,
+        )
+        .await
+        .unwrap();
+        let b_tcp_addr = b_tcp.local_addr().unwrap();
+        let a_client_tls = build_client_config(&a_bundle, ALPN_MESH_DATA).unwrap();
+
+        let sess_b_accept = sess_b.clone();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..14 {
+                let (conn, _) = b_tcp.accept().await.unwrap();
+                let _ = sess_b_accept
+                    .attach_tcp_path(
+                        conn,
+                        PathIdentity {
+                            transport: TransportKind::Tcp,
+                            family: AddressFamily::V4,
+                            local_addr: None,
+                            remote_addr: b_tcp_addr,
+                        },
+                    )
+                    .await;
+            }
+        });
+
+        // 1. Reconnect 8 times on the same (local_ip, remote_ip): Down path must be replaced each time.
+        for _ in 0..8 {
+            let conn = connect_tcp_peer(
+                b_tcp_addr,
+                b_id.node_id(),
+                a_client_tls.clone(),
+                DEFAULT_INNER_MTU,
+            )
+            .await
+            .unwrap();
+            let pid = sess_a
+                .attach_tcp_path(
+                    conn,
+                    PathIdentity {
+                        transport: TransportKind::Tcp,
+                        family: AddressFamily::V4,
+                        local_addr: Some("127.0.0.1:0".parse().unwrap()),
+                        remote_addr: b_tcp_addr,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(pid > 0);
+            let diags = sess_a.diagnostics().await;
+            assert_eq!(diags.len(), 1, "expected old Down path to be replaced on reconnect");
+            assert_eq!(diags[0].state, PathState::Healthy);
+            sess_a.mark_path_down(pid).await;
+        }
+
+        // 2. Create 6 distinct Down paths (different remote IPs): retained Down paths must be capped at 4.
+        for i in 1u8..=6 {
+            let conn = connect_tcp_peer(
+                b_tcp_addr,
+                b_id.node_id(),
+                a_client_tls.clone(),
+                DEFAULT_INNER_MTU,
+            )
+            .await
+            .unwrap();
+            let fake_remote: std::net::SocketAddr = format!("198.51.100.{i}:19434").parse().unwrap();
+            let pid = sess_a
+                .attach_tcp_path(
+                    conn,
+                    PathIdentity {
+                        transport: TransportKind::Tcp,
+                        family: AddressFamily::V4,
+                        local_addr: None,
+                        remote_addr: fake_remote,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(pid > 0);
+            sess_a.mark_path_down(pid).await;
+        }
+
+        let diags = sess_a.diagnostics().await;
+        assert_eq!(diags.len(), 4, "retained Down paths must be capped at MAX_RETAINED_DOWN_PATHS");
+        assert!(diags.iter().all(|d| d.state == PathState::Down));
+
+        accept_task.abort();
     }
 }

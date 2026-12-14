@@ -36,6 +36,9 @@ fn disconnected_destination_uses_one_relay() {
         vec![link(2, 150.)],
     );
     assert_eq!(router.routes()[&id(3)].hops_vip, [vip(2), vip(3)]);
+    assert_eq!(router.edge_metric(id(2), id(3)).unwrap().rtt_ms, 80.);
+    router.update(vec![], vec![]);
+    assert!(router.edge_metric(id(2), id(3)).is_none());
 }
 
 #[test]

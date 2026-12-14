@@ -87,11 +87,14 @@ pub fn validate_subnet_routes(
     Ok(parsed)
 }
 
-/// Longest-prefix-match lookup table for overlay members + approved single-owner subnet routes.
+/// Longest-prefix-match lookup table for overlay members, approved single-owner subnet routes,
+/// and an optional default exit node.
 #[derive(Debug, Clone, Default)]
 pub struct RoutingTable {
     members_by_ip: mesh_protocol::packet_map::PacketMap<Ipv4Addr, NodeId>,
+    overlay_cidr: Option<Ipv4Net>,
     subnet_routes: Vec<(Ipv4Net, NodeId)>,
+    exit_node: Option<NodeId>,
 }
 
 impl RoutingTable {
@@ -104,33 +107,108 @@ impl RoutingTable {
         sorted.sort_by(|a, b| b.0.prefix_len().cmp(&a.0.prefix_len()));
         Self {
             members_by_ip: members.into_iter().collect(),
+            overlay_cidr: None,
             subnet_routes: sorted,
+            exit_node: None,
         }
+    }
+
+    pub fn with_overlay_cidr(mut self, overlay_cidr: Ipv4Net) -> Self {
+        self.overlay_cidr = Some(overlay_cidr.trunc());
+        self
+    }
+
+    pub fn with_exit_node(mut self, exit_node: Option<NodeId>) -> Self {
+        self.exit_node = exit_node;
+        self
+    }
+
+    pub fn set_exit_node(&mut self, exit_node: Option<NodeId>) {
+        self.exit_node = exit_node;
+    }
+
+    pub fn exit_node(&self) -> Option<NodeId> {
+        self.exit_node
     }
 
     /// Resolve destination IPv4 to next-hop NodeId. Returns None for unknown destinations (drop, never flood).
     pub fn lookup(&self, dst: Ipv4Addr) -> Option<NodeId> {
+        self.lookup_with_kind(dst).map(|(node, _)| node)
+    }
+
+    /// Resolve destination IPv4 to `(next_hop, via_exit_node)`.
+    /// Member VIPs and approved subnet routes take precedence over the default exit node.
+    /// Unassigned addresses inside `overlay_cidr` are always dropped so internal overlay space
+    /// never leaks to an external exit node.
+    pub fn lookup_with_kind(&self, dst: Ipv4Addr) -> Option<(NodeId, bool)> {
         if let Some(node) = self.members_by_ip.get(&dst) {
-            return Some(*node);
+            return Some((*node, false));
+        }
+        if self.overlay_cidr.is_some_and(|net| net.contains(&dst)) {
+            return None;
         }
         for (net, gw) in &self.subnet_routes {
             if net.contains(&dst) {
-                return Some(*gw);
+                return Some((*gw, false));
             }
+        }
+        if is_exit_routable(dst) {
+            return self.exit_node.map(|exit| (exit, true));
         }
         None
     }
 
-    /// Verify that `peer` is authorized to send packets with source IP `src`:
-    /// either `src` is `peer`'s own virtual IP, or `src` falls inside a subnet route owned by `peer`.
-    pub fn is_source_authorized(&self, peer: &NodeId, src: Ipv4Addr) -> bool {
-        if self.members_by_ip.get(&src) == Some(peer) {
-            return true;
+    /// Verify that `peer` is authorized to send packets with source IP `src` for overlay member
+    /// or approved subnet routes only (excluding exit-node wildcard authorization).
+    pub fn is_member_or_subnet_source_authorized(&self, peer: &NodeId, src: Ipv4Addr) -> bool {
+        if let Some(owner) = self.members_by_ip.get(&src) {
+            return owner == peer;
+        }
+        if self.overlay_cidr.is_some_and(|net| net.contains(&src)) {
+            return false;
         }
         self.subnet_routes
             .iter()
             .any(|(net, gw)| gw == peer && net.contains(&src))
     }
+
+    /// Verify that `peer` is authorized to send packets with source IP `src`:
+    /// - if `src` is an overlay member's virtual IP, only that member is authorized;
+    /// - if `src` falls inside `overlay_cidr` but is unassigned, nobody is authorized;
+    /// - if `src` falls inside an approved subnet route, only that route's gateway is authorized;
+    /// - otherwise, if `peer` is the configured exit node and `src` is a routable unicast IP, it is authorized.
+    pub fn is_source_authorized(&self, peer: &NodeId, src: Ipv4Addr) -> bool {
+        if let Some(owner) = self.members_by_ip.get(&src) {
+            return owner == peer;
+        }
+        if self.overlay_cidr.is_some_and(|net| net.contains(&src)) {
+            return false;
+        }
+        let mut matched_subnet = false;
+        for (net, gw) in &self.subnet_routes {
+            if net.contains(&src) {
+                matched_subnet = true;
+                if gw == peer {
+                    return true;
+                }
+            }
+        }
+        if matched_subnet {
+            return false;
+        }
+        self.exit_node == Some(*peer) && is_exit_routable(src)
+    }
+}
+
+fn is_exit_routable(ip: Ipv4Addr) -> bool {
+    let first = ip.octets()[0];
+    first != 0
+        && first < 240
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_unspecified()
 }
 
 /// Tracks routes explicitly owned by this daemon so exit/revocation/reconciliation

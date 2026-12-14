@@ -104,9 +104,19 @@ fun filterApps(apps: List<InstalledApp>, query: String) = apps.filter {
     it.pkg != selfPackage && (it.label.contains(query, true) || it.pkg.contains(query, true))
 }
 
+fun normalizeExitNodeId(input: String?, localNodeId: String = ""): String? {
+    val value = input?.trim()?.lowercase().orEmpty()
+    if (value.isEmpty()) return null
+    require(value.matches(Regex("[0-9a-f]{64}"))) { "出口节点 Node ID 应为 64 位十六进制字符" }
+    require(localNodeId.isBlank() || value != localNodeId.trim().lowercase()) { "不能将本机设为出口节点" }
+    return value
+}
+
 fun Profile.checked(): Profile {
     val packages = splitTunnelPackages - selfPackage
     require(splitTunnelMode != SplitTunnelMode.INCLUDE || packages.isNotEmpty()) { "白名单至少选择一个应用" }
     require(dnsUpstreams.size <= 8 && dnsUpstreams.all(::validDns)) { "DNS 上游无效，最多 8 个 IP" }
-    return copy(splitTunnelPackages = packages)
+    val normalizedExit = normalizeExitNodeId(exitNodeId, nodeId)
+    require(normalizedExit == null || !dnsEnabled) { "开启全局出口节点时不能同时启用本地 DNS，避免上游 DNS 绕过出口节点" }
+    return copy(splitTunnelPackages = packages, exitNodeId = normalizedExit)
 }

@@ -117,7 +117,7 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
                 ed25519_pubkey: other.public_key_bytes(),
                 virtual_ip: "10.203.0.12".parse()?,
                 roles: vec![MemberRole::Member],
-                nickname: None,
+                nickname: Some("offline".into()),
             },
         ],
         routes: vec![],
@@ -158,6 +158,7 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
         exclude_cidr: Vec::new(),
         per_flow_fallback: false,
         skip_conflict_check: false,
+        exit_node: None,
     };
     let pair = move || -> anyhow::Result<_> {
         let (device, peer) = UnixDatagram::pair()?;
@@ -173,7 +174,42 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
         ..Default::default()
     };
     let handle = start_node(config, platform).await?;
-    assert_eq!(handle.snapshot().await["revision"], 7);
+    let snap = handle.snapshot().await;
+    assert_eq!(snap["revision"], 7);
+    assert!(snap["exit_node"].is_null());
+    assert!(snap["configured_exit_node"].is_null());
+    assert!(snap["effective_exit_node"].is_null());
+    assert_eq!(snap["exit_status"], "disabled");
+    assert!(handle.set_exit_node(Some(member.node_id())).await.is_err());
+    handle.set_exit_node(Some(other.node_id())).await?;
+    let snap = handle.snapshot().await;
+    assert_eq!(snap["exit_node"], other.node_id().to_hex());
+    assert_eq!(snap["configured_exit_node"], other.node_id().to_hex());
+    assert_eq!(snap["effective_exit_node"], other.node_id().to_hex());
+    assert_eq!(snap["exit_status"], "unreachable");
+    let unknown = DeviceIdentity::generate().node_id();
+    handle.set_exit_node(Some(unknown)).await?;
+    let snap = handle.snapshot().await;
+    assert_eq!(snap["configured_exit_node"], unknown.to_hex());
+    assert!(snap["effective_exit_node"].is_null());
+    assert!(snap["exit_node"].is_null());
+    assert_eq!(snap["exit_status"], "not_member");
+    handle.set_exit_node(None).await?;
+    let snap = handle.snapshot().await;
+    assert!(snap["exit_node"].is_null());
+    assert_eq!(snap["exit_status"], "disabled");
+    for target in ["offline", "10.203.0.12", &other.node_id().short_hex()] {
+        let error = handle
+            .ping(crate::ping::PingRequest {
+                target: target.into(),
+                seq: 1,
+                timeout_ms: 100,
+                all_paths: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unreachable"), "{error}");
+    }
     let session = handle.diagnostics.sessions.read().await[&other.node_id()].clone();
     let exchange = async |peer: tokio::net::UnixDatagram| -> anyhow::Result<()> {
         peer.send(b"query").await?;

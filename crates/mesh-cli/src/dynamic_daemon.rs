@@ -1,7 +1,8 @@
 use anyhow::Result;
 use axum::extract::State;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use mesh_node::ping::{PingRequest, PingResponse};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -67,12 +68,14 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
             exclude_cidr: args.paths.exclude_cidr,
             per_flow_fallback: args.per_flow_fallback,
             skip_conflict_check: args.skip_conflict_check,
+            exit_node: None,
         },
         NodePlatform::default(),
     )
     .await?;
     let admin_app = Router::new()
         .route("/admin/peers", get(admin_peers))
+        .route("/admin/ping", post(admin_ping))
         .route("/admin/topology", get(admin_topology))
         .route("/admin/routes", get(admin_routes))
         .route("/metrics", get(admin_metrics))
@@ -91,6 +94,16 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
             Ok(result?)
         }
     }
+}
+
+async fn admin_ping(
+    State(st): State<NodeRuntimeHandle>,
+    Json(req): Json<PingRequest>,
+) -> Result<Json<PingResponse>, (axum::http::StatusCode, String)> {
+    let result = st.ping(req).await;
+    result
+        .map(Json)
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 async fn admin_peers(State(st): State<NodeRuntimeHandle>) -> Json<serde_json::Value> {

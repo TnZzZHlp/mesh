@@ -55,27 +55,53 @@ fun Home(vm: MeshViewModel, state: TunnelState) {
     val context = LocalContext.current
     var deleting by remember { mutableStateOf<Profile?>(null) }
     val active = vm.active
-    val data = state.snapshot
+    val runningThis = active != null && state.status == TunnelStatus.RUNNING && state.profile?.id == active.id
+    val data = if (runningThis) state.snapshot else null
     val status = when (state.status) {
         TunnelStatus.STOPPED -> "未连接"
         TunnelStatus.STARTING -> "正在连接"
-        TunnelStatus.RUNNING -> "已连接"
+        TunnelStatus.RUNNING -> if (runningThis) "已连接" else "未连接"
         TunnelStatus.STOPPING -> "正在断开"
         TunnelStatus.ERROR -> if (state.profile == null || state.profile.id == active?.id) "连接异常" else "未连接"
     }
     if (active != null) {
         Panel {
             Text(active.name, style = MaterialTheme.typography.headlineSmall)
-            Data("$status  /  ${data?.optString("local_ip") ?: "—"}")
-            if (state.status == TunnelStatus.RUNNING) {
+            Data("$status  /  ${data?.optStringOrNull("local_ip") ?: "—"}")
+            if (runningThis) {
                 Text(if (state.idle) "功耗模式 · 节能" else "功耗模式 · 活跃")
             }
             if (state.status == TunnelStatus.ERROR && (state.profile == null || state.profile.id == active.id)) {
                 state.lastError?.let { Text(it) }
             }
             Connect(vm, state)
-            Identifier("Node ID", data?.optString("local_node_id") ?: active.nodeId)
+            Identifier("Node ID", data?.optStringOrNull("local_node_id") ?: active.nodeId)
             if (data == null) Identifier("Request ID", active.requestId)
+            val shownExit = if (data != null) data.optStringOrNull("configured_exit_node") else active.exitNodeId
+            val exitStatus = data?.optStringOrNull("exit_status")
+            shownExit?.let { exitId ->
+                val peers = data?.optJSONArray("peers")
+                var label: String? = null
+                if (peers != null) for (i in 0 until peers.length()) {
+                    val peer = peers.optJSONObject(i) ?: continue
+                    if (peer.optStringOrNull("node_id") == exitId) {
+                        label = "${peer.optString("nickname")} · ${peer.optString("virtual_ip")}"
+                        break
+                    }
+                }
+                val title = when (exitStatus) {
+                    "active" -> "全局出口节点（已生效 · IPv4）"
+                    "unreachable" -> "全局出口节点（对端不可达 · 公网 IPv4 已阻断）"
+                    "not_member" -> "全局出口节点（节点已移出网络 · 公网 IPv4 已阻断）"
+                    "policy_expired" -> "全局出口节点（策略已过期 · 流量已阻断）"
+                    else -> "全局出口节点（IPv4）"
+                }
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                Data(label ?: exitId.take(12))
+                Action("关闭全局出口", enabled = !state.changing && !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                    vm.setExitNode(active.id, null)
+                }
+            }
             Routes(state)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Action("节点与路径") { vm.page = Page.DIAGNOSTICS }

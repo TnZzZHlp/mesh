@@ -103,6 +103,7 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
         dns_enabled: true,
         upstreams: vec![server.local_addr()?.to_string()],
         excluded_cidrs: Vec::new(),
+        exit_node_id: None,
     })?;
     assert_eq!(config.virtual_ip, ip.to_string());
     assert_eq!(config.prefix_len, 24);
@@ -126,6 +127,11 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
         serde_json::from_str::<serde_json::Value>(&handle.get_diagnostics()?)?["revision"],
         7
     );
+    assert!(handle.set_exit_node(Some("not-a-node-id".into())).is_err());
+    assert!(handle.set_exit_node(Some(member.node_id().to_hex())).is_err());
+    let peer_exit = DeviceIdentity::generate().node_id().to_hex();
+    // Local DNS is enabled above; exit node must be rejected to prevent DNS bypass
+    assert!(handle.set_exit_node(Some(peer_exit.clone())).is_err());
     let mut query = vec![
         0x45, 0, 0, 51, 0, 0, 0, 0, 64, 17, 0, 0, 10, 203, 0, 11, 169, 254, 203, 53, 123, 42, 0,
         53, 0, 31, 0, 0,
@@ -143,6 +149,16 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
     assert_eq!(new_client.recv(&mut buf)?, query.len());
     assert_eq!(&buf[28..31], &[1, 0x23, 0x81]);
     handle.set_dns_config(false, vec![])?;
+    handle.set_exit_node(Some(peer_exit.clone()))?;
+    let diag: serde_json::Value = serde_json::from_str(&handle.get_diagnostics()?)?;
+    assert_eq!(diag["configured_exit_node"], peer_exit);
+    assert!(diag["effective_exit_node"].is_null());
+    assert_eq!(diag["exit_status"], "not_member");
+    assert!(handle.set_dns_config(true, vec![]).is_err());
+    handle.set_exit_node(None)?;
+    let diag: serde_json::Value = serde_json::from_str(&handle.get_diagnostics()?)?;
+    assert!(diag["configured_exit_node"].is_null());
+    assert_eq!(diag["exit_status"], "disabled");
     handle.shutdown()?;
     handle.shutdown()?;
     assert_eq!(rx.recv_timeout(timeout)?, "stopped");

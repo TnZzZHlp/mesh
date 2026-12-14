@@ -18,5 +18,6 @@ data class Profile(
     val splitTunnelPackages: Set<String> = emptySet(),
     val nodeId: String = "",
     val requestId: String = "",
-    val excludedCidrs: List<String> = emptyList()
+    val excludedCidrs: List<String> = emptyList(),
+    val exitNodeId: String? = null
 )

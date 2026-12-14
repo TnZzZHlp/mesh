@@ -19,6 +19,8 @@ use tracing::{debug, info, warn};
 
 use crate::path::{PathDiagnostic, PathIdentity, PathState, PathStats, TransportKind};
 use crate::reorder::ReorderBuffer;
+mod probe;
+pub use probe::PathProbeResult;
 use crate::scheduler::{EedScheduler, SchedulerConfig, SchedulingMode};
 
 /// Sender handle for an attached transport path (QUIC or TCP).
@@ -65,6 +67,11 @@ impl PathSender {
     }
 }
 
+/// Keep recently downed paths briefly for diagnostics before pruning them.
+const DOWN_PATH_RETENTION: Duration = Duration::from_secs(60);
+/// Cap retained Down paths per peer so rapid flapping or NAT port churn cannot bloat session state.
+const MAX_RETAINED_DOWN_PATHS: usize = 4;
+
 /// TX-side hot-path state: contiguous `path_stats` slice and reusable `tx_slab` enable
 /// zero-allocation per-packet framing and EED scheduling.
 struct TxState {
@@ -81,6 +88,90 @@ struct TxState {
     /// Parallel contiguous arrays: `path_stats[i]` corresponds to `path_senders[i]`.
     path_stats: Vec<PathStats>,
     path_senders: Vec<PathIo>,
+}
+
+impl TxState {
+    fn remove_path_at(
+        &mut self,
+        idx: usize,
+        removed_ids: &mut Vec<u64>,
+        removed_senders: &mut Vec<PathSender>,
+    ) {
+        let stats = self.path_stats.remove(idx);
+        let io = self.path_senders.remove(idx);
+        removed_ids.push(stats.path_id);
+        removed_senders.push(io.sender);
+    }
+
+    /// Remove historical Down paths matching the same `(transport, local_ip, remote_ip)` before
+    /// attaching a replacement path, preventing unbounded zombie buildup on reconnects.
+    fn remove_down_matching(
+        &mut self,
+        transport: TransportKind,
+        local_ip: Option<std::net::IpAddr>,
+        remote_ip: std::net::IpAddr,
+        removed_ids: &mut Vec<u64>,
+        removed_senders: &mut Vec<PathSender>,
+    ) {
+        let mut idx = 0;
+        while idx < self.path_stats.len() {
+            let p = &self.path_stats[idx];
+            if p.state == PathState::Down
+                && p.identity.transport == transport
+                && p.identity.remote_addr.ip() == remote_ip
+                && p.identity.local_addr.map(|a| a.ip()) == local_ip
+            {
+                self.remove_path_at(idx, removed_ids, removed_senders);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    /// Garbage-collect expired Down paths and enforce `MAX_RETAINED_DOWN_PATHS`.
+    fn prune_down_paths(
+        &mut self,
+        now: Instant,
+        retention: Duration,
+        max_retained: usize,
+        removed_ids: &mut Vec<u64>,
+        removed_senders: &mut Vec<PathSender>,
+    ) {
+        let mut idx = 0;
+        while idx < self.path_stats.len() {
+            let expired = self.path_stats[idx].state == PathState::Down
+                && self.path_stats[idx]
+                    .down_since
+                    .is_some_and(|t| now.saturating_duration_since(t) >= retention);
+            if expired {
+                self.remove_path_at(idx, removed_ids, removed_senders);
+            } else {
+                idx += 1;
+            }
+        }
+
+        let down_count = self
+            .path_stats
+            .iter()
+            .filter(|p| p.state == PathState::Down)
+            .count();
+        if down_count <= max_retained {
+            return;
+        }
+        let mut excess = down_count - max_retained;
+        while excess > 0 {
+            let oldest_idx = self
+                .path_stats
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.state == PathState::Down)
+                .min_by_key(|(_, p)| (p.down_since, p.path_id))
+                .map(|(i, _)| i);
+            let Some(i) = oldest_idx else { break };
+            self.remove_path_at(i, removed_ids, removed_senders);
+            excess -= 1;
+        }
+    }
 }
 
 struct PathIo {
@@ -147,6 +238,8 @@ pub struct PeerSession {
     probe_interval: watch::Sender<Duration>,
     paths_closed: watch::Sender<()>,
     next_path_id: AtomicU64,
+    peer_capabilities: std::sync::atomic::AtomicU32,
+    probe_waiters: Arc<probe::Waiters>,
     tx: Arc<StdMutex<TxState>>,
     rx: Arc<StdMutex<ReorderBuffer>>,
     probes: Arc<StdMutex<HashMap<u64, HashMap<u64, Instant>>>>,
@@ -201,6 +294,8 @@ impl PeerSession {
             paths_closed: watch::Sender::new(()),
             peer_node_id,
             next_path_id: AtomicU64::new(1),
+            peer_capabilities: Default::default(),
+            probe_waiters: Default::default(),
             tx: Arc::new(StdMutex::new(TxState {
                 queue_sample: None,
                 peer_boot_epoch: None,
@@ -315,6 +410,8 @@ impl PeerSession {
         let rx = Arc::new(PathRxCounters::default());
         stats.record_probe_rtt(conn.rtt().max(Duration::from_micros(200)), now);
 
+        let mut removed_ids = Vec::new();
+        let mut removed_senders = Vec::new();
         {
             let mut st = self.tx.lock().unwrap();
             if generation.has_changed().unwrap_or(true) {
@@ -322,6 +419,20 @@ impl PeerSession {
                     "paths reset during handshake".into(),
                 ));
             }
+            st.remove_down_matching(
+                TransportKind::Quic,
+                identity.local_addr.map(|a| a.ip()),
+                identity.remote_addr.ip(),
+                &mut removed_ids,
+                &mut removed_senders,
+            );
+            st.prune_down_paths(
+                now,
+                DOWN_PATH_RETENTION,
+                MAX_RETAINED_DOWN_PATHS,
+                &mut removed_ids,
+                &mut removed_senders,
+            );
             st.path_stats.push(stats);
             st.path_senders.push(PathIo {
                 sender: PathSender::Quic(conn.clone()),
@@ -329,6 +440,7 @@ impl PeerSession {
             });
             st.queue_sample = None;
         }
+        self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
         info!(%peer_id, path_id, ?identity, "attached QUIC path to PeerSession");
 
         self.spawn_quic_path_loops(path_id, conn, inner_mtu, rx);
@@ -381,6 +493,8 @@ impl PeerSession {
         let rx = Arc::new(PathRxCounters::default());
         stats.state = PathState::Healthy;
 
+        let mut removed_ids = Vec::new();
+        let mut removed_senders = Vec::new();
         {
             let mut st = self.tx.lock().unwrap();
             if generation.has_changed().unwrap_or(true) {
@@ -388,6 +502,20 @@ impl PeerSession {
                     "paths reset during handshake".into(),
                 ));
             }
+            st.remove_down_matching(
+                identity.transport,
+                identity.local_addr.map(|a| a.ip()),
+                identity.remote_addr.ip(),
+                &mut removed_ids,
+                &mut removed_senders,
+            );
+            st.prune_down_paths(
+                now,
+                DOWN_PATH_RETENTION,
+                MAX_RETAINED_DOWN_PATHS,
+                &mut removed_ids,
+                &mut removed_senders,
+            );
             st.path_stats.push(stats);
             st.path_senders.push(PathIo {
                 sender: PathSender::Tcp(sender.clone()),
@@ -395,6 +523,7 @@ impl PeerSession {
             });
             st.queue_sample = None;
         }
+        self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
         info!(%peer_id, path_id, ?identity, "attached TCP/TLS path to PeerSession");
 
         self.spawn_tcp_path_loops(path_id, generation, receiver, inner_mtu, rx);
@@ -673,33 +802,73 @@ impl PeerSession {
 
     pub async fn diagnostics(&self) -> Vec<PathDiagnostic> {
         let now = Instant::now();
-        let st = self.tx.lock().unwrap();
-        st.path_stats
-            .iter()
-            .zip(&st.path_senders)
-            .map(|(p, io)| PathDiagnostic {
-                path_id: p.path_id,
-                identity: p.identity.clone(),
-                state: p.state,
-                rtt_ms: p.srtt_us / 1000.0,
-                jitter_ms: p.rtt_var_us / 1000.0,
-                effective_mbps: (p.effective_rate_bps * 8.0) / 1_000_000.0,
-                loss_rate: p.loss_rate,
-                queue_delay_ms: p.queue_delay_ms(now),
-                max_inner_payload: p.max_inner_payload,
-                tx_bytes: p.tx_bytes,
-                rx_bytes: io.rx.bytes.load(Ordering::Relaxed),
-                tx_packets: p.tx_packets,
-                rx_packets: io.rx.packets.load(Ordering::Relaxed),
-            })
-            .collect()
+        let mut removed_ids = Vec::new();
+        let mut removed_senders = Vec::new();
+        let out = {
+            let mut st = self.tx.lock().unwrap();
+            st.prune_down_paths(
+                now,
+                DOWN_PATH_RETENTION,
+                MAX_RETAINED_DOWN_PATHS,
+                &mut removed_ids,
+                &mut removed_senders,
+            );
+            st.path_stats
+                .iter()
+                .zip(&st.path_senders)
+                .map(|(p, io)| Self::diagnostic(p, io, now))
+                .collect()
+        };
+        self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
+        out
+    }
+
+    fn cleanup_removed_paths(
+        &self,
+        removed_ids: Vec<u64>,
+        removed_senders: Vec<PathSender>,
+        reason: &str,
+    ) {
+        if !removed_ids.is_empty() {
+            let mut pm = self.probes.lock().unwrap();
+            for id in removed_ids {
+                pm.remove(&id);
+            }
+        }
+        for sender in removed_senders {
+            if let PathSender::Quic(q) = sender {
+                q.close(reason);
+            }
+        }
     }
 
     pub async fn mark_path_down(&self, path_id: u64) {
-        let mut st = self.tx.lock().unwrap();
-        if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == path_id) {
-            p.mark_down();
+        let now = Instant::now();
+        let mut removed_ids = Vec::new();
+        let mut removed_senders = Vec::new();
+        let mut downed_quic = None;
+        {
+            let mut st = self.tx.lock().unwrap();
+            if let Some(idx) = st.path_stats.iter().position(|p| p.path_id == path_id) {
+                st.path_stats[idx].mark_down_at(now);
+                if let PathSender::Quic(q) = &st.path_senders[idx].sender {
+                    downed_quic = Some(q.clone());
+                }
+            }
+            st.prune_down_paths(
+                now,
+                DOWN_PATH_RETENTION,
+                MAX_RETAINED_DOWN_PATHS,
+                &mut removed_ids,
+                &mut removed_senders,
+            );
         }
+        self.probes.lock().unwrap().remove(&path_id);
+        self.probe_waiters.cancel_path(path_id);
+        if let Some(q) = downed_quic {
+            q.close("path down");
+        }
+        self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
     }
 
     pub fn set_probe_interval(&self, interval: Duration) {
@@ -715,6 +884,7 @@ impl PeerSession {
         let mut st = self.tx.lock().unwrap();
         self.paths_closed.send_replace(());
         self.probes.lock().unwrap().clear();
+        self.probe_waiters.clear();
         for p in st.path_stats.iter_mut() {
             p.mark_down();
         }
@@ -771,7 +941,10 @@ impl PeerSession {
             node_id: self.local_node_id,
             boot_epoch: self.local_boot_epoch,
             conn_nonce: rand::random(),
-            capabilities: CAP_QUIC_DATAGRAM | CAP_TCP_FRAMED | CAP_PER_PACKET_SCHED,
+            capabilities: CAP_QUIC_DATAGRAM
+                | CAP_TCP_FRAMED
+                | CAP_PER_PACKET_SCHED
+                | mesh_protocol::CAP_MESH_PING,
             max_recv_payload: inner_mtu,
         }
     }
@@ -798,6 +971,8 @@ impl PeerSession {
             });
         }
         let mut st = self.tx.lock().unwrap();
+        self.peer_capabilities
+            .store(hello.capabilities, Ordering::Relaxed);
         match st.peer_boot_epoch {
             None => {
                 st.peer_boot_epoch = Some(hello.boot_epoch);
@@ -973,7 +1148,7 @@ impl PeerSession {
                             .collect();
                         for id in stale {
                             entry.remove(&id);
-                            st.path_stats[idx].record_probe_failure();
+                            st.path_stats[idx].record_probe_failure_at(now);
                         }
                         if st.path_stats[idx].state != PathState::Down {
                             entry.insert(probe_seq, now);
@@ -1004,6 +1179,7 @@ impl PeerSession {
                 };
 
                 if is_down {
+                    sess.mark_path_down(path_id).await;
                     break;
                 }
                 if do_probe {
@@ -1011,7 +1187,7 @@ impl PeerSession {
                         probe_id: probe_seq,
                         tx_mono_us: 0,
                     });
-                    probe_seq += 1;
+                    probe_seq = (probe_seq + 1) & !probe::ON_DEMAND;
                     if sender.send_control(&ping).await.is_err() {
                         sess.mark_path_down(path_id).await;
                         break;
@@ -1043,7 +1219,9 @@ impl PeerSession {
         let mut reorder = false;
         for frame in frames {
             let len = frame.len() as u64;
-            if frame.first() == Some(&(mesh_protocol::FrameKind::Forward as u8)) {
+            if frame.first() == Some(&(mesh_protocol::FrameKind::Forward as u8))
+                || frame.first() == Some(&(mesh_protocol::FrameKind::Ping as u8))
+            {
                 if let Some(forward) = &state.handlers.forward {
                     forward(peer_id, frame);
                 }
@@ -1123,7 +1301,10 @@ impl PeerSession {
             }
             ControlMessage::ProbePong(pong) => {
                 let now = Instant::now();
-                let sent_at = {
+                let waiter = self.probe_waiters.take(path_id, pong.probe_id);
+                let sent_at = if let Some((start, _)) = &waiter {
+                    Some(*start)
+                } else {
                     let mut pm = self.probes.lock().unwrap();
                     pm.get_mut(&path_id).and_then(|m| m.remove(&pong.probe_id))
                 };
@@ -1132,6 +1313,10 @@ impl PeerSession {
                     let mut st = self.tx.lock().unwrap();
                     if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == path_id) {
                         p.record_probe_rtt(rtt, now);
+                    }
+                    drop(st);
+                    if let Some((_, tx)) = waiter {
+                        let _ = tx.send(rtt);
                     }
                 }
             }
