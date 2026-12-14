@@ -2,12 +2,12 @@
 
 ## 一键安装
 
-在仓库根目录运行对应脚本。脚本优先安装同目录下的 `mesh`（Linux）或 `mesh.exe`（Windows x64）。如果没有预编译文件，脚本会从源码构建前端和 Mesh，需要先安装 Rust（含 Cargo）、Node.js（含 npm）及系统编译工具。
+在没有 `mesh` 子目录的位置复制执行对应命令，即可下载源码、构建并安装。需要先安装 Git、Rust（含 Cargo）、Node.js（含 npm）及系统编译工具。
 
 ### Linux
 
 ```bash
-bash install.sh
+git clone --depth 1 https://github.com/TnZzZHlp/mesh.git mesh && bash mesh/install.sh
 ```
 
 默认安装到 `/usr/local/bin/mesh`，需要时会调用 `sudo`。
@@ -17,7 +17,7 @@ bash install.sh
 以管理员身份打开 64 位 PowerShell，运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+git clone --depth 1 https://github.com/TnZzZHlp/mesh.git mesh; if ($LASTEXITCODE -eq 0) { powershell -ExecutionPolicy Bypass -File .\mesh\install.ps1 }
 ```
 
 脚本会下载并校验 Wintun，将 Mesh 安装到 `C:\Program Files\Mesh`，并添加到系统 `PATH`。安装后重新打开管理员终端。
