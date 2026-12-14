@@ -1,4 +1,6 @@
-use std::net::SocketAddr;
+mod stun;
+
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +45,10 @@ pub struct QuicPeerConn {
 impl QuicPeerConn {
     pub fn peer_node_id(&self) -> NodeId {
         self.peer_node_id
+    }
+
+    pub fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.conn.local_ip().map(|ip| ip.to_canonical())
     }
 
     pub fn remote_addr(&self) -> SocketAddr {
@@ -144,6 +150,7 @@ impl QuicPeerConn {
 
 pub struct QuicTransport {
     endpoint: Endpoint,
+    socket: Arc<stun::Socket>,
     client_cfg: QuinnClientConfig,
 }
 
@@ -183,17 +190,49 @@ impl QuicTransport {
 
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Tls("no tokio runtime for quinn".into()))?;
-        let endpoint = Endpoint::new(
+        let socket = Arc::new(stun::Socket::new(runtime.wrap_udp_socket(std_udp)?));
+        let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             Some(quinn_server),
-            std_udp,
+            socket.clone(),
             runtime,
         )?;
 
         Ok(Self {
             endpoint,
+            socket,
             client_cfg: quinn_client,
         })
+    }
+
+    pub async fn probe_stun_ipv4<T>(&self, servers: &[T], timeout: Duration) -> Option<SocketAddrV4>
+    where
+        T: tokio::net::ToSocketAddrs + Clone + Send + Sync + 'static,
+    {
+        let mut probes = tokio::task::JoinSet::new();
+        for server in servers {
+            let server = server.clone();
+            let socket = self.socket.clone();
+            probes.spawn(async move {
+                let addr = tokio::net::lookup_host(server)
+                    .await
+                    .ok()?
+                    .map(normalize_socket_addr)
+                    .find(SocketAddr::is_ipv4)?;
+                socket.probe(addr).await
+            });
+        }
+        tokio::time::timeout(timeout, async {
+            while let Some(result) = probes.join_next().await {
+                if let Ok(Some(mapped)) = result {
+                    return Some(mapped);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {

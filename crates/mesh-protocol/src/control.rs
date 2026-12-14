@@ -9,7 +9,6 @@ use crate::identity::{NodeId, RootKeyFingerprint};
 pub const CAP_QUIC_DATAGRAM: u32 = 1 << 0;
 pub const CAP_TCP_FRAMED: u32 = 1 << 1;
 pub const CAP_PER_PACKET_SCHED: u32 = 1 << 2;
-pub const CAP_RELAY_CLIENT: u32 = 1 << 3;
 
 /// Exchanged over an authenticated TLS connection before attaching a path to a logical session.
 /// Note: `node_id` MUST match the NodeId derived from the peer's verified TLS leaf public key.

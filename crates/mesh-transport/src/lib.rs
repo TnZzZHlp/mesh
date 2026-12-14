@@ -9,8 +9,7 @@ pub use pki::{
     build_control_server_config, build_server_config, build_server_config_with_provider,
     cert_spki_sha256, classic_only_crypto_provider_for_test, create_member_csr_pem,
     extract_node_id_from_cert_der, hybrid_pq_crypto_provider, node_dns_name, server_name_for_node,
-    MemberCertBundle, NetworkCa, ALPN_MESH_CONTROL, ALPN_MESH_DATA, ALPN_MESH_RELAY,
-    ALPN_MESH_RELAY_INNER,
+    MemberCertBundle, NetworkCa, ALPN_MESH_CONTROL, ALPN_MESH_DATA,
 };
 pub use quic::{QuicPeerConn, QuicTransport, QuicPathStats, QUIC_DGRAM_BUF_BYTES};
 pub use tcp::{

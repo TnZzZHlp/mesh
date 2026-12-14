@@ -12,12 +12,6 @@ export interface RouteEntry {
   snat_enabled: boolean
 }
 
-export interface RelayEntry {
-  node_id: number[]
-  control_addrs: string[]
-  data_addrs: string[]
-}
-
 export interface PasskeySummary {
   id: string
   label: string
@@ -34,7 +28,6 @@ export interface Overview {
   active_members: number
   pending_members: number
   routes: RouteEntry[]
-  relays: RelayEntry[]
   passkeys: PasskeySummary[]
 }
 
@@ -43,7 +36,7 @@ export interface NetworkSummary extends Pick<Overview, 'network_uuid' | 'network
   created_at: number
 }
 
-export type MemberRole = 'Member' | 'Admin' | 'Relay' | 'SubnetRouter'
+export type MemberRole = 'Member' | 'Admin'
 export type RunAction = (action: () => Promise<unknown>) => Promise<boolean>
 
 export interface Member {
@@ -59,13 +52,19 @@ export interface Member {
 export interface PeerPath {
   path_id: number
   identity: {
-    transport: 'Quic' | 'Tcp' | 'RelayTcp'
+    transport: 'Quic' | 'Tcp'
     family: 'V4' | 'V6'
     remote_addr: string
   }
   state: 'Probing' | 'Healthy' | 'Degraded' | 'Down'
   rtt_ms: number
   effective_mbps: number
+  jitter_ms?: number
+  loss_rate?: number
+  queue_delay_ms?: number
+  max_inner_payload?: number
+  tx_packets?: number
+  rx_packets?: number
   tx_bytes: number
   rx_bytes: number
 }
@@ -75,6 +74,14 @@ export interface PeerTopologyEntry {
   node_id: string
   virtual_ip: string
   paths: PeerPath[]
+}
+
+export interface TopologyRoute {
+  target: string
+  next_hop: string
+  hops: string[]
+  cost_ms: number
+  is_direct: boolean
 }
 
 export interface Topology {

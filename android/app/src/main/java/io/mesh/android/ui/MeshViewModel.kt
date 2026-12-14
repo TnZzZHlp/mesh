@@ -10,6 +10,7 @@ import io.mesh.android.storage.*
 import io.mesh.android.vpn.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import uniffi.mesh_android_ffi.normalizeExcludedCidrs
 
 enum class Page { HOME, JOIN, RECEIPT, DIAGNOSTICS, SETTINGS }
 
@@ -122,8 +123,9 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun save(profile: Profile) = work(done = { page = Page.HOME }) {
-        val next = profile.checked()
+    fun save(profile: Profile, excluded: String) = work(done = { page = Page.HOME }) {
+        val cidrs = excluded.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
+        val next = profile.checked().copy(excludedCidrs = normalizeExcludedCidrs(cidrs))
         repo.update(next)
         if (tunnel.value.profile?.id == profile.id && tunnel.value.status == TunnelStatus.RUNNING) {
             app.startService(command(MeshVpnService.ACTION_APPLY))

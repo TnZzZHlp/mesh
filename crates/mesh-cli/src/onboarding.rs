@@ -28,24 +28,24 @@ pub fn manifest(
     uuid: &str,
     addr: Option<SocketAddr>,
 ) -> Result<Option<SignedBootstrapManifest>> {
-    let addr = match addr {
-        Some(addr) => addr,
-        None => {
-            let Some(url) = store.control_url(uuid)? else {
-                return Ok(None);
-            };
-            mesh_node::parse_control_addr(&url)?
-        }
+    let addresses = match addr {
+        Some(addr) => vec![addr],
+        None => store
+            .control_urls(uuid)?
+            .iter()
+            .map(|url| mesh_node::parse_control_addr(url))
+            .collect::<Result<Vec<_>>>()?,
     };
-    if addr.ip().is_unspecified() || addr.ip().is_loopback() || addr.port() == 0 {
+    let urls: Vec<_> = addresses
+        .into_iter()
+        .filter(|addr| !addr.ip().is_unspecified() && !addr.ip().is_loopback() && addr.port() != 0)
+        .map(|addr| format!("mesh://{addr}"))
+        .collect();
+    if urls.is_empty() {
         return Ok(None);
     }
     let (_, pin) = store.build_controller_tls(uuid)?;
-    Ok(Some(store.build_bootstrap_manifest(
-        uuid,
-        vec![format!("mesh://{addr}")],
-        pin,
-    )?))
+    Ok(Some(store.build_bootstrap_manifest(uuid, urls, pin)?))
 }
 
 pub fn print_qr(args: QrArgs) -> Result<()> {

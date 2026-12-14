@@ -7,7 +7,6 @@ members = [
     "crates/mesh-dataplane",
     "crates/mesh-control",
     "crates/mesh-bootstrap",
-    "crates/mesh-relay",
     "crates/mesh-node",
     "crates/mesh-android-ffi",
     "crates/mesh-cli",
@@ -26,13 +25,11 @@ mesh-tun = { path = "crates/mesh-tun" }
 mesh-dataplane = { path = "crates/mesh-dataplane" }
 mesh-control = { path = "crates/mesh-control" }
 mesh-bootstrap = { path = "crates/mesh-bootstrap" }
-mesh-relay = { path = "crates/mesh-relay" }
 
 anyhow = "1.0.102"
 thiserror = "2.0"
 bytes = "1.11.1"
 clap = { version = "4.5.59", features = ["derive"] }
-dashmap = "6.1.0"
 ed25519-dalek = { version = "2.2.0", features = ["pkcs8", "rand_core"] }
 sha2 = "0.11.0"
 serde = { version = "1.0.228", features = ["derive"] }

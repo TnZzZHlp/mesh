@@ -3,14 +3,13 @@ use std::sync::Arc;
 
 use mesh_protocol::cbor::{from_cbor, to_deterministic_cbor};
 use mesh_protocol::{
-    DeviceIdentity, EndpointCandidate, NodeId, SignedRelayTicket, SignedSnapshot,
-    snapshot::JOIN_REQUEST_DOMAIN,
+    DeviceIdentity, EndpointCandidate, NodeId, SignedSnapshot, snapshot::JOIN_REQUEST_DOMAIN,
 };
 use mesh_transport::{
     MemberCertBundle, TransportError, build_control_client_config_pinned, create_member_csr_pem,
 };
 use rustls::ServerConfig;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,7 +17,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info};
 
 use crate::error::ControlError;
-use crate::store::{ControlStore, JoinRequestRecord, PendingRelayOffer};
+use crate::store::{ControlStore, JoinRequestRecord};
 
 /// Maximum binary CBOR RPC frame size (256 KiB). Checked strictly BEFORE allocation.
 use mesh_protocol::{LinkMetric, NodeLinkReport};
@@ -66,18 +65,6 @@ pub enum ControlRpcRequest {
     GetEndpoints {
         network_uuid: String,
     },
-    RequestRelayTicket {
-        network_uuid: String,
-        initiator_node_id: NodeId,
-        relay_node_id: NodeId,
-        responder_node_id: NodeId,
-        timestamp: i64,
-        signature: Vec<u8>,
-    },
-    PollRelayOffers {
-        network_uuid: String,
-        node_id: NodeId,
-    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -95,8 +82,6 @@ pub enum ControlRpcResponse {
     Snapshot(SignedSnapshot),
     Ok,
     Endpoints(Vec<(NodeId, Vec<EndpointCandidate>)>),
-    RelayTicket(SignedRelayTicket),
-    RelayOffers(Vec<PendingRelayOffer>),
     Error {
         code: u16,
         message: String,
@@ -290,36 +275,6 @@ fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcRespo
                 Err(e) => map_err(e),
             }
         }
-        ControlRpcRequest::RequestRelayTicket {
-            network_uuid,
-            initiator_node_id,
-            relay_node_id,
-            responder_node_id,
-            timestamp,
-            signature,
-        } => {
-            let Ok(sig): Result<[u8; 64], _> = signature.try_into() else {
-                return ControlRpcResponse::Error {
-                    code: 400,
-                    message: "signature must be 64 bytes".into(),
-                };
-            };
-            match store.issue_relay_ticket(
-                &network_uuid,
-                &initiator_node_id,
-                &relay_node_id,
-                &responder_node_id,
-                timestamp,
-                sig,
-            ) {
-                Ok(ticket) => ControlRpcResponse::RelayTicket(ticket),
-                Err(e) => map_err(e),
-            }
-        }
-        ControlRpcRequest::PollRelayOffers {
-            network_uuid,
-            node_id,
-        } => ControlRpcResponse::RelayOffers(store.take_relay_offers(&network_uuid, &node_id)),
     }
 }
 
@@ -327,7 +282,7 @@ fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcRespo
 /// from `BootstrapManifest` (TLS 1.3 + X25519MLKEM768, ALPN `mesh-control/1`).
 #[derive(Clone)]
 pub struct ControlClient {
-    server_addr: SocketAddr,
+    dialer: Arc<crate::dial::Dialer>,
     spki_sha256: [u8; 32],
     connector: TlsConnector,
 }
@@ -371,14 +326,36 @@ impl ControlClient {
     pub fn new(server_addr: SocketAddr, spki_sha256: [u8; 32]) -> Result<Self, ControlError> {
         let tls_cfg = build_control_client_config_pinned(spki_sha256)?;
         Ok(Self {
-            server_addr,
+            dialer: crate::dial::Dialer::new(server_addr, &[], None),
             spki_sha256,
             connector: TlsConnector::from(tls_cfg),
         })
     }
 
     pub fn server_addr(&self) -> SocketAddr {
-        self.server_addr
+        self.dialer.addresses()[0]
+    }
+
+    pub fn addresses(&self) -> Vec<SocketAddr> {
+        self.dialer.addresses()
+    }
+
+    pub fn with_alternatives(mut self, addresses: &[SocketAddr]) -> Self {
+        self.dialer = crate::dial::Dialer::new(self.server_addr(), addresses, None);
+        self
+    }
+
+    pub fn with_refresh<F, Fut>(mut self, refresh: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Vec<SocketAddr>> + Send + 'static,
+    {
+        self.dialer = crate::dial::Dialer::new(
+            self.server_addr(),
+            &self.addresses(),
+            Some(Box::new(move || Box::pin(refresh()))),
+        );
+        self
     }
 
     pub fn spki_sha256(&self) -> [u8; 32] {
@@ -386,20 +363,19 @@ impl ControlClient {
     }
 
     async fn call(&self, req: &ControlRpcRequest) -> Result<ControlRpcResponse, ControlError> {
-        let tcp = TcpStream::connect(self.server_addr)
+        let tls = self.dialer.connect(&self.connector).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(15), self.exchange(req, tls))
             .await
-            .map_err(|e| ControlError::Transport(TransportError::Io(e)))?;
-        let _ = tcp.set_nodelay(true);
-        let server_name = ServerName::try_from("control.mesh.local".to_string())
-            .map_err(|e| ControlError::Transport(TransportError::Tls(e.to_string())))?;
-        let mut tls = self
-            .connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| {
-                ControlError::Transport(TransportError::Tls(format!("control tls connect: {e}")))
-            })?;
+            .map_err(|_| {
+                ControlError::Transport(TransportError::Io(std::io::ErrorKind::TimedOut.into()))
+            })?
+    }
 
+    async fn exchange(
+        &self,
+        req: &ControlRpcRequest,
+        mut tls: tokio_rustls::client::TlsStream<TcpStream>,
+    ) -> Result<ControlRpcResponse, ControlError> {
         let body = to_deterministic_cbor(req)?;
         if body.len() > MAX_RPC_FRAME_BYTES {
             return Err(ControlError::BadRequest("RPC request too large".into()));
@@ -560,53 +536,6 @@ impl ControlClient {
             .await?
         {
             ControlRpcResponse::Endpoints(list) => Ok(list),
-            _ => Err(ControlError::BadRequest("unexpected RPC response".into())),
-        }
-    }
-
-    pub async fn request_relay_ticket(
-        &self,
-        network_uuid_hex: &str,
-        identity: &DeviceIdentity,
-        relay_node_id: NodeId,
-        target_peer_id: NodeId,
-    ) -> Result<SignedRelayTicket, ControlError> {
-        let timestamp = chrono::Utc::now().timestamp();
-        let payload = format!(
-            "{network_uuid_hex}:{}:{}:{timestamp}",
-            relay_node_id.to_hex(),
-            target_peer_id.to_hex()
-        );
-        let sig = identity.sign_domain(b"mesh-relay-ticket-req-v1", payload.as_bytes());
-        match self
-            .call(&ControlRpcRequest::RequestRelayTicket {
-                network_uuid: network_uuid_hex.to_string(),
-                initiator_node_id: identity.node_id(),
-                relay_node_id,
-                responder_node_id: target_peer_id,
-                timestamp,
-                signature: sig.to_vec(),
-            })
-            .await?
-        {
-            ControlRpcResponse::RelayTicket(ticket) => Ok(ticket),
-            _ => Err(ControlError::BadRequest("unexpected RPC response".into())),
-        }
-    }
-
-    pub async fn poll_relay_offers(
-        &self,
-        network_uuid_hex: &str,
-        node_id: NodeId,
-    ) -> Result<Vec<PendingRelayOffer>, ControlError> {
-        match self
-            .call(&ControlRpcRequest::PollRelayOffers {
-                network_uuid: network_uuid_hex.to_string(),
-                node_id,
-            })
-            .await?
-        {
-            ControlRpcResponse::RelayOffers(offers) => Ok(offers),
             _ => Err(ControlError::BadRequest("unexpected RPC response".into())),
         }
     }

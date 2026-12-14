@@ -21,8 +21,6 @@ use crate::error::TransportError;
 
 pub const ALPN_MESH_DATA: &[u8] = b"mesh-data/1";
 pub const ALPN_MESH_CONTROL: &[u8] = b"mesh-control/1";
-pub const ALPN_MESH_RELAY: &[u8] = b"mesh-relay/1";
-pub const ALPN_MESH_RELAY_INNER: &[u8] = b"mesh-relay-inner/1";
 
 /// Build the strict v0.1 CryptoProvider: TLS 1.3 + X25519MLKEM768 ONLY.
 /// Pure X25519 / classic-only key exchange is disabled with no silent downgrade.

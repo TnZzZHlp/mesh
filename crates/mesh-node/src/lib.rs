@@ -4,6 +4,7 @@ mod diagnostics;
 mod discovery;
 mod forwarding;
 mod packets;
+mod path_filter;
 mod platform;
 mod runtime;
 mod state;

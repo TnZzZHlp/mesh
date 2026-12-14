@@ -34,7 +34,7 @@ async function submit() {
       <label class="field">
         <span>Inner MTU（可选）</span>
         <input v-model.number="mtu" type="number" min="576" max="1500" placeholder="默认 1120" :disabled="busy">
-        <small>留空使用默认 1120 字节（兼容 QUIC DATAGRAM / TCP / Relay）</small>
+        <small>留空使用默认 1120 字节（兼容 QUIC DATAGRAM / TCP）</small>
       </label>
       <div class="modal-actions">
         <button type="button" :disabled="busy" @click="emit('close')">取消</button>

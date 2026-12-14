@@ -183,11 +183,6 @@ button.icon-btn {
   tbody tr:hover td {
     background: #121212;
   }
-
-  .topo-peer-node:hover rect {
-    stroke: #ffffff;
-    stroke-width: 2;
-  }
 }
 
 input:not([type="checkbox"]), select {
@@ -777,7 +772,13 @@ input[type="checkbox"] {
   font-weight: 600;
 }
 
+.tab-btn:disabled {
+  color: #aaa;
+  background: #0a0a0a;
+}
+
 .tab-btn.active .tab-count { color: #333333; }
+.tab-btn:disabled .tab-count { color: inherit; }
 
 .tab-count {
   font: 11px var(--font-mono);
@@ -920,41 +921,6 @@ tbody tr:last-child td { border-bottom: none; }
 }
 
 /* Topology Graph */
-.topo-graph-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  padding: 14px 16px;
-}
-
-.topo-svg {
-  width: 100%;
-  max-height: 280px;
-  display: block;
-}
-
-.topo-peer-node { cursor: pointer; }
-.topo-peer-node rect { transition: fill 150ms ease, stroke 150ms ease; }
-.topo-svg line { transition: opacity 180ms var(--ease-out), stroke 180ms ease; }
-
-.topo-node-title {
-  fill: #ffffff;
-  font: 600 11px var(--font-sans);
-}
-
-.topo-node-sub {
-  fill: #a3a3a3;
-  font: 9.5px var(--font-mono);
-}
-
-.topo-edge-label {
-  fill: #d4d4d4;
-  font: 10px var(--font-mono);
-  paint-order: stroke;
-  stroke: #0a0a0a;
-  stroke-width: 5px;
-  stroke-linejoin: miter;
-}
-
 .topo-legend {
   display: flex;
   justify-content: center;
@@ -972,7 +938,6 @@ tbody tr:last-child td { border-bottom: none; }
 
 .leg-line { display: inline-block; width: 18px; height: 2px; }
 .leg-line.direct { background: #ffffff; }
-.leg-line.relay { border-top: 2px dashed #a3a3a3; }
 .leg-line.down { border-top: 2px dotted #525252; }
 
 .filter-chip-row {

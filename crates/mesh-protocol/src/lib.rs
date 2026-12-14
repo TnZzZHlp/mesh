@@ -11,7 +11,7 @@ mod topology;
 pub use topology::{LinkMetric, NodeLinkReport};
 
 pub use control::{
-    CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM, CAP_RELAY_CLIENT, CAP_TCP_FRAMED, ControlMessage,
+    CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM, CAP_TCP_FRAMED, ControlMessage,
     DeliveryReport, PeerHello, ProbePing, ProbePong,
 };
 pub use error::ProtocolError;
@@ -32,8 +32,8 @@ pub use ipv4::{
 pub use network_id::{NETWORK_ID_VERSION, NetworkId, NetworkKey};
 pub use snapshot::{
     BootstrapManifest, CandidateTransport, EndpointCandidate, MemberRecord, MemberRole,
-    NetworkSnapshot, RelayRecord, RelayTicket, RouteRecord, SignedBootstrapManifest,
-    SignedRelayTicket, SignedSnapshot, SignerDelegation, SnapshotVerifierState,
+    NetworkSnapshot, RouteRecord, SignedBootstrapManifest, SignedSnapshot, SignerDelegation,
+    SnapshotVerifierState,
 };
 
 #[cfg(test)]
@@ -187,7 +187,6 @@ mod tests {
                 nickname: Some("A".into()),
             }],
             routes: vec![],
-            relays: vec![],
         };
 
         let signed1 =
@@ -228,47 +227,5 @@ mod tests {
             signed1.verify(&net_id.key(), now + 4000, None),
             Err(ProtocolError::Expired { .. })
         ));
-    }
-
-    #[test]
-    fn relay_ticket_cross_network_rejected() {
-        let signer = DeviceIdentity::from_secret_bytes([40u8; 32]);
-        let relay = DeviceIdentity::from_secret_bytes([41u8; 32]);
-        let a = DeviceIdentity::from_secret_bytes([42u8; 32]);
-        let b = DeviceIdentity::from_secret_bytes([43u8; 32]);
-        let now = 1_700_000_000;
-
-        let ticket = RelayTicket {
-            version: 1,
-            network_uuid: [1u8; 16],
-            ticket_id: [9u8; 16],
-            relay_node_id: relay.node_id(),
-            initiator_node_id: a.node_id(),
-            responder_node_id: b.node_id(),
-            issued_at: now,
-            expires_at: now + 60,
-        };
-        let signed = SignedRelayTicket::sign(&ticket, signer.signing_key()).unwrap();
-        assert!(
-            signed
-                .verify(
-                    &signer.public_key_bytes(),
-                    &[1u8; 16],
-                    &relay.node_id(),
-                    now + 10
-                )
-                .is_ok()
-        );
-        // Cross-network must fail
-        assert!(
-            signed
-                .verify(
-                    &signer.public_key_bytes(),
-                    &[2u8; 16],
-                    &relay.node_id(),
-                    now + 10
-                )
-                .is_err()
-        );
     }
 }

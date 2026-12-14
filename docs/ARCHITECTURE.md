@@ -13,7 +13,7 @@ flowchart TB
 
     subgraph Control["控制面与首次引导 (Controller)"]
         IrohBS["Iroh 1.7 引导器\nALPN mesh/bootstrap/1\n仅首次发现用，入网后即关闭"]
-        CtrlRPC["mesh-control 二进制 RPC :8443\nTLS 1.3 + X25519MLKEM768\nALPN mesh-control/1 · 确定性 CBOR"]
+        CtrlRPC["mesh-control 二进制 RPC :19443\nTLS 1.3 + X25519MLKEM768\nALPN mesh-control/1 · 确定性 CBOR"]
         SQLite[("SQLite 状态库\nIPAM · 成员审批/撤销\n防回退快照 · TTL 候选 · 中继 Offer")]
         CtrlRPC <--> SQLite
         Web <-->|"本地读取/审批"| SQLite

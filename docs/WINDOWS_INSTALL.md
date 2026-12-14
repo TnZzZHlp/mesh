@@ -19,7 +19,7 @@ icacls "C:\ProgramData\Mesh" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Adminis
    ```
 2. Join network using Network ID + bootstrap endpoint:
    ```powershell
-   mesh.exe network join --network-id "mesh1-..." --bootstrap-addr <controller-ip>:8444 `
+   mesh.exe network join --network-id "mesh1-..." --bootstrap-addr <controller-ip>:19444 `
        --identity "C:\ProgramData\Mesh\identity.pem" `
        --state "C:\ProgramData\Mesh\network.json"
    ```

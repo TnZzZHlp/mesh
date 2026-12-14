@@ -69,12 +69,14 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
             gateway_node_id: member.node_id(),
             snat_enabled: false,
         }],
-        relays: vec![],
     };
     let cert = mesh_transport::NetworkCa::generate("offline")?.issue_member_cert(&member)?;
     let state = mesh_node::NodeNetworkState {
         network_id: network.encode(),
         control_addr: "127.0.0.1:0".parse()?,
+        control_alternatives: Vec::new(),
+        bootstrap_addr: None,
+        offline_manifest: false,
         control_cert_spki_sha256_hex: "00".repeat(32),
         virtual_ip: Some(ip),
         leaf_cert_der_hex: Some(hex::encode(cert.leaf_cert_der)),
@@ -100,6 +102,7 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
         allow_relay: false,
         dns_enabled: true,
         upstreams: vec![server.local_addr()?.to_string()],
+        excluded_cidrs: Vec::new(),
     })?;
     assert_eq!(config.virtual_ip, ip.to_string());
     assert_eq!(config.prefix_len, 24);

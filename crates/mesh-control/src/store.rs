@@ -1,6 +1,6 @@
 use mesh_protocol::{LinkMetric, NodeLinkReport};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 type LinkReports = HashMap<(String, NodeId), (NodeLinkReport, i64)>;
@@ -10,9 +10,8 @@ use ed25519_dalek::SigningKey;
 use ipnet::Ipv4Net;
 use mesh_protocol::{
     BootstrapManifest, DEFAULT_INNER_MTU, DeviceIdentity, EndpointCandidate, MemberRecord,
-    MemberRole, NetworkId, NetworkSnapshot, NodeId, RelayRecord, RelayTicket, RootKeyFingerprint,
-    RouteRecord, SignedBootstrapManifest, SignedRelayTicket, SignedSnapshot, SignerDelegation,
-    verify_with_domain,
+    MemberRole, NetworkId, NetworkSnapshot, NodeId, RootKeyFingerprint, RouteRecord,
+    SignedBootstrapManifest, SignedSnapshot, SignerDelegation, verify_with_domain,
 };
 use mesh_transport::{MemberCertBundle, NetworkCa, build_control_server_config, cert_spki_sha256};
 use rand::Rng;
@@ -20,6 +19,25 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ControlError;
+
+fn parse_roles_json(roles_json: &str) -> Vec<MemberRole> {
+    let raw: Vec<String> = serde_json::from_str(roles_json).unwrap_or_default();
+    let mut roles = Vec::new();
+    for r in raw {
+        let role = match r.as_str() {
+            "Member" => MemberRole::Member,
+            "Admin" => MemberRole::Admin,
+            _ => continue,
+        };
+        if !roles.contains(&role) {
+            roles.push(role);
+        }
+    }
+    if roles.is_empty() {
+        roles.push(MemberRole::Member);
+    }
+    roles
+}
 
 pub const DEFAULT_POLICY_TTL_SECS: i64 = 3600;
 pub const DEFAULT_REVOCATION_COOLDOWN_SECS: i64 = 3600;
@@ -66,30 +84,16 @@ pub struct ApprovedMemberResult {
     pub ca_cert_der_hex: String,
 }
 
-/// Short-lived rendezvous invitation queued by controller when an initiator requests a relay ticket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingRelayOffer {
-    pub network_uuid_hex: String,
-    pub initiator_node_id: NodeId,
-    pub responder_node_id: NodeId,
-    pub relay_node_id: NodeId,
-    pub relay_addr: SocketAddr,
-    pub ticket: SignedRelayTicket,
-    pub expires_at: i64,
-}
-
 /// SQLite-backed Control Plane Store implementing:
 /// - Network creation (separate root key, operational CA, and snapshot signing key)
 /// - Challenge-response idempotent join requests
 /// - Transactional IPAM with `UNIQUE(network_uuid, virtual_ip)` and revocation cooldown
 /// - Monotonic signed CBOR snapshots
 /// - Short-lived candidate endpoint store (decoupled from signed snapshots)
-/// - Ephemeral relay rendezvous offer queue
 #[derive(Clone)]
 pub struct ControlStore {
     link_reports: Arc<Mutex<LinkReports>>,
     conn: Arc<Mutex<Connection>>,
-    relay_offers: Arc<Mutex<Vec<PendingRelayOffer>>>,
 }
 
 impl ControlStore {
@@ -157,7 +161,6 @@ impl ControlStore {
         let store = Self {
             link_reports: Default::default(),
             conn: Arc::new(Mutex::new(conn)),
-            relay_offers: Arc::new(Mutex::new(Vec::new())),
         };
         store.init_schema()?;
         Ok(store)
@@ -168,7 +171,6 @@ impl ControlStore {
         let store = Self {
             link_reports: Default::default(),
             conn: Arc::new(Mutex::new(conn)),
-            relay_offers: Arc::new(Mutex::new(Vec::new())),
         };
         store.init_schema()?;
         Ok(store)
@@ -884,7 +886,7 @@ impl ControlStore {
                 let node_id: NodeId = nid_s.parse()?;
                 let pk: [u8; 32] = hex::decode(pk_s).unwrap().try_into().unwrap();
                 let virtual_ip: Ipv4Addr = ip_s.parse().unwrap();
-                let roles: Vec<MemberRole> = serde_json::from_str(&roles_s).unwrap_or_default();
+                let roles = parse_roles_json(&roles_s);
                 members.push(MemberRecord {
                     node_id,
                     ed25519_pubkey: pk,
@@ -917,55 +919,26 @@ impl ControlStore {
             }
         }
 
-        let mut relays: Vec<RelayRecord> = Vec::new();
-        for m in &members {
-            if m.roles.contains(&MemberRole::Relay) {
-                let cands_json: Option<String> = conn
-                    .query_row(
-                        "SELECT candidates_json FROM candidates WHERE network_uuid = ?1 AND node_id = ?2 AND expires_at >= ?3",
-                        params![network_uuid_hex, m.node_id.to_hex(), now],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let data_addrs: Vec<SocketAddr> = cands_json
-                    .and_then(|j| serde_json::from_str::<Vec<EndpointCandidate>>(&j).ok())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| c.transport == mesh_protocol::CandidateTransport::RelayTcp)
-                    .map(|c| c.addr)
-                    .collect();
-                if !data_addrs.is_empty() {
-                    relays.push(RelayRecord {
-                        node_id: m.node_id,
-                        control_addrs: data_addrs.clone(),
-                        data_addrs,
-                    });
-                }
-            }
-        }
-        let relays_json = serde_json::to_string(&relays)
-            .map_err(|e| ControlError::BadRequest(e.to_string()))?;
-
         let mut revision = revision;
-        let cached: Option<(i64, i64, String, String)> = conn
+        let cached: Option<(i64, i64, String)> = conn
             .query_row(
-                "SELECT revision, expires_at, relays_json, signed_snapshot_json
+                "SELECT revision, expires_at, signed_snapshot_json
                  FROM snapshot_cache WHERE network_uuid = ?1",
                 params![network_uuid_hex],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
 
-        if let Some((cached_rev, cached_exp, cached_relays_json, cached_signed_json)) = cached {
+        if let Some((cached_rev, cached_exp, cached_signed_json)) = cached {
             if cached_rev == revision {
                 let refresh_margin = (policy_ttl / 2).max(60);
-                if now < cached_exp - refresh_margin && cached_relays_json == relays_json {
+                if now < cached_exp - refresh_margin {
                     if let Ok(signed) = serde_json::from_str::<SignedSnapshot>(&cached_signed_json)
                     {
                         return Ok(signed);
                     }
                 }
-                // Snapshot for this revision is nearing expiry or its dynamic relay set changed:
+                // Snapshot for this revision is nearing expiry:
                 // strictly bump revision so peers never see conflicting bytes for the same revision.
                 revision += 1;
                 conn.execute(
@@ -986,7 +959,6 @@ impl ControlStore {
             network_cidr: cidr,
             members,
             routes,
-            relays,
         };
 
         let delegation = SignerDelegation::create(
@@ -1002,13 +974,12 @@ impl ControlStore {
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO snapshot_cache
                  (network_uuid, revision, issued_at, expires_at, relays_json, signed_snapshot_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, '[]', ?5)",
                 params![
                     network_uuid_hex,
                     revision,
                     now,
                     now + policy_ttl,
-                    relays_json,
                     signed_json
                 ],
             );
@@ -1150,157 +1121,6 @@ impl ControlStore {
         ))
     }
 
-    /// Issue a short-lived single-use peer-bound `SignedRelayTicket` for two active members
-    /// via an authorized relay node in the same network.
-    pub fn issue_relay_ticket(
-        &self,
-        network_uuid_hex: &str,
-        initiator_node_id: &NodeId,
-        relay_node_id: &NodeId,
-        responder_node_id: &NodeId,
-        timestamp: i64,
-        signature: [u8; 64],
-    ) -> Result<SignedRelayTicket, ControlError> {
-        let now = Utc::now().timestamp();
-        if (now - timestamp).abs() > 120 {
-            return Err(ControlError::Unauthorized(
-                "relay ticket request expired".into(),
-            ));
-        }
-        let conn = self.conn.lock().unwrap();
-
-        // Check initiator active + verify signature
-        let (init_pk_hex, init_status): (String, String) = conn
-            .query_row(
-                "SELECT ed25519_pubkey_hex, status FROM members WHERE network_uuid = ?1 AND node_id = ?2",
-                params![network_uuid_hex, initiator_node_id.to_hex()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| ControlError::Unauthorized("initiator not a member".into()))?;
-        if init_status != "active" {
-            return Err(ControlError::Unauthorized("initiator revoked".into()));
-        }
-        let init_pk: [u8; 32] = hex::decode(init_pk_hex).unwrap().try_into().unwrap();
-        let req_payload = format!(
-            "{network_uuid_hex}:{}:{}:{timestamp}",
-            relay_node_id.to_hex(),
-            responder_node_id.to_hex()
-        );
-        verify_with_domain(
-            &init_pk,
-            b"mesh-relay-ticket-req-v1",
-            req_payload.as_bytes(),
-            &signature,
-        )?;
-
-        // Check responder active
-        let resp_status: Option<String> = conn
-            .query_row(
-                "SELECT status FROM members WHERE network_uuid = ?1 AND node_id = ?2",
-                params![network_uuid_hex, responder_node_id.to_hex()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if resp_status.as_deref() != Some("active") {
-            return Err(ControlError::Unauthorized("responder is not active".into()));
-        }
-
-        // Check relay active and holds MemberRole::Relay
-        let relay_row: Option<(String, String)> = conn
-            .query_row(
-                "SELECT roles_json, status FROM members WHERE network_uuid = ?1 AND node_id = ?2",
-                params![network_uuid_hex, relay_node_id.to_hex()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (roles_json, relay_status) = relay_row
-            .ok_or_else(|| ControlError::Unauthorized("relay node is not a member".into()))?;
-        let roles: Vec<MemberRole> = serde_json::from_str(&roles_json).unwrap_or_default();
-        if relay_status != "active" || !roles.contains(&MemberRole::Relay) {
-            return Err(ControlError::Unauthorized(
-                "target node is not an authorized active relay".into(),
-            ));
-        }
-
-        let snap_key_hex: String = conn.query_row(
-            "SELECT snapshot_key_hex FROM networks WHERE network_uuid = ?1",
-            params![network_uuid_hex],
-            |r| r.get(0),
-        )?;
-        let snap_secret: [u8; 32] = hex::decode(snap_key_hex).unwrap().try_into().unwrap();
-        let snap_key = SigningKey::from_bytes(&snap_secret);
-        let uuid_bytes: [u8; 16] = hex::decode(network_uuid_hex).unwrap().try_into().unwrap();
-        let mut ticket_id = [0u8; 16];
-        rand::rng().fill_bytes(&mut ticket_id);
-
-        let ticket = RelayTicket {
-            version: 1,
-            network_uuid: uuid_bytes,
-            ticket_id,
-            relay_node_id: *relay_node_id,
-            initiator_node_id: *initiator_node_id,
-            responder_node_id: *responder_node_id,
-            issued_at: now - 5,
-            expires_at: now + 60,
-        };
-        let signed_ticket = SignedRelayTicket::sign(&ticket, &snap_key)?;
-
-        // If the relay has published a RelayTcp candidate address, enqueue an offer for the responder
-        let relay_addr_opt: Option<SocketAddr> = conn
-            .query_row(
-                "SELECT candidates_json FROM candidates WHERE network_uuid = ?1 AND node_id = ?2 AND expires_at >= ?3",
-                params![network_uuid_hex, relay_node_id.to_hex(), now],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|j| serde_json::from_str::<Vec<EndpointCandidate>>(&j).ok())
-            .and_then(|cands| {
-                cands
-                    .into_iter()
-                    .find(|c| c.transport == mesh_protocol::CandidateTransport::RelayTcp)
-                    .map(|c| c.addr)
-            });
-
-        if let Some(relay_addr) = relay_addr_opt {
-            let mut offers = self.relay_offers.lock().unwrap();
-            offers.retain(|o| o.expires_at >= now);
-            offers.push(PendingRelayOffer {
-                network_uuid_hex: network_uuid_hex.to_string(),
-                initiator_node_id: *initiator_node_id,
-                responder_node_id: *responder_node_id,
-                relay_node_id: *relay_node_id,
-                relay_addr,
-                ticket: signed_ticket.clone(),
-                expires_at: now + 30,
-            });
-        }
-
-        Ok(signed_ticket)
-    }
-
-    /// Drain all non-expired pending relay offers addressed to `responder_node_id`.
-    pub fn take_relay_offers(
-        &self,
-        network_uuid_hex: &str,
-        responder_node_id: &NodeId,
-    ) -> Vec<PendingRelayOffer> {
-        let now = Utc::now().timestamp();
-        let mut offers = self.relay_offers.lock().unwrap();
-        offers.retain(|o| o.expires_at >= now);
-        let mut matched = Vec::new();
-        let mut remaining = Vec::with_capacity(offers.len());
-        for o in offers.drain(..) {
-            if o.network_uuid_hex == network_uuid_hex && o.responder_node_id == *responder_node_id {
-                matched.push(o);
-            } else {
-                remaining.push(o);
-            }
-        }
-        *offers = remaining;
-        matched
-    }
-
     /// Build the controller's TLS 1.3 (X25519MLKEM768, ALPN `mesh-control/1`) ServerConfig and its pinned SPKI SHA-256.
     pub fn build_controller_tls(
         &self,
@@ -1358,6 +1178,22 @@ impl ControlStore {
         Ok(SignedBootstrapManifest::sign(&manifest, &root_key)?)
     }
 
+    pub fn set_control_urls(&self, uuid: &str, urls: &[String]) -> Result<(), ControlError> {
+        let encoded =
+            serde_json::to_string(urls).map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        self.set_control_url(uuid, &encoded)
+    }
+
+    pub fn control_urls(&self, uuid: &str) -> Result<Vec<String>, ControlError> {
+        let Some(raw) = self.control_url(uuid)? else {
+            return Ok(Vec::new());
+        };
+        if !raw.starts_with('[') {
+            return Ok(vec![raw]);
+        }
+        serde_json::from_str(&raw).map_err(|e| ControlError::BadRequest(e.to_string()))
+    }
+
     pub fn set_control_url(&self, uuid: &str, url: &str) -> Result<(), ControlError> {
         self.conn.lock().unwrap().execute(
             "INSERT OR REPLACE INTO control_advertisements (network_uuid, url) VALUES (?1, ?2)",
@@ -1367,10 +1203,16 @@ impl ControlStore {
     }
 
     pub fn control_url(&self, uuid: &str) -> Result<Option<String>, ControlError> {
-        Ok(self.conn.lock().unwrap().query_row(
-            "SELECT url FROM control_advertisements WHERE network_uuid = ?1",
-            params![uuid], |row| row.get(0),
-        ).optional()?)
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT url FROM control_advertisements WHERE network_uuid = ?1",
+                params![uuid],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn snapshot_signer_pubkey(&self, network_uuid_hex: &str) -> Result<[u8; 32], ControlError> {

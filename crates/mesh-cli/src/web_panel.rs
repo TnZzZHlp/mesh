@@ -233,6 +233,7 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
         .route("/api/members/{node}/approve", post(api_member_approve))
         .route("/api/members/{node}/revoke", post(api_member_revoke))
         .route("/api/peers", get(api_peers))
+        .route("/api/topology", get(api_topology))
         .route("/api/routes/approve", post(api_route_approve))
         .with_state(state);
 
@@ -580,7 +581,6 @@ async fn api_overview(
         "active_members": snap.members.len(),
         "pending_members": pending_count,
         "routes": snap.routes,
-        "relays": snap.relays,
         "passkeys": passkeys_meta
     })))
 }
@@ -618,8 +618,6 @@ async fn api_members(
 #[derive(Deserialize)]
 struct ApproveBody {
     fixed_ip: Option<Ipv4Addr>,
-    #[serde(default)]
-    relay: bool,
 }
 
 async fn api_member_approve(
@@ -637,12 +635,8 @@ async fn api_member_approve(
             Json(serde_json::json!({ "error": format!("invalid node_id: {e}") })),
         )
     })?;
-    let mut roles = vec![MemberRole::Member];
-    if body.relay {
-        roles.push(MemberRole::Relay);
-    }
     let (ip, rev) = store
-        .approve_member(&uuid, &node_id, roles, body.fixed_ip)
+        .approve_member(&uuid, &node_id, vec![MemberRole::Member], body.fixed_ip)
         .map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
@@ -677,6 +671,18 @@ async fn api_member_revoke(
         )
     })?;
     Ok(Json(serde_json::json!({ "ok": true, "revision": rev })))
+}
+
+async fn api_topology(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.require_auth(&headers)?;
+    let routes = crate::fetch_admin_json(st.daemon_admin, "/admin/topology").await;
+    Ok(Json(match routes {
+        Ok(v) if v.is_array() => serde_json::json!({"daemon_online": true, "routes": v}),
+        _ => serde_json::json!({"daemon_online": false, "routes": []}),
+    }))
 }
 
 async fn api_peers(

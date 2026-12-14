@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ControlError {
+    #[error("controller connection failed: {0}")]
+    Unreachable(String),
+
     #[error("protocol error: {0}")]
     Protocol(#[from] mesh_protocol::ProtocolError),
 

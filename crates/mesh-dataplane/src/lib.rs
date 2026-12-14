@@ -37,7 +37,6 @@ mod tests {
                 family: AddressFamily::from_addr(sa),
                 local_addr: None,
                 remote_addr: sa,
-                relay_node_id: None,
             },
             usize::from(DEFAULT_INNER_MTU),
             now,
@@ -259,8 +258,7 @@ mod tests {
                         family: AddressFamily::from_addr(remote),
                         local_addr: None,
                         remote_addr: remote,
-                        relay_node_id: None,
-                    },
+                            },
                 )
                 .await
                 .unwrap();
@@ -278,8 +276,7 @@ mod tests {
                     family: AddressFamily::V4,
                     local_addr: None,
                     remote_addr: b_quic_addr,
-                    relay_node_id: None,
-                },
+                    },
             )
             .await
             .unwrap();
@@ -305,8 +302,7 @@ mod tests {
                         family: AddressFamily::from_addr(remote),
                         local_addr: None,
                         remote_addr: remote,
-                        relay_node_id: None,
-                    },
+                            },
                 )
                 .await
                 .unwrap();
@@ -327,8 +323,7 @@ mod tests {
                     family: AddressFamily::V4,
                     local_addr: None,
                     remote_addr: b_tcp_addr,
-                    relay_node_id: None,
-                },
+                    },
             )
             .await
             .unwrap();

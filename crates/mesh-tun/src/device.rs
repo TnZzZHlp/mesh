@@ -146,10 +146,15 @@ impl MeshTun {
         }
 
         let builder = || {
-            DeviceBuilder::new()
+            let builder = DeviceBuilder::new()
                 .name(&cfg.name)
-                .ipv4(cfg.virtual_ip, cfg.prefix_len, None)
-                .mtu(cfg.mtu)
+                .ipv4(cfg.virtual_ip, cfg.prefix_len, None);
+            // On Windows, mtu() also sets IPv6 MTU, which cannot be below 1280.
+            #[cfg(target_os = "windows")]
+            let builder = builder.mtu_v4(cfg.mtu);
+            #[cfg(not(target_os = "windows"))]
+            let builder = builder.mtu(cfg.mtu);
+            builder
         };
         #[cfg(target_os = "linux")]
         let result = match builder().offload(true).build_async() {

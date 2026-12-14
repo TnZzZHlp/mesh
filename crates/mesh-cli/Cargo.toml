@@ -17,7 +17,6 @@ mesh-tun.workspace = true
 mesh-dataplane.workspace = true
 mesh-control.workspace = true
 mesh-bootstrap.workspace = true
-mesh-relay.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 bytes.workspace = true

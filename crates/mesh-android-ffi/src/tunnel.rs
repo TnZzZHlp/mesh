@@ -4,7 +4,7 @@ use crate::{
     runtime, validate_paths,
 };
 use anyhow::{Result, ensure};
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use mesh_node::{InjectedInterfaces, NodeConfig, NodePlatform, NodeRuntimeHandle, PowerMode};
 use mesh_tun::{MeshTun, TunConfig};
 use std::{
@@ -24,6 +24,26 @@ pub struct AndroidConfig {
     pub allow_relay: bool,
     pub dns_enabled: bool,
     pub upstreams: Vec<String>,
+    pub excluded_cidrs: Vec<String>,
+}
+
+fn parse_exclusions(values: &[String]) -> Result<Vec<IpNet>> {
+    let mut networks = BTreeSet::new();
+    for value in values {
+        let net = value
+            .parse::<IpNet>()
+            .map_err(|_| anyhow::anyhow!("无效的路径网段：{value}"))?;
+        networks.insert(net.trunc());
+    }
+    Ok(networks.into_iter().collect())
+}
+
+#[uniffi::export]
+pub fn normalize_excluded_cidrs(values: Vec<String>) -> Result<Vec<String>, MeshError> {
+    Ok(parse_exclusions(&values)?
+        .into_iter()
+        .map(|net| net.to_string())
+        .collect())
 }
 
 impl AndroidConfig {
@@ -38,6 +58,7 @@ impl AndroidConfig {
             tcp_port: 0,
             poll_secs: 5,
             advertise_ip: None,
+            exclude_cidr: parse_exclusions(&self.excluded_cidrs)?,
             per_flow_fallback: false,
             skip_conflict_check: true,
         })

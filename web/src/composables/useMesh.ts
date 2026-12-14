@@ -1,7 +1,8 @@
 import { computed, ref } from 'vue'
-import { ApiError, createNetwork, deletePasskey, networkApi, networks, peers } from '@/services/api'
+import { createSampler, summarize } from '@/services/topology'
+import { ApiError, createNetwork, deletePasskey, networkApi, networks, peers, topologyRoutes } from '@/services/api'
 import { authenticate } from '@/services/webauthn'
-import type { Member, NetworkSummary, Overview, Topology } from '@/types/mesh'
+import type { Member, NetworkSummary, Overview, Topology, TopologyRoute } from '@/types/mesh'
 import { useToast } from '@/composables/useToast'
 
 const STORAGE_KEY = 'mesh.network'
@@ -20,7 +21,10 @@ export function useMesh(onAuthLost: () => void) {
   const topologyError = ref('')
   const topologyUpdated = ref('')
   const pollingPaused = ref(false)
-  let topologyLoading = false
+  const topologyLoading = ref(false)
+  const routes = ref<TopologyRoute[]>([])
+  const sample = createSampler()
+  const rates = ref(sample([]))
   let pollTimer: number | undefined
 
   const api = computed(() => networkApi(selected.value))
@@ -28,11 +32,10 @@ export function useMesh(onAuthLost: () => void) {
   const activeMembers = computed(() => members.value.filter(m => m.status === 'active'))
   const pendingMembers = computed(() => members.value.filter(m => m.status === 'pending'))
 
+  const peerRows = computed(() => summarize(topology.value?.peers ?? [], routes.value, rates.value.paths))
   const onlinePeersCount = computed(() => {
     if (!topology.value || topology.value.daemon_online === false) return undefined
-    return topology.value.peers.filter(p =>
-      p.paths.some(path => path.state === 'Healthy' || path.state === 'Degraded')
-    ).length
+    return peerRows.value.filter(p => p.mode !== '离线').length
   })
 
   const daemonOnline = computed(() => {
@@ -82,10 +85,12 @@ export function useMesh(onAuthLost: () => void) {
   }
 
   async function refreshTopology() {
-    if (topologyLoading) return
-    topologyLoading = true
+    if (topologyLoading.value) return
+    topologyLoading.value = true
     try {
-      const res = await peers()
+      const [res, routing] = await Promise.all([peers(), topologyRoutes().catch(() => undefined)])
+      routes.value = routing?.routes ?? []
+      rates.value = sample(res.peers)
       topology.value = res
       topologyUpdated.value = new Date().toLocaleTimeString()
       topologyError.value = res.daemon_online === false ? (res.error || '守护进程离线') : ''
@@ -96,19 +101,23 @@ export function useMesh(onAuthLost: () => void) {
         topologyError.value = e instanceof Error ? e.message : String(e)
       }
     } finally {
-      topologyLoading = false
+      topologyLoading.value = false
     }
   }
 
   function startPolling() {
     stopPolling()
-    refreshTopology()
-    pollTimer = window.setInterval(() => {
-      if (!pollingPaused.value) refreshTopology()
-    }, 5000)
+    document.addEventListener('visibilitychange', poll)
+    poll()
+    pollTimer = window.setInterval(poll, 5000)
+  }
+
+  function poll() {
+    if (!document.hidden && !pollingPaused.value) refreshTopology()
   }
 
   function stopPolling() {
+    document.removeEventListener('visibilitychange', poll)
     if (pollTimer !== undefined) {
       window.clearInterval(pollTimer)
       pollTimer = undefined
@@ -157,7 +166,11 @@ export function useMesh(onAuthLost: () => void) {
     topology,
     topologyError,
     topologyUpdated,
+    topologyLoading,
+    routes,
+    rates,
     pollingPaused,
+    peerRows,
     onlinePeersCount,
     daemonOnline,
     run,

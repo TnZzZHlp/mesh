@@ -21,7 +21,7 @@ use crate::path::{PathDiagnostic, PathIdentity, PathState, PathStats, TransportK
 use crate::reorder::ReorderBuffer;
 use crate::scheduler::{EedScheduler, SchedulerConfig, SchedulingMode};
 
-/// Sender handle for an attached transport path (QUIC or TCP/RelayTcp).
+/// Sender handle for an attached transport path (QUIC or TCP).
 #[derive(Clone)]
 pub enum PathSender {
     Quic(Arc<QuicPeerConn>),
@@ -136,7 +136,7 @@ pub type FastRxBatchSink =
 pub type FastRxSink = Arc<dyn Fn(NodeId, &[u8]) -> bool + Send + Sync>;
 pub type ForwardRxHandler = Arc<dyn Fn(NodeId, Bytes) + Send + Sync>;
 
-/// Logical session with a single peer across multiple heterogeneous paths (QUIC, TCP, RelayTcp).
+/// Logical session with a single peer across multiple heterogeneous paths (QUIC, TCP).
 /// Split TX/RX locks (`std::sync::Mutex`) eliminate async mutex overhead and TX/RX contention.
 pub struct PeerSession {
     peer_node_id: NodeId,
@@ -359,7 +359,7 @@ impl PeerSession {
         let remote_msg = conn.recv_control().await?;
         self.validate_peer_hello(remote_msg, peer_id)?;
 
-        // Simultaneous-dial deduplication keyed by (local_ip, remote_ip, transport, relay_node_id)
+        // Simultaneous-dial deduplication keyed by (local_ip, remote_ip, transport)
         {
             let st = self.tx.lock().unwrap();
             let req_local_ip = identity.local_addr.map(|a| a.ip());
@@ -368,9 +368,8 @@ impl PeerSession {
                     && p.identity.transport == identity.transport
                     && p.identity.remote_addr.ip() == identity.remote_addr.ip()
                     && p.identity.local_addr.map(|a| a.ip()) == req_local_ip
-                    && p.identity.relay_node_id == identity.relay_node_id
             }) {
-                debug!(%peer_id, ?identity, "deduplicating simultaneous TCP/Relay path");
+                debug!(%peer_id, ?identity, "deduplicating simultaneous TCP path");
                 return Ok(0);
             }
         }
@@ -563,9 +562,7 @@ impl PeerSession {
             .unwrap()
             .path_stats
             .iter()
-            .filter(|p| {
-                p.state != PathState::Down && p.identity.transport != TransportKind::RelayTcp
-            })
+            .filter(|p| p.state != PathState::Down)
             .min_by(|a, b| {
                 (a.srtt_us + a.loss_rate * 300000.).total_cmp(&(b.srtt_us + b.loss_rate * 300000.))
             })
@@ -748,7 +745,6 @@ impl PeerSession {
         local_ip: Option<std::net::IpAddr>,
         remote_ip: std::net::IpAddr,
         transport: TransportKind,
-        relay_node_id: Option<NodeId>,
     ) -> bool {
         let st = self.tx.lock().unwrap();
         st.path_stats.iter().any(|p| {
@@ -756,7 +752,6 @@ impl PeerSession {
                 && p.identity.transport == transport
                 && p.identity.remote_addr.ip() == remote_ip
                 && p.identity.local_addr.map(|a| a.ip()) == local_ip
-                && p.identity.relay_node_id == relay_node_id
         })
     }
 

@@ -12,12 +12,11 @@ type FilterTab = 'all' | 'pending' | 'active' | 'revoked'
 const tab = ref<FilterTab>('all')
 const search = ref('')
 
-const optionalRoles: MemberRole[] = ['Admin', 'Relay', 'SubnetRouter']
+const optionalRoles: MemberRole[] = ['Admin']
 
 // Approve modal state
 const approving = ref<Member>()
 const fixedIp = ref('')
-const asRelay = ref(false)
 
 // Edit modal state
 const editing = ref<Member>()
@@ -53,14 +52,13 @@ const filtered = computed(() => {
 function openApprove(m: Member) {
   approving.value = m
   fixedIp.value = ''
-  asRelay.value = false
 }
 
 async function submitApprove() {
   const target = approving.value
   if (!target) return
   const ok = await props.mesh.run(
-    () => props.mesh.api.value.approve(target.node_id, asRelay.value, fixedIp.value.trim() || undefined),
+    () => props.mesh.api.value.approve(target.node_id, fixedIp.value.trim() || undefined),
     `已批准 ${target.nickname || target.short_id}`
   )
   if (ok) approving.value = undefined
@@ -178,10 +176,6 @@ async function confirmRevoke() {
         <label class="field">
           <span>固定虚拟 IP（可选）</span>
           <input v-model.trim="fixedIp" placeholder="留空自动分配" :disabled="mesh.busy.value">
-        </label>
-        <label class="check-row">
-          <input v-model="asRelay" type="checkbox" :disabled="mesh.busy.value">
-          <span>授予 Relay（单跳中继）角色</span>
         </label>
         <div class="modal-actions">
           <button type="button" :disabled="mesh.busy.value" @click="approving = undefined">取消</button>

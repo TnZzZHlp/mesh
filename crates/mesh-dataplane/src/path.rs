@@ -1,14 +1,12 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use mesh_protocol::NodeId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TransportKind {
     Quic,
     Tcp,
-    RelayTcp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -32,7 +30,6 @@ pub struct PathIdentity {
     pub family: AddressFamily,
     pub local_addr: Option<SocketAddr>,
     pub remote_addr: SocketAddr,
-    pub relay_node_id: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

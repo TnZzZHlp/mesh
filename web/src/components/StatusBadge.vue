@@ -13,7 +13,6 @@ const tone = computed(() => {
     case 'pending':
     case 'Probing':
     case 'Degraded':
-    case 'RelayTcp':
       return 'warn'
     case 'revoked':
     case 'Down':

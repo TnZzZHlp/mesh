@@ -15,7 +15,11 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1"
-        ndk.abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        ndk.abiFilters += if (providers.gradleProperty("arm64Only").orNull == "true") {
+            listOf("arm64-v8a")
+        } else {
+            listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
     buildFeatures { compose = true }
     sourceSets["main"].java.srcDir("src/main/generated")
@@ -25,6 +29,7 @@ android {
     }
     buildTypes.getByName("release") {
         isMinifyEnabled = true
+        isShrinkResources = true
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
     val credentials = listOf("MESH_KEYSTORE_PATH", "MESH_KEYSTORE_PASSWORD", "MESH_KEY_ALIAS", "MESH_KEY_PASSWORD")

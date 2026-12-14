@@ -1,12 +1,11 @@
+mod dial;
 pub mod error;
 pub mod rpc;
 pub mod store;
 
 pub use error::ControlError;
 pub use rpc::{ControlClient, ControlRpcRequest, ControlRpcResponse, serve_control_rpc};
-pub use store::{
-    ControlStore, CreatedNetwork, JoinRequestRecord, NetworkSummary, PendingRelayOffer,
-};
+pub use store::{ControlStore, CreatedNetwork, JoinRequestRecord, NetworkSummary};
 
 #[cfg(test)]
 mod tests {
@@ -66,7 +65,7 @@ mod tests {
                 )
                 .is_err()
         );
-        let roles = vec![MemberRole::Admin, MemberRole::Relay, MemberRole::Admin];
+        let roles = vec![MemberRole::Admin, MemberRole::Admin];
         assert_eq!(
             store
                 .update_member(uuid, &id.node_id(), Some("router".into()), Some(roles))
@@ -89,7 +88,7 @@ mod tests {
         assert_eq!(snapshot.members[0].nickname.as_deref(), Some("router"));
         assert_eq!(
             snapshot.members[0].roles,
-            [MemberRole::Member, MemberRole::Admin, MemberRole::Relay]
+            [MemberRole::Member, MemberRole::Admin]
         );
         store.revoke_member(uuid, &id.node_id()).unwrap();
         assert!(
@@ -251,11 +250,14 @@ mod tests {
         );
 
         // Pinned SPKI client succeeds over direct CBOR + TLS 1.3 + X25519MLKEM768 (ALPN mesh-control/1)
-        let client = ControlClient::new(addr, spki).unwrap();
+        let client = ControlClient::new("127.0.0.1:0".parse().unwrap(), spki)
+            .unwrap()
+            .with_alternatives(&[addr]);
         client
             .submit_join(&net.network_uuid_hex, &a, Some("A".into()))
             .await
             .unwrap();
+        assert_eq!(client.server_addr(), addr);
         client
             .submit_join(&net.network_uuid_hex, &b, Some("B".into()))
             .await
@@ -292,7 +294,7 @@ mod tests {
             .approve_member(
                 &net.network_uuid_hex,
                 &r.node_id(),
-                vec![MemberRole::Member, MemberRole::Relay],
+                vec![MemberRole::Member],
                 None,
             )
             .unwrap();
@@ -316,7 +318,6 @@ mod tests {
                 vec![EndpointCandidate {
                     addr: "192.168.2.10:4433".parse().unwrap(),
                     transport: CandidateTransport::Quic,
-                    relay_node_id: None,
                     ttl_secs: 60,
                     observed_at: chrono::Utc::now().timestamp(),
                 }],
@@ -346,26 +347,6 @@ mod tests {
         assert_eq!(reports[0].virtual_ip, ip_a);
         assert_eq!(reports[0].links[0].neighbor_node_id, r.node_id());
         assert_eq!(reports[0].links[0].rtt_ms, 12.5);
-
-        let ticket = client
-            .request_relay_ticket(&net.network_uuid_hex, &a, r.node_id(), b.node_id())
-            .await
-            .unwrap();
-        let signer_pk = store.snapshot_signer_pubkey(&net.network_uuid_hex).unwrap();
-        ticket
-            .verify(
-                &signer_pk,
-                &net.network_id.network_uuid,
-                &r.node_id(),
-                chrono::Utc::now().timestamp(),
-            )
-            .unwrap();
-        assert!(
-            client
-                .request_relay_ticket(&net.network_uuid_hex, &a, b.node_id(), r.node_id())
-                .await
-                .is_err()
-        );
 
         store
             .revoke_member(&net.network_uuid_hex, &a.node_id())

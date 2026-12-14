@@ -410,10 +410,16 @@ impl TcpPeerListener {
     }
 
     pub async fn accept(&self) -> Result<(TcpPeerConn, SocketAddr), TransportError> {
+        let (conn, _, remote) = self.accept_with_addresses().await?;
+        Ok((conn, remote))
+    }
+
+    pub async fn accept_with_addresses(&self) -> Result<(TcpPeerConn, SocketAddr, SocketAddr), TransportError> {
         let (stream, remote) = self.listener.accept().await?;
+        let local = normalize_socket_addr(stream.local_addr()?);
         tune_tcp_stream(&stream);
         let conn = accept_tls_stream(stream, self.server_cfg.clone(), self.max_inner_mtu).await?;
-        Ok((conn, normalize_socket_addr(remote)))
+        Ok((conn, local, normalize_socket_addr(remote)))
     }
 }
 

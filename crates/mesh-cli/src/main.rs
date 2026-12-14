@@ -1,3 +1,4 @@
+mod advertisement;
 mod dynamic_daemon;
 mod paths;
 mod static_daemon;
@@ -13,20 +14,18 @@ use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Empty};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
-use mesh_bootstrap::{serve_bootstrap_iroh, serve_bootstrap_tcp};
-use mesh_control::{serve_control_rpc, ControlClient, ControlStore};
+use advertisement::Advertisement;
+use mesh_bootstrap::{BootstrapFeed, serve_live_iroh, serve_live_tcp};
+use mesh_control::{serve_control_rpc, ControlStore};
 use mesh_protocol::{DeviceIdentity, MemberRole, NodeId, DEFAULT_INNER_MTU};
-use mesh_relay::{RelayConfig, RelayServer};
-use mesh_transport::{
-    build_server_config, hybrid_pq_crypto_provider, NetworkCa, ALPN_MESH_RELAY,
-};
+use mesh_transport::{hybrid_pq_crypto_provider, NetworkCa};
 use mesh_tun::check_local_route_conflict;
 use tracing::info;
 
 use crate::dynamic_daemon::{join_network, run_dynamic_daemon, DynamicDaemonArgs, NodeNetworkState};
 use crate::paths::{
     default_data_dir, default_db_path, default_identity_path, default_state_path,
-    detect_primary_ipv4, ensure_identity,
+    ensure_identity,
 };
 use crate::static_daemon::{run_static_daemon, StaticDaemonConfig};
 use crate::web_panel::{run_web_panel, WebPanelArgs};
@@ -42,6 +41,14 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(clap::Args)]
+struct PathArgs {
+    #[arg(long, help = "Public/LAN IP to advertise to joining peers (auto-detected if omitted)")]
+    advertise_ip: Option<IpAddr>,
+    #[arg(long, value_name = "CIDR", value_delimiter = ',', help = "Exclude local and remote peer path addresses; repeat or separate IPv4/IPv6 CIDRs with commas")]
+    exclude_cidr: Vec<ipnet::IpNet>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// One-command turnkey mode: auto-create files in OS data dir, create/reuse network,
@@ -50,18 +57,21 @@ enum Commands {
         /// Overlay IPv4 CIDR (used when creating a network on first run)
         #[arg(long, default_value = "10.203.0.0/24")]
         cidr: String,
-        /// Public/LAN IP to advertise to joining peers (auto-detected if omitted)
-        #[arg(long)]
-        advertise_ip: Option<IpAddr>,
-        #[arg(long, default_value_t = 8443)]
+        #[command(flatten)]
+        paths: PathArgs,
+        #[arg(long, help = "Controller IP or DNS name with port; repeat for multiple endpoints")]
+        advertise_url: Vec<String>,
+        #[arg(long, help = "Disable cloud metadata and STUN discovery")]
+        no_public_discovery: bool,
+        #[arg(long, default_value_t = 19443)]
         control_port: u16,
-        #[arg(long, default_value_t = 8444)]
+        #[arg(long, default_value_t = 19444)]
         bootstrap_port: u16,
         #[arg(long, default_value = "mesh0")]
         tun_name: String,
-        #[arg(long, default_value_t = 4433)]
+        #[arg(long, default_value_t = 19433)]
         quic_port: u16,
-        #[arg(long, default_value_t = 4434)]
+        #[arg(long, default_value_t = 19434)]
         tcp_port: u16,
         #[arg(long, default_value = "127.0.0.1:19400")]
         admin_listen: SocketAddr,
@@ -75,21 +85,21 @@ enum Commands {
     Join {
         /// Shareable Network ID (`mesh1-...`) printed by `mesh host`
         network_id: String,
-        /// Optional manual fallback bootstrap address (`<host-ip>:8444`) if Iroh is unavailable
+        /// Optional manual fallback bootstrap address (`<host-ip>:19444`) if Iroh is unavailable
         #[arg(long)]
         bootstrap: Option<SocketAddr>,
         #[arg(long)]
         nickname: Option<String>,
         #[arg(long, default_value = "mesh0")]
         tun_name: String,
-        #[arg(long, default_value_t = 4433)]
+        #[arg(long, default_value_t = 19433)]
         quic_port: u16,
-        #[arg(long, default_value_t = 4434)]
+        #[arg(long, default_value_t = 19434)]
         tcp_port: u16,
         #[arg(long, default_value = "127.0.0.1:19400")]
         admin_listen: SocketAddr,
-        #[arg(long)]
-        advertise_ip: Option<IpAddr>,
+        #[command(flatten)]
+        paths: PathArgs,
         /// Exit after submitting join request instead of waiting and starting TUN
         #[arg(long)]
         no_wait: bool,
@@ -106,8 +116,6 @@ enum Commands {
         node_id: NodeId,
         #[arg(long)]
         fixed_ip: Option<Ipv4Addr>,
-        #[arg(long)]
-        relay: bool,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -153,25 +161,14 @@ enum Commands {
         db: Option<PathBuf>,
         #[arg(long)]
         network_uuid: Option<String>,
-        #[arg(long, default_value = "0.0.0.0:8443")]
+        #[arg(long, default_value = "0.0.0.0:19443")]
         listen: SocketAddr,
-        #[arg(long, default_value = "0.0.0.0:8444")]
+        #[arg(long, default_value = "0.0.0.0:19444")]
         bootstrap_listen: SocketAddr,
-        #[arg(long)]
-        advertise_url: Option<String>,
-    },
-    /// Run an authenticated single-hop TCP rendezvous relay
-    Relay {
-        #[arg(long)]
-        db: Option<PathBuf>,
-        #[arg(long)]
-        network_uuid: String,
-        #[arg(long)]
-        identity: Option<PathBuf>,
-        #[arg(long, default_value = "0.0.0.0:4435")]
-        listen: SocketAddr,
-        #[arg(long, default_value_t = 64)]
-        max_sessions: usize,
+        #[arg(long, help = "Controller IP or DNS name with port; repeat for multiple endpoints")]
+        advertise_url: Vec<String>,
+        #[arg(long, help = "Disable cloud metadata and STUN discovery")]
+        no_public_discovery: bool,
     },
     /// Run the L3 multipath data-plane daemon
     Daemon {
@@ -278,8 +275,6 @@ enum MemberCmd {
         node_id: NodeId,
         #[arg(long)]
         fixed_ip: Option<Ipv4Addr>,
-        #[arg(long)]
-        relay: bool,
     },
     Revoke {
         #[arg(long)]
@@ -340,16 +335,16 @@ enum DaemonCmd {
         state: Option<PathBuf>,
         #[arg(long, default_value = "mesh0")]
         tun_name: String,
-        #[arg(long, default_value_t = 4433)]
+        #[arg(long, default_value_t = 19433)]
         quic_port: u16,
-        #[arg(long, default_value_t = 4434)]
+        #[arg(long, default_value_t = 19434)]
         tcp_port: u16,
         #[arg(long, default_value = "127.0.0.1:19400")]
         admin_listen: SocketAddr,
         #[arg(long, default_value_t = 10)]
         poll_secs: u64,
-        #[arg(long)]
-        advertise_ip: Option<IpAddr>,
+        #[command(flatten)]
+        paths: PathArgs,
         #[arg(long)]
         per_flow_fallback: bool,
         #[arg(long)]
@@ -386,7 +381,9 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Host {
             cidr,
-            advertise_ip,
+            paths,
+            mut advertise_url,
+            no_public_discovery,
             control_port,
             bootstrap_port,
             tun_name,
@@ -423,19 +420,26 @@ async fn main() -> Result<()> {
                 vec![MemberRole::Member, MemberRole::Admin],
             )?;
 
-            let adv_ip = advertise_ip.unwrap_or_else(|| detect_primary_ipv4(&tun_name));
             let https_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), control_port);
             let bs_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bootstrap_port);
-            let adv_control_addr = SocketAddr::new(adv_ip, control_port);
-            let adv_bs_addr = SocketAddr::new(adv_ip, bootstrap_port);
-            let adv_url = format!("mesh://{adv_control_addr}");
+            if let Some(ip) = paths.advertise_ip {
+                advertise_url.push(SocketAddr::new(ip, control_port).to_string());
+            }
+            let publication = Advertisement {
+                listen: https_listen,
+                manual: advertise_url,
+                skip: tun_name.clone(),
+                discover: !no_public_discovery,
+            };
+            let urls = publication.resolve().await?;
+            let adv_bs_addr = SocketAddr::new(mesh_node::parse_control_addr(&urls[0])?.ip(), bootstrap_port);
 
             let (srv_tls, spki) = store.build_controller_tls(&uuid_hex)?;
-            let manifest = store.build_bootstrap_manifest(&uuid_hex, vec![adv_url.clone()], spki)?;
+            let feed = BootstrapFeed::new(&store.build_bootstrap_manifest(&uuid_hex, urls.clone(), spki)?)?;
             let iroh_secret = store.iroh_bootstrap_secret(&uuid_hex)?;
 
             // Start Iroh first-time bootstrap responder and embed its EndpointId into NetworkId
-            let (net_id, _iroh_handle) = match serve_bootstrap_iroh(iroh_secret, manifest.clone()).await {
+            let (net_id, _iroh_handle) = match serve_live_iroh(iroh_secret, feed.clone()).await {
                 Ok((ep_id, h)) => {
                     let updated = store.update_bootstrap_endpoint(&uuid_hex, ep_id)?;
                     (updated, Some(h))
@@ -448,14 +452,17 @@ async fn main() -> Result<()> {
 
             let (_ctrl_addr, _ctrl_handle) =
                 serve_control_rpc(https_listen, srv_tls, store.clone()).await?;
-            let (_bs_addr, _bs_handle) = serve_bootstrap_tcp(bs_listen, manifest).await?;
-            store.set_control_url(&uuid_hex, &adv_url)?;
+            let (_bs_addr, _bs_handle) = serve_live_tcp(bs_listen, feed.clone()).await?;
+            publication.maintain(store.clone(), uuid_hex.clone(), spki, feed, urls)?;
 
             // Save/update local state so `run_dynamic_daemon` connects directly to local controller
             let local_control_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), control_port);
             let mut st = NodeNetworkState::load(&state_path).unwrap_or(NodeNetworkState {
                 network_id: net_id.encode(),
                 control_addr: local_control_addr,
+                control_alternatives: Vec::new(),
+                bootstrap_addr: None,
+                offline_manifest: false,
                 control_cert_spki_sha256_hex: hex::encode(spki),
                 virtual_ip: None,
                 leaf_cert_der_hex: None,
@@ -465,6 +472,7 @@ async fn main() -> Result<()> {
             });
             st.network_id = net_id.encode();
             st.control_addr = local_control_addr;
+            st.control_alternatives.clear();
             st.control_cert_spki_sha256_hex = hex::encode(spki);
             st.save(&state_path)?;
 
@@ -492,7 +500,7 @@ async fn main() -> Result<()> {
                 tcp_port,
                 admin_listen,
                 poll_secs: 5,
-                advertise_ip,
+                paths,
                 per_flow_fallback: false,
                 allow_relay: true,
                 skip_conflict_check: false,
@@ -507,7 +515,7 @@ async fn main() -> Result<()> {
             quic_port,
             tcp_port,
             admin_listen,
-            advertise_ip,
+            paths,
             no_wait,
             data_dir,
         } => {
@@ -535,7 +543,7 @@ async fn main() -> Result<()> {
             let state = NodeNetworkState::load(&state_path)?;
             let net_id = mesh_protocol::NetworkId::decode(&state.network_id)?;
             let uuid_hex = hex::encode(net_id.network_uuid);
-            let client = ControlClient::new(state.control_addr, state.spki_sha256()?)?;
+            let client = state.control_client()?;
 
             println!(
                 "Waiting for host approval... (on host, run: mesh approve {})",
@@ -545,6 +553,7 @@ async fn main() -> Result<()> {
                 match client.issue_or_renew_credentials(&uuid_hex, &identity).await {
                     Ok((bundle, ip)) => {
                         let mut st = NodeNetworkState::load(&state_path)?;
+                        st.remember_controller(&client);
                         st.virtual_ip = Some(ip);
                         st.leaf_cert_der_hex = Some(hex::encode(bundle.leaf_cert_der.as_ref()));
                         st.ca_cert_der_hex = Some(hex::encode(bundle.ca_cert_der.as_ref()));
@@ -552,7 +561,10 @@ async fn main() -> Result<()> {
                         println!("Approved! Assigned Virtual IP: {ip}. Starting TUN daemon...");
                         break;
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        if !matches!(err, mesh_control::ControlError::Unauthorized(_)) {
+                            tracing::warn!(error = %err, "credential request failed; retrying");
+                        }
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
                 }
@@ -566,7 +578,7 @@ async fn main() -> Result<()> {
                 tcp_port,
                 admin_listen,
                 poll_secs: 5,
-                advertise_ip,
+                paths,
                 per_flow_fallback: false,
                 allow_relay: true,
                 skip_conflict_check: false,
@@ -592,17 +604,13 @@ async fn main() -> Result<()> {
         Commands::Approve {
             node_id,
             fixed_ip,
-            relay,
             data_dir,
         } => {
             let db = data_dir.map(|d| d.join("control.db")).unwrap_or_else(default_db_path);
             let store = ControlStore::open(&db)?;
             let uuid = resolve_default_network_uuid(&store, None)?;
-            let mut roles = vec![MemberRole::Member];
-            if relay {
-                roles.push(MemberRole::Relay);
-            }
-            let (ip, rev) = store.approve_member(&uuid, &node_id, roles, fixed_ip)?;
+            let (ip, rev) =
+                store.approve_member(&uuid, &node_id, vec![MemberRole::Member], fixed_ip)?;
             println!("Approved {node_id} -> {ip} (revision {rev})");
         }
         Commands::Revoke { node_id, data_dir } => {
@@ -696,15 +704,11 @@ async fn main() -> Result<()> {
                 network_uuid,
                 node_id,
                 fixed_ip,
-                relay,
             } => {
                 let store = ControlStore::open(db.unwrap_or_else(default_db_path))?;
                 let uuid = resolve_default_network_uuid(&store, network_uuid)?;
-                let mut roles = vec![MemberRole::Member];
-                if relay {
-                    roles.push(MemberRole::Relay);
-                }
-                let (ip, rev) = store.approve_member(&uuid, &node_id, roles, fixed_ip)?;
+                let (ip, rev) =
+                    store.approve_member(&uuid, &node_id, vec![MemberRole::Member], fixed_ip)?;
                 println!("Approved {node_id} -> {ip} (revision {rev})");
             }
             MemberCmd::Revoke {
@@ -819,14 +823,21 @@ async fn main() -> Result<()> {
             listen,
             bootstrap_listen,
             advertise_url,
+            no_public_discovery,
         } => {
             let store = ControlStore::open(db.unwrap_or_else(default_db_path))?;
             let uuid = resolve_default_network_uuid(&store, network_uuid)?;
             let (srv_tls, spki) = store.build_controller_tls(&uuid)?;
-            let url = advertise_url.unwrap_or_else(|| format!("mesh://{listen}"));
-            let manifest = store.build_bootstrap_manifest(&uuid, vec![url.clone()], spki)?;
+            let publication = Advertisement {
+                listen,
+                manual: advertise_url,
+                skip: "mesh0".into(),
+                discover: !no_public_discovery,
+            };
+            let urls = publication.resolve().await?;
+            let feed = BootstrapFeed::new(&store.build_bootstrap_manifest(&uuid, urls.clone(), spki)?)?;
             let iroh_secret = store.iroh_bootstrap_secret(&uuid)?;
-            let iroh_handle = match serve_bootstrap_iroh(iroh_secret, manifest.clone()).await {
+            let iroh_handle = match serve_live_iroh(iroh_secret, feed.clone()).await {
                 Ok((ep_id, h)) => {
                     let net_id = store.update_bootstrap_endpoint(&uuid, ep_id)?;
                     info!(network_id = %net_id, "Iroh bootstrap enabled (clients can run `mesh join <NetworkId>`)");
@@ -840,13 +851,13 @@ async fn main() -> Result<()> {
 
             let (ctrl_addr, ctrl_handle) =
                 serve_control_rpc(listen, srv_tls, store.clone()).await?;
-            let (bs_addr, bs_handle) = serve_bootstrap_tcp(bootstrap_listen, manifest).await?;
-            store.set_control_url(&uuid, &url)?;
+            let (bs_addr, bs_handle) = serve_live_tcp(bootstrap_listen, feed.clone()).await?;
+            publication.maintain(store.clone(), uuid.clone(), spki, feed, urls.clone())?;
 
             info!(
                 %ctrl_addr,
                 %bs_addr,
-                advertise_url = %url,
+                advertise_urls = ?urls,
                 spki_sha256 = %hex::encode(spki),
                 "controller ready (binary CBOR over TLS 1.3 + X25519MLKEM768)"
             );
@@ -856,37 +867,6 @@ async fn main() -> Result<()> {
             if let Some(h) = iroh_handle {
                 h.abort();
             }
-        }
-        Commands::Relay {
-            db,
-            network_uuid,
-            identity,
-            listen,
-            max_sessions,
-        } => {
-            let store = ControlStore::open(db.unwrap_or_else(default_db_path))?;
-            let id = ensure_identity(&identity.unwrap_or_else(default_identity_path))?;
-            let cert_bundle = store.issue_member_cert(&network_uuid, &id)?;
-            let signer_pk = store.snapshot_signer_pubkey(&network_uuid)?;
-            let uuid_bytes: [u8; 16] = hex::decode(&network_uuid)?
-                .try_into()
-                .map_err(|_| anyhow!("invalid network_uuid hex"))?;
-            let outer_tls = build_server_config(&cert_bundle, ALPN_MESH_RELAY)?;
-
-            let relay = RelayServer::new(
-                RelayConfig {
-                    relay_node_id: id.node_id(),
-                    allowed_network_uuid: uuid_bytes,
-                    ticket_signer_pubkey: signer_pk,
-                    max_active_sessions: max_sessions,
-                    rendezvous_timeout: Duration::from_secs(15),
-                },
-                outer_tls,
-            );
-            let (addr, handle) = relay.listen(listen).await?;
-            info!(%addr, node_id = %id.node_id().short_hex(), "single-hop TCP rendezvous relay listening");
-            tokio::signal::ctrl_c().await?;
-            handle.abort();
         }
         Commands::Daemon { mode } => match mode {
             DaemonCmd::Run {
@@ -898,7 +878,7 @@ async fn main() -> Result<()> {
                 tcp_port,
                 admin_listen,
                 poll_secs,
-                advertise_ip,
+                paths,
                 per_flow_fallback,
                 skip_conflict_check,
             } => {
@@ -911,7 +891,7 @@ async fn main() -> Result<()> {
                     tcp_port,
                     admin_listen,
                     poll_secs,
-                    advertise_ip,
+                    paths,
                     per_flow_fallback,
                     skip_conflict_check,
                 })
@@ -945,8 +925,8 @@ async fn main() -> Result<()> {
                 virtual_ip: ip_a,
                 prefix_len: 24,
                 mtu: DEFAULT_INNER_MTU,
-                quic_listen: SocketAddr::new(underlay_a.into(), 4433),
-                tcp_listen: SocketAddr::new(underlay_a.into(), 4434),
+                quic_listen: SocketAddr::new(underlay_a.into(), 19433),
+                tcp_listen: SocketAddr::new(underlay_a.into(), 19434),
                 admin_listen: "127.0.0.1:19401".parse().unwrap(),
                 skip_conflict_check: false,
                 per_flow_fallback: false,
@@ -957,8 +937,8 @@ async fn main() -> Result<()> {
                     nickname: "B".into(),
                     node_id: id_b.node_id(),
                     virtual_ip: ip_b,
-                    quic_addr: Some(SocketAddr::new(underlay_b.into(), 4433)),
-                    tcp_addr: Some(SocketAddr::new(underlay_b.into(), 4434)),
+                    quic_addr: Some(SocketAddr::new(underlay_b.into(), 19433)),
+                    tcp_addr: Some(SocketAddr::new(underlay_b.into(), 19434)),
                     subnets: vec![],
                 }],
             };
@@ -967,8 +947,8 @@ async fn main() -> Result<()> {
                 virtual_ip: ip_b,
                 prefix_len: 24,
                 mtu: DEFAULT_INNER_MTU,
-                quic_listen: SocketAddr::new(underlay_b.into(), 4433),
-                tcp_listen: SocketAddr::new(underlay_b.into(), 4434),
+                quic_listen: SocketAddr::new(underlay_b.into(), 19433),
+                tcp_listen: SocketAddr::new(underlay_b.into(), 19434),
                 admin_listen: "127.0.0.1:19402".parse().unwrap(),
                 skip_conflict_check: false,
                 per_flow_fallback: false,
@@ -979,8 +959,8 @@ async fn main() -> Result<()> {
                     nickname: "A".into(),
                     node_id: id_a.node_id(),
                     virtual_ip: ip_a,
-                    quic_addr: Some(SocketAddr::new(underlay_a.into(), 4433)),
-                    tcp_addr: Some(SocketAddr::new(underlay_a.into(), 4434)),
+                    quic_addr: Some(SocketAddr::new(underlay_a.into(), 19433)),
+                    tcp_addr: Some(SocketAddr::new(underlay_a.into(), 19434)),
                     subnets: vec![],
                 }],
             };

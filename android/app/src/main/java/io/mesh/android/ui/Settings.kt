@@ -20,6 +20,7 @@ private fun Toggle(label: String, selected: Boolean, change: (Boolean) -> Unit) 
 fun Settings(vm: MeshViewModel) {
     val profile = checkNotNull(vm.draft)
     var ip by rememberSaveable { mutableStateOf("") }
+    var excluded by rememberSaveable(profile.id) { mutableStateOf(profile.excludedCidrs.joinToString(", ")) }
     var query by rememberSaveable { mutableStateOf("") }
     val packages = profile.splitTunnelPackages
     val apps = remember(vm.apps, packages, query) {
@@ -27,11 +28,12 @@ fun Settings(vm: MeshViewModel) {
         filterApps(missing.map { InstalledApp("不可用", it) } + vm.apps, query.trim())
     }
     Action("保存 · ${profile.name}", true, modifier = Modifier.fillMaxWidth()) {
-        if (ip.isNotBlank()) vm.error = "请先添加或清空 DNS 输入" else vm.save(profile)
+        if (ip.isNotBlank()) vm.error = "请先添加或清空 DNS 输入" else vm.save(profile, excluded)
     }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             Toggle("允许 Relay · 重连生效", profile.allowRelay) { vm.draft = profile.copy(allowRelay = it) }
+            Field("排除路径网段 · CIDR 逗号分隔 · 重连生效", excluded) { excluded = it }
             Toggle("本地 DNS · .mesh", profile.dnsEnabled) { vm.draft = profile.copy(dnsEnabled = it) }
         }
         items(profile.dnsUpstreams) { server ->

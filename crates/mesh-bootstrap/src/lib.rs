@@ -50,20 +50,42 @@ pub fn iroh_endpoint_id_from_secret(secret_bytes: [u8; 32]) -> [u8; 32] {
     *sk.public().as_bytes()
 }
 
-/// Serve a signed bootstrap manifest over Iroh (`IROH_BOOTSTRAP_ALPN`).
-/// Only used for first-time discovery; once a peer joins and caches `network.json`,
-/// Iroh is never contacted again by existing members.
+#[derive(Clone)]
+pub struct BootstrapFeed(tokio::sync::watch::Sender<std::sync::Arc<[u8]>>);
+
+impl BootstrapFeed {
+    fn encode(manifest: &SignedBootstrapManifest) -> Result<std::sync::Arc<[u8]>, BootstrapError> {
+        let payload =
+            serde_json::to_vec(manifest).map_err(|e| BootstrapError::Serde(e.to_string()))?;
+        if payload.len() > MAX_BOOTSTRAP_BYTES {
+            return Err(BootstrapError::PayloadTooLarge(payload.len()));
+        }
+        Ok(payload.into())
+    }
+
+    pub fn new(manifest: &SignedBootstrapManifest) -> Result<Self, BootstrapError> {
+        Ok(Self(tokio::sync::watch::channel(Self::encode(manifest)?).0))
+    }
+
+    pub fn publish(&self, manifest: &SignedBootstrapManifest) -> Result<(), BootstrapError> {
+        self.0.send_replace(Self::encode(manifest)?);
+        Ok(())
+    }
+}
+
 #[cfg(feature = "iroh")]
 pub async fn serve_bootstrap_iroh(
     secret_bytes: [u8; 32],
     signed_manifest: SignedBootstrapManifest,
 ) -> Result<([u8; 32], tokio::task::JoinHandle<()>), BootstrapError> {
-    let payload = serde_json::to_vec(&signed_manifest)
-        .map_err(|e| BootstrapError::Serde(e.to_string()))?;
-    if payload.len() > MAX_BOOTSTRAP_BYTES {
-        return Err(BootstrapError::PayloadTooLarge(payload.len()));
-    }
+    serve_live_iroh(secret_bytes, BootstrapFeed::new(&signed_manifest)?).await
+}
 
+#[cfg(feature = "iroh")]
+pub async fn serve_live_iroh(
+    secret_bytes: [u8; 32],
+    feed: BootstrapFeed,
+) -> Result<([u8; 32], tokio::task::JoinHandle<()>), BootstrapError> {
     let secret_key = iroh::SecretKey::from_bytes(&secret_bytes);
     let ep = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
         .secret_key(secret_key)
@@ -79,7 +101,7 @@ pub async fn serve_bootstrap_iroh(
 
     let handle = tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
-            let data = payload.clone();
+            let data = feed.0.borrow().clone();
             tokio::spawn(async move {
                 match incoming.await {
                     Ok(conn) => {
@@ -90,11 +112,8 @@ pub async fn serve_bootstrap_iroh(
                                 let _ = send.write_all(&data).await;
                                 let _ = send.finish();
                                 // Allow client to finish reading before closing connection
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    conn.closed(),
-                                )
-                                .await;
+                                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                                    .await;
                             }
                             Err(e) => debug!(error = %e, "iroh bootstrap open_uni failed"),
                         }
@@ -113,17 +132,18 @@ pub async fn serve_bootstrap_tcp(
     bind_addr: SocketAddr,
     signed_manifest: SignedBootstrapManifest,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), BootstrapError> {
+    serve_live_tcp(bind_addr, BootstrapFeed::new(&signed_manifest)?).await
+}
+
+pub async fn serve_live_tcp(
+    bind_addr: SocketAddr,
+    feed: BootstrapFeed,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), BootstrapError> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let payload = serde_json::to_vec(&signed_manifest)
-        .map_err(|e| BootstrapError::Serde(e.to_string()))?;
-    if payload.len() > MAX_BOOTSTRAP_BYTES {
-        return Err(BootstrapError::PayloadTooLarge(payload.len()));
-    }
-
     let handle = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let data = payload.clone();
+            let data = feed.0.borrow().clone();
             tokio::spawn(async move {
                 let len = (data.len() as u32).to_be_bytes();
                 let _ = stream.write_all(&len).await;
@@ -254,7 +274,8 @@ mod tests {
             expires_at: now + 3600,
         };
         let signed = SignedBootstrapManifest::sign(&manifest, root.signing_key()).unwrap();
-        let (addr, server) = serve_bootstrap_tcp("127.0.0.1:0".parse().unwrap(), signed)
+        let feed = BootstrapFeed::new(&signed).unwrap();
+        let (addr, server) = serve_live_tcp("127.0.0.1:0".parse().unwrap(), feed.clone())
             .await
             .unwrap();
 
@@ -262,6 +283,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got.control_urls, vec!["https://127.0.0.1:8443"]);
+        let mut updated = manifest;
+        updated
+            .control_urls
+            .insert(0, "mesh://192.0.2.1:8443".into());
+        feed.publish(&SignedBootstrapManifest::sign(&updated, root.signing_key()).unwrap())
+            .unwrap();
+        let refreshed = fetch_and_verify_bootstrap(&net_id, BootstrapSource::ManualEndpoint(addr))
+            .await
+            .unwrap();
+        assert_eq!(refreshed, updated);
 
         // Wrong NetworkId / wrong root fingerprint MUST fail verification
         let other_fp = RootKeyFingerprint::from_verifying_key(&wrong_root.verifying_key());

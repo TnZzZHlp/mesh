@@ -24,6 +24,30 @@ fn idle_slows_polling_and_probing() {
     assert!(PowerMode::Idle.probe_interval() > active.probe_interval());
 }
 
+#[tokio::test]
+async fn stale_controller_recovers_from_verified_bootstrap() -> anyhow::Result<()> {
+    let store = mesh_control::ControlStore::open_in_memory()?;
+    let net = store.create_network("10.203.0.0/24", None, [0; 32])?;
+    let uuid = &net.network_uuid_hex;
+    let (tls, pin) = store.build_controller_tls(uuid)?;
+    let local = "127.0.0.1:0".parse()?;
+    let (addr, _rpc) = mesh_control::serve_control_rpc(local, tls, store.clone()).await?;
+    let manifest = store.build_bootstrap_manifest(uuid, vec![format!("mesh://{addr}")], pin)?;
+    let (bootstrap, _server) = mesh_bootstrap::serve_bootstrap_tcp(local, manifest).await?;
+    let mut state: NodeNetworkState = serde_json::from_value(serde_json::json!({
+        "network_id": net.network_id.encode(),
+        "control_addr": "0.0.0.0:0",
+        "control_cert_spki_sha256_hex": hex::encode(pin),
+        "max_revision": 0
+    }))?;
+    state.bootstrap_addr = Some(bootstrap);
+    let client = state.control_client()?;
+    client.request_challenge(uuid).await?;
+    state.remember_controller(&client);
+    assert_eq!(state.control_addr, addr);
+    Ok(())
+}
+
 #[test]
 fn control_address_preserves_ipv6_and_rejects_missing_ports() {
     assert_eq!(
@@ -97,12 +121,14 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
             },
         ],
         routes: vec![],
-        relays: vec![],
     };
     let cert = mesh_transport::NetworkCa::generate("offline")?.issue_member_cert(&member)?;
     let state = NodeNetworkState {
         network_id: network.encode(),
         control_addr: "127.0.0.1:0".parse()?,
+        control_alternatives: Vec::new(),
+        bootstrap_addr: None,
+        offline_manifest: false,
         control_cert_spki_sha256_hex: "00".repeat(32),
         virtual_ip: Some(ip),
         leaf_cert_der_hex: Some(hex::encode(cert.leaf_cert_der)),
@@ -129,6 +155,7 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
         tcp_port: 0,
         poll_secs: 5,
         advertise_ip: None,
+        exclude_cidr: Vec::new(),
         per_flow_fallback: false,
         skip_conflict_check: false,
     };

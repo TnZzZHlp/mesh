@@ -1,4 +1,4 @@
-import type { Member, MemberRole, NetworkSummary, Overview, Status, Topology } from '@/types/mesh'
+import type { Member, MemberRole, NetworkSummary, Overview, Status, Topology, TopologyRoute } from '@/types/mesh'
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -25,6 +25,9 @@ export function post<T = { ok: boolean }>(path: string, body?: unknown) {
 }
 
 export const status = () => request<Status>('auth/status')
+export const topologyRoutes = () => request<{ daemon_online: boolean; routes: TopologyRoute[] }>('topology', {
+  signal: AbortSignal.timeout(3000),
+})
 export const peers = () => request<Topology>('peers')
 export const networks = () => request<{ networks: NetworkSummary[] }>('networks')
 export const createNetwork = (cidr: string, inner_mtu?: number) =>
@@ -50,7 +53,7 @@ export function networkApi(uuid: string) {
     },
     overview: () => request<Overview>('overview' + query),
     members: () => request<{ members: Member[] }>('members' + query),
-    approve: (id: string, relay: boolean, fixed_ip?: string) => change('members/' + id + '/approve', { relay, fixed_ip }),
+    approve: (id: string, fixed_ip?: string) => change('members/' + id + '/approve', { fixed_ip }),
     revoke: (id: string) => change('members/' + id + '/revoke'),
     updateMember: (id: string, nickname: string, roles: MemberRole[]) =>
       change('members/' + id + '/update', { nickname, roles }),

@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -14,8 +14,8 @@ use mesh_protocol::{
     SnapshotVerifierState,
 };
 use mesh_transport::{
-    ALPN_MESH_DATA, ALPN_MESH_RELAY, ALPN_MESH_RELAY_INNER, MemberCertBundle, QuicTransport,
-    TcpPeerListener, build_client_config, build_server_config,
+    ALPN_MESH_DATA, MemberCertBundle, QuicTransport, TcpPeerListener, build_client_config,
+    build_server_config,
 };
 use mesh_tun::{MeshTun, RoutingTable, TunConfig, validate_subnet_routes};
 use rustls::pki_types::CertificateDer;
@@ -35,6 +35,7 @@ pub struct NodeConfig {
     pub tcp_port: u16,
     pub poll_secs: u64,
     pub advertise_ip: Option<IpAddr>,
+    pub exclude_cidr: Vec<ipnet::IpNet>,
     pub per_flow_fallback: bool,
     pub skip_conflict_check: bool,
 }
@@ -116,8 +117,7 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
     let mut state = NodeNetworkState::load(&args.state_path)?;
     let network_id = NetworkId::decode(&state.network_id)?;
     let uuid_hex = hex::encode(network_id.network_uuid);
-    let spki = state.spki_sha256()?;
-    let client = ControlClient::new(state.control_addr, spki)?;
+    let client = state.control_client()?;
 
     // Obtain or load operational member cert bundle (via CSR if not yet cached)
     let (cert_bundle, virtual_ip) = if let (Some(leaf_hex), Some(ca_hex), Some(ip)) = (
@@ -140,7 +140,13 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
         let (bundle, ip) = client
             .issue_or_renew_credentials(&uuid_hex, &identity)
             .await
-            .context("credential issuance failed (has this node been approved?)")?;
+            .map_err(|err| match err {
+                mesh_control::ControlError::Unauthorized(reason) => {
+                    anyhow::anyhow!("controller denied credentials: {reason}")
+                }
+                other => anyhow::Error::new(other),
+            })?;
+        state.remember_controller(&client);
         state.virtual_ip = Some(ip);
         state.leaf_cert_der_hex = Some(hex::encode(bundle.leaf_cert_der.as_ref()));
         state.ca_cert_der_hex = Some(hex::encode(bundle.ca_cert_der.as_ref()));
@@ -162,6 +168,7 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
             let verified = signed.verify(&network_id.key(), now, Some(&mut verifier_state))?;
             state.max_revision = verifier_state.max_revision;
             state.cached_snapshot = Some(signed);
+            state.remember_controller(&client);
             state.save(&args.state_path)?;
             verified
         }
@@ -262,9 +269,6 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
 
     let server_tls = build_server_config(&cert_bundle, ALPN_MESH_DATA)?;
     let client_tls = build_client_config(&cert_bundle, ALPN_MESH_DATA)?;
-    let relay_outer_tls = build_client_config(&cert_bundle, ALPN_MESH_RELAY)?;
-    let relay_inner_cli_tls = build_client_config(&cert_bundle, ALPN_MESH_RELAY_INNER)?;
-    let relay_inner_srv_tls = build_server_config(&cert_bundle, ALPN_MESH_RELAY_INNER)?;
 
     let (tun_tx, tun_rx) = watch::channel(tun);
     let tun_tx = Arc::new(tun_tx);
@@ -390,7 +394,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 platform.interceptor.as_deref(),
                 &injector,
             );
+            let filter = crate::path_filter::PathFilter(&args.exclude_cidr);
             let discovery = crate::discovery::Discovery {
+                filter,
                 sessions: &sessions,
                 local_node_id,
                 inner_mtu,
@@ -398,9 +404,6 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 uuid: &uuid_hex,
                 tls: &client_tls,
                 server_tls: &server_tls,
-                relay_outer: &relay_outer_tls,
-                relay_client: &relay_inner_cli_tls,
-                relay_server: &relay_inner_srv_tls,
             };
             let probes = async {
                 while probe_modes.changed().await.is_ok() {
@@ -436,13 +439,14 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             let mut verifier = verifier_state;
             let mut saved_state = state;
             let adv_ip = args.advertise_ip;
-            let mut control = async |quic_ep: &Arc<QuicTransport>, actual_quic_port: u16, actual_tcp_port: u16| {
+            let mut control = async |quic_ep: &Arc<QuicTransport>, actual_quic_port: u16, actual_tcp_port: u16, mut reflected: tokio::sync::watch::Receiver<Option<SocketAddrV4>>| {
                 let mut pending = JoinSet::new();
                 let mut cached_topology_reports = Vec::new();
                 let mut interval = tokio::time::interval(modes.borrow_and_update().poll_interval(args.poll_secs));
                 loop {
                     tokio::select! {
                         _ = interval.tick() => {},
+                        Ok(()) = reflected.changed(), if adv_ip.is_none() => {},
                         changed = modes.changed() => {
                             if changed.is_err() {
                                 return;
@@ -456,14 +460,18 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         }
                         Some(_) = pending.join_next(), if !pending.is_empty() => continue,
                     }
-                    let local_phys_ips = adv_ip
-                        .map(|ip| vec![ip])
-                        .unwrap_or_else(|| platform.interfaces.addresses(&args.tun_name));
+                    let local_phys_ips = if args.exclude_cidr.is_empty() && adv_ip.is_some() {
+                        adv_ip.into_iter().collect()
+                    } else {
+                        platform.interfaces.addresses(&args.tun_name)
+                    };
+                    let advertised = adv_ip.map(|ip| vec![ip]).unwrap_or_else(|| local_phys_ips.clone());
+                    let mapped = *reflected.borrow_and_update();
                     let now = Utc::now().timestamp();
 
                     // 1. Publish own local physical candidates (excluding loopback & own TUN)
                     let own_cands =
-                        discover_local_candidates(local_phys_ips.clone(), actual_quic_port, actual_tcp_port, now);
+                        discover_local_candidates(advertised, mapped, filter, actual_quic_port, actual_tcp_port, now);
                     if let Err(e) = client.put_endpoints(&uuid_hex, local_node_id, own_cands, 60).await {
                         debug!(error = %e, "put_endpoints failed (controller may be offline)");
                     }
@@ -477,6 +485,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                 policy_expired.store(false, Ordering::Relaxed);
                                 saved_state.max_revision = verifier.max_revision;
                                 saved_state.cached_snapshot = Some(signed);
+                                saved_state.remember_controller(&client);
                                 let _ = saved_state.save(&args.state_path);
 
                                 if new_snap.member_by_node_id(&local_node_id).is_none() {
@@ -537,7 +546,6 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                     policy_revision.fetch_add(1, Ordering::Release);
 
                     discovery.direct(&mut pending, quic_ep, &local_phys_ips).await;
-                    discovery.relays(&mut pending, &current_snapshot, &identity).await;
                 }
             };
             let transport = async {
@@ -550,10 +558,12 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                     };
                     let actual_quic_port = quic_ep.local_addr()?.port();
                     let actual_tcp_port = tcp_listener.local_addr()?.port();
+                    let (tx, reflected) = tokio::sync::watch::channel(None);
                     {
                         tokio::select! {
-                            _ = crate::discovery::accept(&quic_ep, &tcp_listener, &sessions, inner_mtu) => unreachable!(),
-                            _ = control(&quic_ep, actual_quic_port, actual_tcp_port) => return Ok::<(), anyhow::Error>(()),
+                            _ = crate::discovery::accept(&quic_ep, &tcp_listener, &sessions, inner_mtu, filter) => unreachable!(),
+                            _ = refresh_mapping(&quic_ep, tx), if adv_ip.is_none() => unreachable!(),
+                            _ = control(&quic_ep, actual_quic_port, actual_tcp_port, reflected) => return Ok::<(), anyhow::Error>(()),
                             changed = changes.changed() => {
                                 if changed.is_err() {
                                     return Ok(());
@@ -677,28 +687,77 @@ fn extract_subnet_set(overlay_net: Ipv4Net, snapshot: &NetworkSnapshot) -> BTree
         .collect()
 }
 
+async fn refresh_mapping(
+    endpoint: &QuicTransport,
+    tx: tokio::sync::watch::Sender<Option<SocketAddrV4>>,
+) {
+    use std::time::Duration;
+
+    let servers = [
+        "stun.cloudflare.com:3478",
+        "stun.l.google.com:19302",
+        "stun.miwifi.com:3478",
+    ];
+    let mut interval = tokio::time::interval(Duration::from_secs(25));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let mapped = endpoint
+            .probe_stun_ipv4(&servers, Duration::from_secs(3))
+            .await;
+        tx.send_if_modified(|old| {
+            if *old == mapped {
+                return false;
+            }
+            *old = mapped;
+            true
+        });
+    }
+}
+
 fn discover_local_candidates(
     ips: Vec<IpAddr>,
+    mapped: Option<SocketAddrV4>,
+    filter: crate::path_filter::PathFilter<'_>,
     quic_port: u16,
     tcp_port: u16,
     now: i64,
 ) -> Vec<EndpointCandidate> {
     let mut out = Vec::new();
-    for ip in ips.into_iter().take(6) {
-        out.push(EndpointCandidate {
-            addr: SocketAddr::new(ip, quic_port),
-            transport: CandidateTransport::Quic,
-            relay_node_id: None,
-            ttl_secs: 60,
-            observed_at: now,
-        });
-        out.push(EndpointCandidate {
-            addr: SocketAddr::new(ip, tcp_port),
-            transport: CandidateTransport::Tcp,
-            relay_node_id: None,
-            ttl_secs: 60,
-            observed_at: now,
-        });
+    let mut add = |addr, transport| {
+        if !out
+            .iter()
+            .any(|c: &EndpointCandidate| c.addr == addr && c.transport == transport)
+        {
+            out.push(EndpointCandidate {
+                addr,
+                transport,
+                ttl_secs: 60,
+                observed_at: now,
+            });
+        }
+    };
+    let mut seen = HashSet::new();
+    for ip in ips
+        .iter()
+        .copied()
+        .filter(|ip| filter.allows(*ip) && seen.insert(*ip))
+        .take(6)
+    {
+        add(SocketAddr::new(ip, quic_port), CandidateTransport::Quic);
+        add(SocketAddr::new(ip, tcp_port), CandidateTransport::Tcp);
+    }
+    if let Some(mapped) = mapped {
+        let ip = IpAddr::V4(*mapped.ip());
+        if filter.allows(ip) {
+            add(SocketAddr::V4(mapped), CandidateTransport::Quic);
+            if mapped.port() == quic_port && !ips.iter().any(|addr| addr.to_canonical() == ip) {
+                add(SocketAddr::new(ip, tcp_port), CandidateTransport::Tcp);
+            }
+        }
     }
     out
 }
+
+#[cfg(test)]
+mod candidate_tests;

@@ -56,7 +56,6 @@ async fn connect(
         family: AddressFamily::V4,
         local_addr: None,
         remote_addr,
-        relay_node_id: None,
     };
     tokio::try_join!(
         tx.attach_tcp_path(client.unwrap(), path(addr)),

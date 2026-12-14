@@ -259,7 +259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn onboarding_requires_session() {
+    async fn onboarding_and_topology_require_session() {
         let addr = "127.0.0.1:9999".parse().unwrap();
         let state = panel_state(&WebPanelArgs {
             listen: addr,
@@ -270,6 +270,13 @@ mod tests {
             data_dir: std::env::temp_dir().join(Uuid::new_v4().to_string()),
         })
         .unwrap();
+        assert_eq!(
+            super::super::api_topology(State(state.clone()), HeaderMap::new())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         let query = || Query(NetworkQuery { network: None });
         assert_eq!(
             onboarding(State(state.clone()), query(), HeaderMap::new())

@@ -114,7 +114,7 @@ class MeshVpnService : VpnService() {
             TunnelStateHolder.publish(TunnelState(TunnelStatus.STARTING, profile))
             config = prepareTunnel(AndroidConfig(
                 session.identity.absolutePath, session.network.absolutePath,
-                profile.allowRelay, profile.dnsEnabled, profile.dnsUpstreams
+                profile.allowRelay, profile.dnsEnabled, profile.dnsUpstreams, profile.excludedCidrs
             ))
             subnets = config.approvedSubnets
             handle = startTunnel(establishFd(profile, config, subnets), config, this)
@@ -148,7 +148,7 @@ class MeshVpnService : VpnService() {
                     profile.splitTunnelPackages != next.splitTunnelPackages) {
                     handle.replaceTunFd(establishFd(next, config, subnets))
                 }
-                profile = next.copy(allowRelay = profile.allowRelay)
+                profile = next.copy(allowRelay = profile.allowRelay, excludedCidrs = profile.excludedCidrs)
                 refresh()
             } catch (error: Throwable) {
                 fail(id, error)

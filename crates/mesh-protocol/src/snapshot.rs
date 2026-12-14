@@ -14,14 +14,11 @@ pub const SNAPSHOT_DOMAIN: &[u8] = b"mesh-snapshot-v1";
 pub const SNAPSHOT_DELEGATION_DOMAIN: &[u8] = b"mesh-snapshot-signer-delegation-v1";
 pub const BOOTSTRAP_DOMAIN: &[u8] = b"mesh-bootstrap-manifest-v1";
 pub const JOIN_REQUEST_DOMAIN: &[u8] = b"mesh-join-request-v1";
-pub const RELAY_TICKET_DOMAIN: &[u8] = b"mesh-relay-ticket-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MemberRole {
     Member,
     Admin,
-    Relay,
-    SubnetRouter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,13 +38,6 @@ pub struct RouteRecord {
     pub snat_enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayRecord {
-    pub node_id: NodeId,
-    pub control_addrs: Vec<SocketAddr>,
-    pub data_addrs: Vec<SocketAddr>,
-}
-
 /// Network policy snapshot signed by the controller's delegated snapshot signing key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkSnapshot {
@@ -61,7 +51,6 @@ pub struct NetworkSnapshot {
     pub network_cidr: String,
     pub members: Vec<MemberRecord>,
     pub routes: Vec<RouteRecord>,
-    pub relays: Vec<RelayRecord>,
 }
 
 impl NetworkSnapshot {
@@ -370,81 +359,12 @@ impl SignedBootstrapManifest {
 pub enum CandidateTransport {
     Quic,
     Tcp,
-    RelayTcp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EndpointCandidate {
     pub addr: SocketAddr,
     pub transport: CandidateTransport,
-    pub relay_node_id: Option<NodeId>,
     pub ttl_secs: u32,
     pub observed_at: i64,
-}
-
-/// Single-use, short-lived, peer-bound relay ticket issued by the controller or relay authorization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayTicket {
-    pub version: u8,
-    pub network_uuid: [u8; 16],
-    pub ticket_id: [u8; 16],
-    pub relay_node_id: NodeId,
-    pub initiator_node_id: NodeId,
-    pub responder_node_id: NodeId,
-    pub issued_at: i64,
-    pub expires_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedRelayTicket {
-    pub payload_cbor: Vec<u8>,
-    pub signer_pubkey: [u8; 32],
-    pub signature: Vec<u8>,
-}
-
-impl SignedRelayTicket {
-    pub fn sign(ticket: &RelayTicket, signer_key: &SigningKey) -> Result<Self, ProtocolError> {
-        let payload_cbor = to_deterministic_cbor(ticket)?;
-        let sig = sign_with_domain(signer_key, RELAY_TICKET_DOMAIN, &payload_cbor);
-        Ok(Self {
-            payload_cbor,
-            signer_pubkey: signer_key.verifying_key().to_bytes(),
-            signature: sig.to_vec(),
-        })
-    }
-
-    pub fn verify(
-        &self,
-        expected_signer_pubkey: &[u8; 32],
-        expected_network_uuid: &[u8; 16],
-        expected_relay: &NodeId,
-        now: i64,
-    ) -> Result<RelayTicket, ProtocolError> {
-        if &self.signer_pubkey != expected_signer_pubkey {
-            return Err(ProtocolError::CryptoError("unexpected relay ticket signer".into()));
-        }
-        let sig: [u8; 64] = self
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| ProtocolError::CryptoError("invalid relay ticket sig len".into()))?;
-        verify_with_domain(&self.signer_pubkey, RELAY_TICKET_DOMAIN, &self.payload_cbor, &sig)?;
-        let ticket: RelayTicket = from_cbor(&self.payload_cbor)?;
-        if ticket.version != 1 {
-            return Err(ProtocolError::UnsupportedVersion(ticket.version));
-        }
-        if &ticket.network_uuid != expected_network_uuid {
-            return Err(ProtocolError::CryptoError("cross-network relay ticket rejected".into()));
-        }
-        if &ticket.relay_node_id != expected_relay {
-            return Err(ProtocolError::CryptoError("relay_node_id mismatch".into()));
-        }
-        if now > ticket.expires_at {
-            return Err(ProtocolError::Expired {
-                expires_at: ticket.expires_at,
-                now,
-            });
-        }
-        Ok(ticket)
-    }
 }

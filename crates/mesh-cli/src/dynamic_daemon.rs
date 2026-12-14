@@ -3,7 +3,7 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -47,7 +47,7 @@ pub struct DynamicDaemonArgs {
     pub tcp_port: u16,
     pub admin_listen: SocketAddr,
     pub poll_secs: u64,
-    pub advertise_ip: Option<IpAddr>,
+    pub paths: crate::PathArgs,
     pub per_flow_fallback: bool,
     pub skip_conflict_check: bool,
 }
@@ -63,7 +63,8 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
             tcp_port: args.tcp_port,
 
             poll_secs: args.poll_secs,
-            advertise_ip: args.advertise_ip,
+            advertise_ip: args.paths.advertise_ip,
+            exclude_cidr: args.paths.exclude_cidr,
             per_flow_fallback: args.per_flow_fallback,
             skip_conflict_check: args.skip_conflict_check,
         },

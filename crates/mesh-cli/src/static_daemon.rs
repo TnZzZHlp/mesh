@@ -196,8 +196,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                                             family: AddressFamily::from_addr(remote),
                                             local_addr: None,
                                             remote_addr: remote,
-                                            relay_node_id: None,
-                                        },
+                                            },
                                     )
                                     .await
                                 {
@@ -236,8 +235,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                                             family: AddressFamily::from_addr(remote),
                                             local_addr: None,
                                             remote_addr: remote,
-                                            relay_node_id: None,
-                                        },
+                                            },
                                     )
                                     .await
                                 {
@@ -290,7 +288,6 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                                         family: AddressFamily::from_addr(q_addr),
                                         local_addr: None,
                                         remote_addr: q_addr,
-                                        relay_node_id: None,
                                     },
                                 )
                                 .await
@@ -332,7 +329,6 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                                         family: AddressFamily::from_addr(t_addr),
                                         local_addr: None,
                                         remote_addr: t_addr,
-                                        relay_node_id: None,
                                     },
                                 )
                                 .await
