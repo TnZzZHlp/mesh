@@ -21,6 +21,10 @@ SKIP_RUST=false
 AUTO_KEYSTORE=false
 OUT_PATH=""
 ENV_FILE=""
+CLI_KEYSTORE_PATH=""
+CLI_KEYSTORE_PASSWORD=""
+CLI_KEY_ALIAS=""
+CLI_KEY_PASSWORD=""
 DEFAULT_LOCAL_KEYSTORE="${HOME}/.config/mesh/android-release.keystore"
 DEFAULT_LOCAL_ENV="${HOME}/.config/mesh/android-signing.env"
 
@@ -35,7 +39,7 @@ Options:
   --store-pass <pass>     Keystore password (overrides MESH_KEYSTORE_PASSWORD)
   --key-alias <alias>     Key alias (overrides MESH_KEY_ALIAS)
   --key-pass <pass>       Key password (overrides MESH_KEY_PASSWORD)
-  --env-file <path>       Load signing env vars from a file
+  --env-file <path>       Load signing env vars from a file (auto-discovers .env, android/.env, ~/.config/mesh/android-signing.env)
   --auto-keystore         Reuse or auto-generate a persistent local keystore in ~/.config/mesh/
   -o, --output <path>     Copy final signed APK (and .sha256) to this path or directory
   -h, --help              Show this help message
@@ -47,10 +51,10 @@ while [[ $# -gt 0 ]]; do
     --arm64-only) ARM64_ONLY=true; shift ;;
     --skip-rust) SKIP_RUST=true; shift ;;
     --auto-keystore) AUTO_KEYSTORE=true; shift ;;
-    --keystore) export MESH_KEYSTORE_PATH="${2:?missing --keystore value}"; shift 2 ;;
-    --store-pass) export MESH_KEYSTORE_PASSWORD="${2:?missing --store-pass value}"; shift 2 ;;
-    --key-alias) export MESH_KEY_ALIAS="${2:?missing --key-alias value}"; shift 2 ;;
-    --key-pass) export MESH_KEY_PASSWORD="${2:?missing --key-pass value}"; shift 2 ;;
+    --keystore) CLI_KEYSTORE_PATH="${2:?missing --keystore value}"; shift 2 ;;
+    --store-pass) CLI_KEYSTORE_PASSWORD="${2:?missing --store-pass value}"; shift 2 ;;
+    --key-alias) CLI_KEY_ALIAS="${2:?missing --key-alias value}"; shift 2 ;;
+    --key-pass) CLI_KEY_PASSWORD="${2:?missing --key-pass value}"; shift 2 ;;
     --env-file) ENV_FILE="${2:?missing --env-file value}"; shift 2 ;;
     -o|--output) OUT_PATH="${2:?missing --output value}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -58,18 +62,58 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Load env file if explicitly specified, or fallback to ~/.config/mesh/android-signing.env
+load_env_file() {
+  local file="$1"
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*($|#) ]] && continue
+    line="${line#export }"
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    fi
+    if [[ -z "${!key:-}" ]]; then
+      export "$key=$val"
+    fi
+  done < "$file"
+}
+
+# Load env file: explicit --env-file first, otherwise auto-discover common env files
 if [[ -n "$ENV_FILE" ]]; then
   [[ -f "$ENV_FILE" ]] || { echo "ERROR: env file not found: $ENV_FILE" >&2; exit 1; }
-  set -a
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  set +a
-elif [[ -z "${MESH_KEYSTORE_PATH:-}" && -z "${MESH_KEYSTORE_BASE64:-}" && -f "$DEFAULT_LOCAL_ENV" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$DEFAULT_LOCAL_ENV"
-  set +a
+  echo "==> Loading env file: $ENV_FILE"
+  load_env_file "$ENV_FILE"
+else
+  for candidate in \
+    "$REPO_ROOT/.env" \
+    "$REPO_ROOT/android/.env" \
+    "$REPO_ROOT/.env.local" \
+    "$REPO_ROOT/android/.env.local" \
+    "$DEFAULT_LOCAL_ENV"; do
+    if [[ -f "$candidate" ]]; then
+      echo "==> Auto-loaded env file: $candidate"
+      load_env_file "$candidate"
+    fi
+  done
+fi
+
+# CLI flags take highest precedence
+[[ -n "$CLI_KEYSTORE_PATH" ]] && export MESH_KEYSTORE_PATH="$CLI_KEYSTORE_PATH"
+[[ -n "$CLI_KEYSTORE_PASSWORD" ]] && export MESH_KEYSTORE_PASSWORD="$CLI_KEYSTORE_PASSWORD"
+[[ -n "$CLI_KEY_ALIAS" ]] && export MESH_KEY_ALIAS="$CLI_KEY_ALIAS"
+[[ -n "$CLI_KEY_PASSWORD" ]] && export MESH_KEY_PASSWORD="$CLI_KEY_PASSWORD"
+
+# Resolve relative MESH_KEYSTORE_PATH against repo root if needed
+if [[ -n "${MESH_KEYSTORE_PATH:-}" && ! -f "$MESH_KEYSTORE_PATH" && -f "$REPO_ROOT/$MESH_KEYSTORE_PATH" ]]; then
+  export MESH_KEYSTORE_PATH="$REPO_ROOT/$MESH_KEYSTORE_PATH"
 fi
 
 # Resolve Android SDK & NDK
