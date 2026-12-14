@@ -16,7 +16,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-ARM64_ONLY=false
+ARM64_ONLY=true
 SKIP_RUST=false
 AUTO_KEYSTORE=false
 OUT_PATH=""
@@ -33,7 +33,8 @@ usage() {
 Usage: build-release-apk.sh [options]
 
 Options:
-  --arm64-only            Build only arm64-v8a (faster for modern Android phones)
+  --arm64-only            Build only arm64-v8a (default)
+  --all-abis              Build all ABIs (arm64-v8a, armeabi-v7a, x86_64)
   --skip-rust             Skip Rust FFI & UniFFI generation (reuse existing jniLibs)
   --keystore <path>       Keystore file path (overrides MESH_KEYSTORE_PATH)
   --store-pass <pass>     Keystore password (overrides MESH_KEYSTORE_PASSWORD)
@@ -49,6 +50,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arm64-only) ARM64_ONLY=true; shift ;;
+    --all-abis) ARM64_ONLY=false; shift ;;
     --skip-rust) SKIP_RUST=true; shift ;;
     --auto-keystore) AUTO_KEYSTORE=true; shift ;;
     --keystore) CLI_KEYSTORE_PATH="${2:?missing --keystore value}"; shift 2 ;;
