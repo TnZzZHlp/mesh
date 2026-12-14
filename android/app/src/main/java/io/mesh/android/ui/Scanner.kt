@@ -11,6 +11,14 @@ import androidx.camera.view.PreviewView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.Canvas
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.ui.geometry.*
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.*
@@ -40,13 +48,37 @@ private fun decode(frame: ImageProxy): String? {
 
 @Composable
 fun Scanner(close: () -> Unit, failure: () -> Unit, result: (String) -> Unit) {
-    Dialog(onDismissRequest = close) {
+    Dialog(onDismissRequest = close, properties = DialogProperties(
+        usePlatformDefaultWidth = false, decorFitsSystemWindows = false
+    )) {
         val context = LocalContext.current
         val owner = LocalLifecycleOwner.current
         val view = remember { PreviewView(context).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE } }
-        Panel {
-            AndroidView({ view }, Modifier.fillMaxWidth().aspectRatio(1f))
-            Action("取消扫码", click = close)
+        var bound by remember { mutableStateOf<Camera?>(null) }
+        var torch by remember { mutableStateOf(false) }
+        Box(Modifier.fillMaxSize()) {
+            AndroidView({ view }, Modifier.fillMaxSize())
+            Canvas(Modifier.fillMaxSize()) {
+                val half = size.minDimension * .36f
+                val frame = Path().apply {
+                    addRoundRect(RoundRect(Rect(center, half), CornerRadius(24.dp.toPx())))
+                }
+                clipPath(frame, ClipOp.Difference) { drawRect(Color.Black.copy(alpha = .56f)) }
+                drawPath(frame, Color.White, style = Stroke(3.dp.toPx()))
+            }
+            Row(Modifier.safeDrawingPadding().fillMaxWidth().padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                FilledTonalIconButton(close) { Icon(Icons.Default.Close, "关闭扫码") }
+                bound?.takeIf { it.cameraInfo.hasFlashUnit() }?.let { camera ->
+                    FilledTonalIconButton({
+                        torch = !torch
+                        camera.cameraControl.enableTorch(torch)
+                    }) {
+                        Icon(if (torch) Icons.Default.FlashlightOff else Icons.Default.FlashlightOn,
+                            if (torch) "关闭手电筒" else "打开手电筒")
+                    }
+                }
+            }
         }
         DisposableEffect(owner, view) {
             val main = ContextCompat.getMainExecutor(context)
@@ -73,12 +105,13 @@ fun Scanner(close: () -> Unit, failure: () -> Unit, result: (String) -> Unit) {
                         provider = camera
                         val back = CameraSelector.DEFAULT_BACK_CAMERA
                         val lens = if (camera.hasCamera(back)) back else CameraSelector.DEFAULT_FRONT_CAMERA
-                        camera.bindToLifecycle(owner, lens, preview, analysis)
+                        bound = camera.bindToLifecycle(owner, lens, preview, analysis)
                     }.onFailure { failure() }
                 }, main)
             }.onFailure { failure() }
             onDispose {
                 finished.set(true)
+                if (torch) bound?.cameraControl?.enableTorch(false)
                 analysis.clearAnalyzer()
                 provider?.unbind(preview, analysis)
                 executor.shutdown()

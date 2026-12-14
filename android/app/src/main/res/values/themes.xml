@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.Mesh" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F6FAFB</item>
+    </style>
+</resources>

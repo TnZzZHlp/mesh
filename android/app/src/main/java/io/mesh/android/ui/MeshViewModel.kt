@@ -12,7 +12,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import uniffi.mesh_android_ffi.normalizeExcludedCidrs
 
-enum class Page { HOME, JOIN, RECEIPT, DIAGNOSTICS, SETTINGS }
+enum class Page { HOME, JOIN, RECEIPT, DIAGNOSTICS, SETTINGS, APP_PICKER }
 
 class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     private val repo get() = AndroidProfiles.get(app)
@@ -109,17 +109,40 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    var excluded by mutableStateOf("")
+    var dnsInput by mutableStateOf("")
+    var message by mutableStateOf<String?>(null)
+    var loadingApps by mutableStateOf(false)
+        private set
+    private var appsLoaded = false
+
+    val dirty get() = draft?.let {
+        val base = active?.let { p -> p.copy(splitTunnelPackages = p.splitTunnelPackages - selfPackage) }
+        it != base || excluded != it.excludedCidrs.joinToString(", ") || dnsInput.isNotBlank()
+    } ?: false
+
     fun settings() {
-        var installed = emptyList<InstalledApp>()
-        work(done = {
-            val profile = checkNotNull(active)
-            draft = profile.copy(splitTunnelPackages = profile.splitTunnelPackages - selfPackage)
-            apps = installed
-            page = Page.SETTINGS
-        }) {
-            val pm = app.packageManager
-            installed = pm.getInstalledApplications(0).filter { it.enabled && it.packageName != selfPackage }
-                .map { InstalledApp(it.loadLabel(pm).toString(), it.packageName) }.sortedBy { it.label }
+        draft = active?.let { it.copy(splitTunnelPackages = it.splitTunnelPackages - selfPackage) }
+        excluded = draft?.excludedCidrs?.joinToString(", ").orEmpty()
+        dnsInput = ""
+        page = Page.SETTINGS
+        if (draft == null || appsLoaded || loadingApps) return
+        loadingApps = true
+        viewModelScope.launch {
+            try {
+                apps = withContext(Dispatchers.IO) {
+                    val pm = app.packageManager
+                    pm.getInstalledApplications(0).filter { it.enabled && it.packageName != selfPackage }
+                        .map { InstalledApp(it.loadLabel(pm).toString(), it.packageName) }.sortedBy { it.label }
+                }
+                appsLoaded = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "无法读取应用列表，请重新进入设置"
+            } finally {
+                loadingApps = false
+            }
         }
     }
 
@@ -168,16 +191,22 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun save(profile: Profile, excluded: String) = work(done = { page = Page.HOME }) {
+    fun save(profile: Profile, excluded: String) = work(done = {
+        page = Page.HOME
+        message = "网络设置已保存"
+    }) {
         val cidrs = excluded.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
         val next = profile.checked().copy(excludedCidrs = normalizeExcludedCidrs(cidrs))
         persistAndApply(next)
     }
 
-    fun setExitNode(profileId: String, nodeId: String?) = work {
-        val current = checkNotNull(active)
-        require(current.id == profileId) { "当前网络已切换，请重试" }
-        val next = current.copy(exitNodeId = nodeId).checked()
-        persistAndApply(next)
+    fun setExitNode(profileId: String, nodeId: String?) {
+        val disableDns = nodeId != null && active?.dnsEnabled == true
+        work(done = { if (disableDns) message = "已关闭本地 DNS" }) {
+            val current = checkNotNull(active)
+            require(current.id == profileId) { "当前网络已切换，请重试" }
+            val next = current.copy(exitNodeId = nodeId, dnsEnabled = nodeId == null && current.dnsEnabled)
+            persistAndApply(next.checked())
+        }
     }
 }

@@ -1,10 +1,16 @@
 package io.mesh.android.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import io.mesh.android.ui.theme.*
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import android.Manifest
 import android.content.Intent
 import android.net.Uri
@@ -29,16 +35,21 @@ fun Onboarding(vm: MeshViewModel) {
     }
     val document = rememberLauncherForActivityResult(OpenDocument()) { it?.let(vm::import) }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Action("扫描二维码") { permission.launch(Manifest.permission.CAMERA) }
-        Action("导入离线清单") {
-            runCatching { document.launch(arrayOf("*/*")) }.onFailure { vm.error = "系统文件选择器不可用" }
+        FilledTonalButton({ permission.launch(Manifest.permission.CAMERA) }, Modifier.weight(1f)) {
+            Text("扫描二维码")
         }
+        FilledTonalButton({
+            runCatching { document.launch(arrayOf("*/*")) }.onFailure { vm.error = "系统文件选择器不可用" }
+        }, Modifier.weight(1f)) { Text("导入离线清单") }
     }
     if (denied) {
-        Text("未授权相机，可手动输入或导入清单。")
-        Action("应用权限设置") {
-            runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.parse("package:${context.packageName}"))) }.onFailure { vm.error = "请手动打开应用权限设置" }
+        val warning = LocalMeshStatusColors.current
+        Section(color = warning.warningContainer, ink = warning.onWarningContainer) {
+            Text("未授权相机，可手动输入或导入清单。")
+            TextButton({
+                runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}"))) }.onFailure { vm.error = "请手动打开应用权限设置" }
+            }) { Text("应用权限设置", color = warning.warning) }
         }
     }
     if (scanning) Scanner(
@@ -54,18 +65,29 @@ fun Onboarding(vm: MeshViewModel) {
                 }.onFailure { vm.error = "无效的入网二维码：${it.message}" }
         }
     )
-    Panel {
-        Field("NetworkId 或 mesh://join URI", input) { input = it }
-        if (vm.manifest == null) {
-            Field("Bootstrap · 可选 IP:端口", address) { address = it }
-        } else {
-            Text("清单已载入。请输入可信来源的 NetworkId，提交时验证签名。")
-            Action("移除清单") { vm.manifest = null }
+    if (vm.manifest != null) {
+        val status = LocalMeshStatusColors.current
+        Section(color = status.connectedContainer, ink = status.onConnectedContainer) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.TaskAlt, null)
+                Text("清单已载入，提交时验证签名", Modifier.weight(1f).padding(horizontal = 8.dp))
+                IconButton({ vm.manifest = null }) { Icon(Icons.Default.Close, "移除清单") }
+            }
         }
-        Field("设备昵称", nickname) { nickname = it }
-        Field("Profile 名称", name) { name = it }
     }
-    Action("提交入网申请", true, modifier = Modifier.fillMaxWidth()) {
-        vm.join(name, nickname, input, if (vm.manifest == null) address else "")
+    Section("网络与设备") {
+        JoinField("NetworkId 或 mesh://join URI", input, "仅使用可信来源的入网信息") { input = it }
+        if (vm.manifest == null) JoinField("Bootstrap", address, "可选，IP:端口 或 [IPv6]:端口") { address = it }
+        JoinField("设备昵称", nickname) { nickname = it }
+        JoinField("Profile 名称", name, done = true) { name = it }
     }
+    Button({ vm.join(name, nickname, input, if (vm.manifest == null) address else "") },
+        Modifier.fillMaxWidth(), enabled = !vm.busy) { Text("提交入网申请") }
+}
+
+@Composable
+private fun JoinField(label: String, value: String, hint: String? = null, done: Boolean = false, change: (String) -> Unit) {
+    OutlinedTextField(value, change, Modifier.fillMaxWidth(), label = { Text(label) },
+        supportingText = hint?.let { { Text(it) } }, shape = MaterialTheme.shapes.small, singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = if (done) ImeAction.Done else ImeAction.Next))
 }

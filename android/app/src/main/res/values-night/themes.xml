@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.Mesh" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0E1417</item>
+    </style>
+</resources>
