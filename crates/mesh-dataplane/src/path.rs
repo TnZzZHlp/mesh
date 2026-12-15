@@ -183,9 +183,10 @@ impl PathStats {
         if !self.include_inflight() {
             return;
         }
+        let interval = if now < self.restart_until { 4 } else { 8 };
         if self
             .drain_sample
-            .is_some_and(|(at, _, _)| now.duration_since(at) < Duration::from_millis(8))
+            .is_some_and(|(at, _, _)| now.duration_since(at) < Duration::from_millis(interval))
         {
             return;
         }
@@ -226,7 +227,7 @@ impl PathStats {
             horizon
         } else {
             let budget = if self.low_latency() && self.effective_rate_bps < 32_000_000. {
-                16
+                32
             } else {
                 6
             };
@@ -390,7 +391,16 @@ impl PathStats {
             self.slow_window = self.include_inflight()
                 && self.recent_queued_bytes >= 64 * 1024
                 && clamped < self.effective_rate_bps * 0.25;
-            let transition = was_slow
+            let quic_backlog = self.identity.transport == TransportKind::Quic
+                && self.low_latency()
+                && rtt_bloated
+                && offered >= delivered_bytes.saturating_sub(delivered_bytes / 4)
+                && clamped >= self.effective_rate_bps * 0.25
+                && delivered_packets >= 32
+                && clamped < self.effective_rate_bps * 0.75;
+            self.slow_window |= quic_backlog;
+            let transition = self.include_inflight()
+                && was_slow
                 && self.slow_window
                 && self.recent_queued_bytes >= 128 * 1024
                 && self.effective_rate_bps > 32_000_000.;
@@ -399,6 +409,7 @@ impl PathStats {
                 || (self.recent_queued_bytes >= 64 * 1024
                     && self.srtt_us > self.min_rtt_us * 1.5 + 1_000.0);
             let app_limited = self.identity.transport == TransportKind::Quic
+                && !(was_slow && quic_backlog)
                 && self.low_latency()
                 && self.effective_rate_bps < 32_000_000.
                 && offered <= delivered_bytes.saturating_add(delivered_bytes / 8)
@@ -537,6 +548,32 @@ fn underfed_quic_does_not_treat_lingering_rtt_as_capacity() {
     path.tx_bytes = 200_000;
     path.apply_delivery_report(200_000, 200_000, 200, 0, now);
     assert_eq!(path.effective_rate_bps, 5_000_000.);
+}
+
+#[test]
+fn sustained_quic_backlog_corrects_stale_capacity() {
+    let now = Instant::now();
+    let mut path = PathStats::new(
+        1,
+        PathIdentity {
+            transport: TransportKind::Quic,
+            family: AddressFamily::V4,
+            local_addr: None,
+            remote_addr: "127.0.0.1:1".parse().unwrap(),
+        },
+        1120,
+        now,
+    );
+    path.record_probe_rtt(Duration::from_micros(200), now);
+    path.srtt_us = 9_000.;
+    path.effective_rate_bps = 9_000_000.;
+    for i in 1..=2 {
+        let at = now + Duration::from_millis(i * 200);
+        path.reserved_until = at + Duration::from_millis(4);
+        path.tx_bytes += 900_000;
+        path.apply_delivery_report(200_000, 900_000, 800, 0, at);
+    }
+    assert!(path.effective_rate_bps < 9_000_000.);
 }
 
 #[test]

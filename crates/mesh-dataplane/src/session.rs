@@ -828,19 +828,25 @@ impl PeerSession {
                             if elapsed > Duration::from_millis(100) {
                                 path.restart_until = now + Duration::from_millis(100);
                             }
-                            let floor = if now < path.restart_until { 1.1 } else { 0.85 };
-                            path.pacing_gain = (1. + 0.02 * (delay - 9.)).clamp(floor, 1.5);
+                            let floor = if now < path.restart_until { 1.25 } else { 0.85 };
+                            path.pacing_gain = (1. + 0.04 * (delay - 9.)).clamp(floor, 1.5);
                         } else {
                             path.pacing_gain = 1.;
                         }
                         sender.queued_bytes_approx()
                     }
                     PathSender::Tcp(t) => {
-                        let interval = if interactive || path.effective_rate_bps > 32_000_000. {
-                            Duration::from_millis(8)
-                        } else {
-                            Duration::from_micros(500)
-                        };
+                        if elapsed > Duration::from_millis(100) && path.include_inflight() {
+                            path.restart_until = now + Duration::from_millis(64);
+                        }
+                        let interval =
+                            if now < path.restart_until && path.effective_rate_bps > 32_000_000. {
+                                Duration::from_millis(4)
+                            } else if interactive || path.effective_rate_bps > 32_000_000. {
+                                Duration::from_millis(8)
+                            } else {
+                                Duration::from_micros(500)
+                            };
                         if elapsed >= interval {
                             path.last_queue_probe = Some(now);
                             let queued = t.queued_bytes(path.include_inflight())
@@ -1278,6 +1284,7 @@ impl PeerSession {
             let mut probe_seq: u64 = 1;
             let mut previous_quic = None;
             let mut recovering = false;
+            let mut recovery_index = 0;
             let mut last_rx_bytes: u64 = 0;
             let mut last_rx_pkts: u64 = 0;
             let mut last_report_time = Instant::now();
@@ -1292,7 +1299,14 @@ impl PeerSession {
                         let sender=&st.path_senders[idx].sender;
                         recovering = protection::Tails::probing(&st.path_stats[idx], Instant::now());
                         if recovering && !sender.is_congested() {
-                            let _ = sender.send_data(Bytes::new());
+                            let probe = st.tails.recovery_burst(&st.path_stats[idx], Instant::now())
+                                .map(|(_, frames)| {
+                                    let index = recovery_index % frames.len().min(4);
+                                    recovery_index = index + 1;
+                                    frames[index].clone()
+                                })
+                                .unwrap_or_default();
+                            let _ = sender.send_data(probe);
                         }
                         continue;
                     }
@@ -1369,7 +1383,7 @@ impl PeerSession {
                         st.path_stats[idx].fast_tcp = lanes.fast(now);
                     }
                     let sender = &st.path_senders[idx].sender;
-                    let recovery_probe = if !sender.is_congested() {
+                    let recovery_probe = if !recovering && !sender.is_congested() {
                         st.tails.recovery_burst(&st.path_stats[idx], now)
                     } else {
                         None

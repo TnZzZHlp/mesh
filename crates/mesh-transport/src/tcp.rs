@@ -928,19 +928,23 @@ where
             tokio_rustls::TlsStream::Client(tls) => tls.get_mut().1.set_buffer_limit(limit),
             tokio_rustls::TlsStream::Server(tls) => tls.get_mut().1.set_buffer_limit(limit),
         }
-        let mut read_buf = BytesMut::with_capacity(READ_BUF_CAP);
+        let mut slab_size = READ_BUF_CAP;
+        let mut read_buf = BytesMut::with_capacity(slab_size);
         let mut retired = std::collections::VecDeque::<BytesMut>::new();
         let drive = async {
             loop {
                 if !read_buf.try_reclaim(16 * 1024) {
+                    if read_buf.len() > 16 * 1024 {
+                        slab_size = READ_BUF_CAP * 2;
+                    }
                     let mut slab = retired
                         .iter_mut()
-                        .position(|buf| buf.try_reclaim(READ_BUF_CAP))
+                        .position(|buf| buf.try_reclaim(slab_size))
                         .map(|idx| retired.swap_remove_back(idx).unwrap())
-                        .unwrap_or_else(|| BytesMut::with_capacity(READ_BUF_CAP));
+                        .unwrap_or_else(|| BytesMut::with_capacity(slab_size));
                     slab.extend_from_slice(&read_buf);
                     read_buf.clear();
-                    if retired.len() == 16 {
+                    while retired.len() >= 16 * READ_BUF_CAP / slab_size {
                         retired.pop_front();
                     }
                     retired.push_back(std::mem::replace(&mut read_buf, slab));

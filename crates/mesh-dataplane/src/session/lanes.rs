@@ -53,7 +53,7 @@ impl Lanes {
 
     pub(super) fn fast(&self, now: Instant) -> bool {
         self.fast
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(350))
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(280))
     }
 
     fn active(&self) -> bool {

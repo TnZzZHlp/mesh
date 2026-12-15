@@ -267,7 +267,7 @@ impl EedScheduler {
         let earliest = active.map(|p| p.reserved_until).min()?;
         let backlog = earliest.saturating_duration_since(now);
         (backlog > Duration::from_millis(6))
-            .then(|| (backlog - Duration::from_millis(4)).min(Duration::from_millis(4)))
+            .then(|| (backlog - Duration::from_millis(4)).min(Duration::from_millis(8)))
     }
 
     pub(crate) fn select_gso(

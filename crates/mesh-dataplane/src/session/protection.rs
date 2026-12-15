@@ -101,17 +101,13 @@ impl Tails {
             && (SILENCE..TTL).contains(&now.saturating_duration_since(path.last_rx_at))
     }
 
-    pub(super) fn recovery_burst(
-        &self,
-        path: &PathStats,
-        now: Instant,
-    ) -> Option<(Bytes, Vec<Bytes>)> {
+    fn recovery_head(&self, path: &PathStats, now: Instant) -> Option<(u32, &Bytes, u32)> {
         if path.identity.transport != TransportKind::Quic
             || now.saturating_duration_since(path.last_rx_at) < SILENCE
         {
             return None;
         }
-        let (flow, head, mut next) = self.pending.iter().rev().find_map(|(flow, tail)| {
+        self.pending.iter().rev().find_map(|(flow, tail)| {
             tail.iter().rev().find_map(|(at, id, frame)| {
                 if *id != path.path_id
                     || *at < path.last_rx_at
@@ -119,27 +115,32 @@ impl Tails {
                 {
                     return None;
                 }
-                Some((flow, frame, segment(frame)?.0))
+                Some((*flow, frame, segment(frame)?.1))
             })
-        })?;
+        })
+    }
+
+    pub(super) fn recovery_burst(
+        &self,
+        path: &PathStats,
+        now: Instant,
+    ) -> Option<(Bytes, Vec<Bytes>)> {
+        let (flow, head, mut next) = self.recovery_head(path, now)?;
         let mut burst = Vec::with_capacity(RECOVERY_FRAMES);
-        for (at, id, fid, frame) in &self.history {
-            if *id == path.path_id
-                && fid == flow
-                && now.saturating_duration_since(*at) < TTL
-                && let Some((seq, end)) = segment(frame)
-                && seq == next
-            {
-                burst.push(frame.clone());
-                next = end;
-                if burst.len() == RECOVERY_FRAMES {
-                    break;
+        burst.push(head.clone());
+        while burst.len() < RECOVERY_FRAMES {
+            let Some((frame, end)) = self.history.iter().find_map(|(at, id, fid, frame)| {
+                if *id != path.path_id || *fid != flow || now.saturating_duration_since(*at) >= TTL
+                {
+                    return None;
                 }
-            }
-        }
-        if burst.len() < 2 {
-            burst.clear();
-            burst.push(head.clone());
+                let (seq, end) = segment(frame)?;
+                (next.wrapping_sub(seq) < end.wrapping_sub(seq)).then_some((frame, end))
+            }) else {
+                break;
+            };
+            burst.push(frame.clone());
+            next = end;
         }
         Some((head.clone(), burst))
     }
@@ -216,6 +217,7 @@ impl TxState {
             .find(|p| p.path_id == id && p.state != PathState::Down)?;
         let silent = now.saturating_duration_since(p.last_rx_at) >= SILENCE;
         let degraded = p.state == PathState::Degraded;
+        let shared_tcp = p.shared_underlay && p.identity.transport == TransportKind::Tcp;
         let burst = self.tails.recovery_burst(p, now);
         if let Some(rtt) = rtt {
             p.record_probe_rtt(rtt, now);
@@ -225,6 +227,16 @@ impl TxState {
         if self.tails.pending.is_empty() || !(silent || degraded && p.state == PathState::Healthy) {
             return None;
         }
+        let burst = burst.or_else(|| {
+            if !shared_tcp {
+                return None;
+            }
+            let tcp = self.path_stats.iter().find(|p| p.path_id == id)?;
+            self.path_stats
+                .iter()
+                .filter(|p| p.state != PathState::Down && tcp.same_underlay(p))
+                .find_map(|p| self.tails.recovery_burst(p, now))
+        });
         let sender = self
             .protection_path(
                 None,
@@ -310,8 +322,11 @@ mod tests {
         let frame = Bytes::from(data);
         let mut next = frame.to_vec();
         next[mesh_protocol::DATA_HEADER_LEN + 27] = 1;
+        let mut last = next.clone();
+        last[mesh_protocol::DATA_HEADER_LEN + 27] = 2;
+        let last = Bytes::from(last);
         let next = Bytes::from(next);
-        tails.protect(&path, 1, &frame, false, now);
+        tails.protect(&path, 1, &last, false, now);
         tails.protect(&path, 1, &next, false, now);
         let sent = now + SILENCE;
         tails.protect(&path, 1, &frame, true, sent);
@@ -320,7 +335,7 @@ mod tests {
         }
         assert_eq!(
             tails.recovery_burst(&path, sent),
-            Some((frame.clone(), vec![frame, next]))
+            Some((frame.clone(), vec![frame, next, last]))
         );
         path.record_rx(sent + Duration::from_millis(1));
         assert!(tails.recovery_burst(&path, sent + SILENCE * 2).is_none());
