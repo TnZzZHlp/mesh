@@ -1,4 +1,4 @@
-import type { Member, MemberRole, NetworkSummary, Overview, Status, Topology, TopologyRoute } from '@/types/mesh'
+import type { Member, MemberRole, PeerPathOverride, NetworkSummary, Overview, Status, Topology, TopologyRoute } from '@/types/mesh'
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -28,6 +28,9 @@ export const status = () => request<Status>('auth/status')
 export const topologyRoutes = () => request<{ daemon_online: boolean; routes: TopologyRoute[] }>('topology', {
   signal: AbortSignal.timeout(3000),
 })
+export const localPathOverrides = () => request<Record<'local' | 'controller' | 'effective', PeerPathOverride[]>>('local-path-overrides')
+export const setLocalPathOverride = (target: string, relays: string[]) => post('local-path-overrides/set', { target, relays })
+export const clearLocalPathOverride = (target: string) => post('local-path-overrides/delete', { target })
 export const peers = () => request<Topology>('peers')
 export const networks = () => request<{ networks: NetworkSummary[] }>('networks')
 export const createNetwork = (cidr: string, inner_mtu?: number) =>
@@ -57,6 +60,8 @@ export function networkApi(uuid: string) {
     revoke: (id: string) => change('members/' + id + '/revoke'),
     updateMember: (id: string, nickname: string, roles: MemberRole[]) =>
       change('members/' + id + '/update', { nickname, roles }),
+    setPeerPath: (rule: PeerPathOverride, bidirectional: boolean) => change('peer-paths/set', { ...rule, bidirectional }),
+    deletePeerPath: ({ src_node_id, dst_node_id }: PeerPathOverride) => change('peer-paths/delete', { src_node_id, dst_node_id }),
     deleteRoute: (cidr: string) => change('routes/delete', { cidr }),
     saveRoute(cidr: string, node: string, snat: boolean, old_cidr?: string) {
       if (!/^[a-f0-9]{64}$/i.test(node)) throw new Error('请选择有效网关')

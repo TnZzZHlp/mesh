@@ -11,6 +11,8 @@ use std::{
 /// Allows restarts without re-contacting Iroh/bootstrap and offline operation until snapshot expires.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeNetworkState {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub local_path_overrides: std::collections::BTreeMap<String, Vec<String>>,
     pub network_id: String,
     pub control_addr: SocketAddr,
     #[serde(default)]
@@ -163,6 +165,7 @@ pub async fn join_network(
     let rec = client.submit_join(&uuid_hex, &identity, nickname).await?;
 
     let mut state = NodeNetworkState {
+        local_path_overrides: Default::default(),
         network_id: network_id.encode(),
         control_addr: first,
         control_alternatives: Vec::new(),

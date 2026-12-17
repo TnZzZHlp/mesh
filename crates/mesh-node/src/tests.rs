@@ -96,6 +96,11 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
     let ip = "10.203.0.11".parse()?;
     let other = DeviceIdentity::generate();
     let snapshot = NetworkSnapshot {
+        peer_path_overrides: vec![mesh_protocol::PeerPathOverride {
+            src_node_id: member.node_id(),
+            dst_node_id: other.node_id(),
+            relays: vec![],
+        }],
         version: 1,
         network_uuid: network.network_uuid,
         root_fingerprint: fp,
@@ -124,6 +129,7 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
     };
     let cert = mesh_transport::NetworkCa::generate("offline")?.issue_member_cert(&member)?;
     let state = NodeNetworkState {
+        local_path_overrides: Default::default(),
         network_id: network.encode(),
         control_addr: "127.0.0.1:0".parse()?,
         control_alternatives: Vec::new(),
@@ -176,6 +182,56 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
         ..Default::default()
     };
     let handle = start_node(config, platform).await?;
+    let target = other.node_id().to_hex();
+    assert_eq!(
+        handle.path_overrides().await["effective"][0]["source"],
+        "controller"
+    );
+    assert!(
+        handle
+            .set_local_path_override("offline", vec![target.clone()])
+            .await
+            .is_err()
+    );
+    handle.set_local_path_override("offline", vec![]).await?;
+    let persisted = NodeNetworkState::load(&dir.join("network.json"))?;
+    assert!(persisted.local_path_overrides[&target].is_empty());
+    let routes = handle.topology().await;
+    assert_eq!(routes[0]["manual_source"], "local");
+    assert_eq!(routes[0]["mode"], "manual");
+    assert_eq!(routes[0]["available"], false);
+    assert!(routes[0]["cost_ms"].is_null());
+    let err = handle
+        .ping(crate::ping::PingRequest {
+            target: target.clone(),
+            seq: 1,
+            timeout_ms: 100,
+            all_paths: true,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("manual path unavailable"));
+    let drops = &handle.diagnostics.datagram_drops;
+    let before = drops.load(std::sync::atomic::Ordering::Relaxed);
+    peer.send(&[
+        0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 203, 0, 11, 10, 203, 0, 12, 0, 1, 0, 2, 0, 8,
+        0, 0,
+    ])
+    .await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while drops.load(std::sync::atomic::Ordering::Relaxed) == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(handle.clear_local_path_override("10.203.0.12").await?);
+    assert!(!handle.clear_local_path_override(&target).await?);
+    assert_eq!(handle.topology().await[0]["manual_source"], "controller");
+    assert!(
+        NodeNetworkState::load(&dir.join("network.json"))?
+            .local_path_overrides
+            .is_empty()
+    );
     let snap = handle.snapshot().await;
     assert_eq!(snap["revision"], 7);
     assert!(snap["exit_node"].is_null());

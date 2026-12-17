@@ -1,5 +1,6 @@
 mod advertisement;
 mod dynamic_daemon;
+mod path_policy;
 mod paths;
 mod ping;
 mod static_daemon;
@@ -303,6 +304,30 @@ enum PeerCmd {
 
 #[derive(Subcommand)]
 enum PathCmd {
+    List {
+        #[arg(long, default_value = "127.0.0.1:19400")]
+        admin: SocketAddr,
+    },
+    Set {
+        target: String,
+        #[command(flatten)]
+        path: path_policy::Via,
+        #[arg(long, default_value = "127.0.0.1:19400")]
+        admin: SocketAddr,
+    },
+    Clear {
+        target: String,
+        #[arg(long, default_value = "127.0.0.1:19400")]
+        admin: SocketAddr,
+    },
+    Policy {
+        #[command(subcommand)]
+        action: path_policy::Policy,
+        #[arg(long, global = true)]
+        db: Option<PathBuf>,
+        #[arg(long, global = true)]
+        network_uuid: Option<String>,
+    },
     Show {
         peer: String,
         #[arg(long, default_value = "127.0.0.1:19400")]
@@ -465,6 +490,7 @@ async fn main() -> Result<()> {
             // Save/update local state so `run_dynamic_daemon` connects directly to local controller
             let local_control_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), control_port);
             let mut st = NodeNetworkState::load(&state_path).unwrap_or(NodeNetworkState {
+                local_path_overrides: Default::default(),
                 network_id: net_id.encode(),
                 control_addr: local_control_addr,
                 control_alternatives: Vec::new(),
@@ -755,6 +781,34 @@ async fn main() -> Result<()> {
         },
         Commands::Ping(args) => ping::run(args).await?,
         Commands::Path { action } => match action {
+            PathCmd::Policy {
+                action,
+                db,
+                network_uuid,
+            } => path_policy::apply(action, db, network_uuid)?,
+            PathCmd::List { admin } => {
+                let paths = path_policy::list(admin).await?;
+                println!("{}", serde_json::to_string_pretty(&paths)?);
+            }
+            PathCmd::Set {
+                target,
+                path,
+                admin,
+            } => println!(
+                "{}",
+                post_admin_json(
+                    admin,
+                    "/admin/path-overrides",
+                    &path_policy::LocalPath {
+                        target,
+                        relays: path.via
+                    }
+                )
+                .await?
+            ),
+            PathCmd::Clear { target, admin } => {
+                println!("{}", path_policy::clear(admin, &target).await?)
+            }
             PathCmd::Show { peer, admin } => {
                 let v = fetch_admin_json(admin, "/admin/peers").await?;
                 let peers = v["peers"].as_array().cloned().unwrap_or_default();
@@ -775,6 +829,15 @@ async fn main() -> Result<()> {
                     p["virtual_ip"].as_str().unwrap_or("-"),
                     p["node_id"].as_str().unwrap_or("-")
                 );
+                let routes = fetch_admin_json(admin, "/admin/topology").await?;
+                if let Some(route) = routes
+                    .as_array()
+                    .and_then(|rs| rs.iter().find(|r| r["target"] == p["node_id"]))
+                {
+                    println!("{}", serde_json::to_string_pretty(route)?);
+                } else {
+                    println!("No route (available: false)");
+                }
                 let paths = p["paths"].as_array().cloned().unwrap_or_default();
                 let total_tx: u64 = paths
                     .iter()

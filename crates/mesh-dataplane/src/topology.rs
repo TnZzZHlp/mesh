@@ -29,15 +29,11 @@ struct Edge {
 }
 type Graph = HashMap<NodeId, HashMap<NodeId, Edge>>;
 
-fn base(m: &LinkMetric) -> f32 {
+pub(crate) fn direct_cost(m: &LinkMetric) -> f32 {
     m.rtt_ms.max(0.5)
         + m.loss_rate.clamp(0., 1.) * 300.
-        + m.jitter_ms.max(0.) * 1.5
+        + m.jitter_ms.clamp(0., 80.) * 0.5
         + if m.degraded { 40. } else { 0. }
-}
-
-fn measured(m: &LinkMetric) -> Option<f32> {
-    m.bandwidth_measured.then_some(m.effective_mbps)
 }
 
 fn bandwidth_penalty<const N: usize>(limits: [Option<f32>; N]) -> f32 {
@@ -49,10 +45,6 @@ fn bandwidth_penalty<const N: usize>(limits: [Option<f32>; N]) -> f32 {
     (20. / bottleneck.max(0.5) - 1.).clamp(0., 10.) * 15.
 }
 
-pub(crate) fn direct_cost(m: &LinkMetric) -> f32 {
-    base(m) + bandwidth_penalty([measured(m)])
-}
-
 fn edge(
     m: &LinkMetric,
     reverse: Option<&LinkMetric>,
@@ -62,14 +54,12 @@ fn edge(
     let risk = reverse.map_or(30., |r| {
         r.loss_rate.clamp(0., 1.) * 150. + if r.degraded { 20. } else { 0. }
     });
-    let fixed = base(m) + risk + if sender.is_some() { HOP_PENALTY_MS } else { 0. };
+    let fixed = direct_cost(m) + risk + if sender.is_some() { HOP_PENALTY_MS } else { 0. };
     let cost = |relay: Option<&NodeLinkReport>| {
         fixed
             + bandwidth_penalty([
-                measured(m),
                 sender.and_then(|n| n.relay_up_mbps),
                 relay.and_then(|n| n.relay_down_mbps),
-                reverse.and_then(measured),
                 relay.and_then(|n| n.relay_up_mbps),
                 sender.and_then(|n| n.relay_down_mbps),
             ])
@@ -80,9 +70,7 @@ fn edge(
         healthy: !m.degraded
             && m.loss_rate < 0.05
             && reverse.is_none_or(|r| !r.degraded && r.loss_rate < 0.05),
-        failing: m.degraded
-            || m.loss_rate >= 0.10
-            || reverse.is_some_and(|r| r.degraded || r.loss_rate >= 0.10),
+        failing: m.loss_rate >= 0.25 || reverse.is_some_and(|r| r.loss_rate >= 0.25),
     }
 }
 
@@ -121,13 +109,7 @@ impl Selection {
         let reason = if let Some((prev, _, failing)) = old
             && !(failing && healthy)
         {
-            let better = if self.path.len() == 1 {
-                cost + 30. < prev && cost < prev * 0.75
-            } else if candidate.len() == 1 {
-                cost + 10. < prev || (healthy && cost < prev * 0.95)
-            } else {
-                cost + 20. < prev && cost < prev * 0.85
-            };
+            let better = cost + 20. < prev && cost < prev * 0.85;
             if !better {
                 self.pending = None;
                 return prev;
@@ -163,17 +145,55 @@ impl Selection {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteMode {
+    Direct,
+    AutoMultiHop,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualPathSource {
+    Controller,
+    Local,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManualOverride {
+    pub relays: Vec<NodeId>,
+    pub source: ManualPathSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteDecision {
+    Direct,
+    Forward {
+        next_hop: NodeId,
+        header: ForwardHeader,
+    },
+
+    Blocked,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ComputedPath {
     pub next_hop_node_id: NodeId,
     pub hops_vip: Vec<Ipv4Addr>,
     pub total_cost_ms: f32,
     pub is_direct: bool,
+    pub mode: RouteMode,
+    pub manual_source: Option<ManualPathSource>,
+    pub available: bool,
 }
 
 impl ComputedPath {
     pub fn forward_header(&self, src_vip: Ipv4Addr) -> Option<ForwardHeader> {
-        if self.is_direct || !(2..=MAX_FORWARD_HOPS).contains(&self.hops_vip.len()) {
+        if !self.available
+            || self.is_direct
+            || !(2..=MAX_FORWARD_HOPS).contains(&self.hops_vip.len())
+        {
             return None;
         }
         let mut hops = [Ipv4Addr::UNSPECIFIED; MAX_FORWARD_HOPS];
@@ -195,6 +215,8 @@ pub struct TopologyRouter {
     routes: HashMap<NodeId, ComputedPath>,
     edges_metrics: HashMap<(NodeId, NodeId), LinkMetric>,
     selected: HashMap<NodeId, Selection>,
+    manual_overrides: HashMap<NodeId, ManualOverride>,
+    nodes: HashMap<NodeId, NodeLinkReport>,
 }
 
 impl TopologyRouter {
@@ -204,7 +226,43 @@ impl TopologyRouter {
             vip,
             routes: HashMap::new(),
             selected: HashMap::new(),
+            manual_overrides: HashMap::new(),
+            nodes: HashMap::new(),
             edges_metrics: HashMap::new(),
+        }
+    }
+
+    pub fn retain_members(&mut self, members: &HashMap<Ipv4Addr, NodeId>) {
+        let before = self.nodes.len();
+        self.nodes
+            .retain(|id, report| members.get(&report.virtual_ip) == Some(id));
+        if self.nodes.len() != before {
+            self.selected
+                .retain(|_, state| state.path.iter().all(|id| self.nodes.contains_key(id)));
+            self.recompute(Instant::now(), false);
+        }
+    }
+
+    pub fn set_manual_overrides(&mut self, overrides: HashMap<NodeId, ManualOverride>) {
+        if self.manual_overrides != overrides {
+            self.manual_overrides = overrides;
+            self.recompute(Instant::now(), false);
+        }
+    }
+
+    pub fn resolve_forward(&self, target: NodeId, src_vip: Ipv4Addr) -> RouteDecision {
+        match self.routes.get(&target) {
+            None if self.manual_overrides.contains_key(&target) => RouteDecision::Blocked,
+            None => RouteDecision::Direct,
+            Some(path) if !path.available => RouteDecision::Blocked,
+            Some(path) if path.is_direct => RouteDecision::Direct,
+            Some(path) => match path.forward_header(src_vip) {
+                Some(header) => RouteDecision::Forward {
+                    next_hop: path.next_hop_node_id,
+                    header,
+                },
+                None => RouteDecision::Blocked,
+            },
         }
     }
 
@@ -238,8 +296,13 @@ impl TopologyRouter {
                 updated_at: 0,
             },
         );
+        self.nodes = nodes;
+        self.recompute(now, true);
+    }
+    fn recompute(&mut self, now: Instant, fresh: bool) {
+        let nodes = &self.nodes;
         self.edges_metrics.clear();
-        for (&id, n) in &nodes {
+        for (&id, n) in nodes {
             for m in &n.links {
                 if !m.rtt_ms.is_finite() || !m.loss_rate.is_finite() || !m.jitter_ms.is_finite() {
                     continue;
@@ -301,6 +364,55 @@ impl TopologyRouter {
         }
         self.selected.retain(|id, _| best.contains_key(id));
         self.routes.clear();
+        for (&target, rule) in &self.manual_overrides {
+            if target == self.local {
+                continue;
+            }
+            self.selected.remove(&target);
+            best.remove(&target);
+            let mut path = rule.relays.clone();
+            path.push(target);
+            let cost = mesh_protocol::validate_relay_path(self.local, target, &rule.relays)
+                .ok()
+                .and_then(|_| evaluate(&edges, self.local, &path))
+                .map(|v| v.0);
+            self.routes.insert(
+                target,
+                ComputedPath {
+                    next_hop_node_id: path[0],
+                    hops_vip: path
+                        .iter()
+                        .filter_map(|id| nodes.get(id).map(|n| n.virtual_ip))
+                        .collect(),
+                    total_cost_ms: cost.unwrap_or(f32::NAN),
+                    is_direct: path.len() == 1,
+                    mode: RouteMode::Manual,
+                    manual_source: Some(rule.source),
+                    available: cost.is_some(),
+                },
+            );
+        }
+        if let Some(direct) = edges.get(&self.local) {
+            for (&target, edge) in direct {
+                if self.manual_overrides.contains_key(&target) {
+                    continue;
+                }
+                self.selected.remove(&target);
+                best.remove(&target);
+                self.routes.insert(
+                    target,
+                    ComputedPath {
+                        next_hop_node_id: target,
+                        hops_vip: vec![nodes[&target].virtual_ip],
+                        total_cost_ms: edge.endpoint,
+                        is_direct: true,
+                        mode: RouteMode::Direct,
+                        manual_source: None,
+                        available: true,
+                    },
+                );
+            }
+        }
         for (target, (mut cost, candidate)) in best {
             let selected = match self.selected.entry(target) {
                 std::collections::hash_map::Entry::Vacant(v) => v.insert(Selection {
@@ -310,7 +422,12 @@ impl TopologyRouter {
                 }),
                 std::collections::hash_map::Entry::Occupied(o) => {
                     let state = o.into_mut();
-                    cost = state.consider(self.local, &edges, candidate, now);
+                    cost = if fresh {
+                        state.consider(self.local, &edges, candidate, now)
+                    } else {
+                        evaluate(&edges, self.local, &state.path)
+                            .map_or_else(|| state.consider(self.local, &edges, candidate, now), |v| v.0)
+                    };
                     state
                 }
             };
@@ -321,7 +438,10 @@ impl TopologyRouter {
                     next_hop_node_id: path[0],
                     hops_vip: path.iter().map(|id| nodes[id].virtual_ip).collect(),
                     total_cost_ms: cost,
-                    is_direct: path.len() == 1,
+                    is_direct: false,
+                    mode: RouteMode::AutoMultiHop,
+                    manual_source: None,
+                    available: true,
                 },
             );
         }

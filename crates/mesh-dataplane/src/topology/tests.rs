@@ -47,7 +47,7 @@ fn disconnected_destination_uses_one_relay() {
 }
 
 #[test]
-fn degraded_direct_switches_to_two_relays() {
+fn severe_loss_stays_direct_until_disconnect() {
     let mut router = TopologyRouter::new(id(1), vip(1));
     let reports = vec![
         node(2, vec![link(3, 80.)]),
@@ -56,18 +56,32 @@ fn degraded_direct_switches_to_two_relays() {
     ];
     router.update(reports.clone(), vec![link(4, 100.)]);
     router.update(
-        reports,
+        reports.clone(),
         vec![
             link(2, 150.),
             LinkMetric {
-                loss_rate: 0.2,
+                loss_rate: 0.25,
                 ..link(4, 500.)
             },
         ],
     );
+    assert_eq!(router.routes()[&id(4)].mode, RouteMode::Direct);
+    router.update(reports.clone(), vec![link(2, 150.)]);
     let path = &router.routes()[&id(4)];
     assert_eq!(path.hops_vip, [vip(2), vip(3), vip(4)]);
     assert_eq!(path.total_cost_ms, 450.);
+    router.update(
+        reports,
+        vec![
+            link(2, 150.),
+            LinkMetric {
+                degraded: true,
+                loss_rate: 0.9,
+                ..link(4, 900.)
+            },
+        ],
+    );
+    assert!(router.routes()[&id(4)].is_direct);
 }
 
 #[test]
@@ -110,7 +124,39 @@ fn hop_bound_keeps_costlier_short_prefix() {
 }
 
 #[test]
-fn measured_and_declared_bottlenecks_in_either_direction() {
+fn light_traffic_does_not_penalize_direct_path() {
+    let mut router = TopologyRouter::new(id(1), vip(1));
+    let direct = LinkMetric {
+        bandwidth_measured: true,
+        effective_mbps: 0.6,
+        ..link(3, 40.)
+    };
+    assert_eq!(direct_cost(&direct), 40.);
+    router.update(
+        vec![
+            node(2, vec![link(1, 10.), link(3, 10.)]),
+            node(3, vec![link(1, 40.), link(2, 10.)]),
+        ],
+        vec![link(2, 10.), direct],
+    );
+    assert!(router.routes()[&id(3)].is_direct);
+}
+
+#[test]
+fn jitter_penalty_is_half_weight_and_capped() {
+    for (jitter_ms, penalty) in [(20., 10.), (200., 40.)] {
+        assert_eq!(
+            direct_cost(&LinkMetric {
+                jitter_ms,
+                ..link(2, 360.)
+            }),
+            360. + penalty
+        );
+    }
+}
+
+#[test]
+fn only_declared_bottlenecks_penalize_relays_in_either_direction() {
     for (forward, reverse, up, down) in [
         (2., 100., None, None),
         (100., 5., None, None),
@@ -128,18 +174,22 @@ fn measured_and_declared_bottlenecks_in_either_direction() {
         relay.relay_up_mbps = up;
         relay.relay_down_mbps = down;
         router.update(
-            vec![relay, node(3, vec![link(2, 5.), link(1, 70.)])],
+            vec![
+                relay,
+                node(3, vec![link(2, 5.), link(4, 5.)]),
+                node(4, vec![link(1, 5.), link(3, 5.)]),
+            ],
             vec![
                 measured(2, forward),
                 LinkMetric {
                     effective_mbps: 200.,
-                    ..link(3, 70.)
+                    ..link(4, 30.)
                 },
             ],
         );
         assert_eq!(
-            router.routes()[&id(3)].is_direct,
-            forward < 20. || reverse < 20. || up.is_some() || down.is_some()
+            router.routes()[&id(3)].next_hop_node_id == id(4),
+            up.is_some() || down.is_some()
         );
         if up.is_some() || down.is_some() {
             assert_eq!(router.routes()[&id(2)].total_cost_ms, 5.);
@@ -148,46 +198,96 @@ fn measured_and_declared_bottlenecks_in_either_direction() {
 }
 
 #[test]
-fn cooldown_confirmation_reset_and_asymmetric_recovery() {
-    let start = Instant::now();
-    let mut router = TopologyRouter::new(id(1), vip(1));
-    let mut refresh = |secs, rtt, loss| {
-        router.update_at(
-            vec![
-                node(2, vec![link(1, 10.), link(3, 10.)]),
-                node(3, vec![link(2, 10.), link(1, rtt)]),
-            ],
-            vec![
-                link(2, 10.),
-                LinkMetric {
-                    loss_rate: loss,
-                    ..link(3, rtt)
-                },
-            ],
-            start + Duration::from_secs(secs),
+fn manual_relay_lock_and_recovery() {
+    for end in 3..=5 {
+        let mut router = TopologyRouter::new(id(1), vip(1));
+        let mut reports: Vec<_> = (2..=end).map(|n| node(n, vec![link(n + 1, 5.)])).collect();
+        let direct = vec![link(end, 1.), link(2, 20.)];
+        router.update(reports.clone(), direct.clone());
+        router.set_manual_overrides(HashMap::from([(
+            id(end),
+            ManualOverride {
+                relays: (2..end).map(id).collect(),
+                source: ManualPathSource::Controller,
+            },
+        )]));
+        let route = &router.routes()[&id(end)];
+        assert_eq!(route.hops_vip, (2..=end).map(vip).collect::<Vec<_>>());
+        assert_eq!(route.mode, RouteMode::Manual);
+        assert!(
+            matches!(router.resolve_forward(id(end),vip(1)),RouteDecision::Forward{next_hop,..} if next_hop==id(2))
         );
-        router.routes()[&id(3)].is_direct
-    };
-    assert!(refresh(0, 50., 0.));
-    for t in [5, 10, 15] {
-        assert!(refresh(t, 150., 0.));
+        reports[0].allow_relay = false;
+        router.update(reports.clone(), direct.clone());
+        assert_eq!(
+            router.resolve_forward(id(end), vip(1)),
+            RouteDecision::Blocked
+        );
+        reports[0].allow_relay = true;
+        router.update(reports.clone(), vec![link(end, 1.)]);
+        assert!(!router.routes()[&id(end)].available);
+        router.update(reports, direct);
+        assert!(router.routes()[&id(end)].available);
     }
-    for t in [30, 35, 40] {
-        assert!(refresh(t, 80., 0.));
-    }
-    assert!(refresh(45, 150., 0.08));
-    assert!(refresh(50, 50., 0.));
-    assert!(refresh(55, 150., 0.));
-    assert!(refresh(60, 150., 0.));
-    assert!(!refresh(65, 150., 0.));
-    assert!(!refresh(95, 51., 0.));
-    assert!(!refresh(100, 51., 0.));
-    assert!(refresh(105, 51., 0.));
 }
 
 #[test]
-fn severe_loss_or_degradation_bypasses_confirmation() {
-    for (loss_rate, degraded) in [(0.10, false), (0., true)] {
+fn revoked_relay_blocks_cached_manual_route() {
+    let mut router = TopologyRouter::new(id(1), vip(1));
+    router.update(
+        vec![node(2, vec![link(3, 1.)]), node(3, vec![])],
+        vec![link(2, 1.), link(3, 1.)],
+    );
+    router.set_manual_overrides(HashMap::from([(
+        id(3),
+        ManualOverride {
+            relays: vec![id(2)],
+            source: ManualPathSource::Local,
+        },
+    )]));
+    assert!(router.routes()[&id(3)].available);
+    router.retain_members(&HashMap::from([(vip(1), id(1)), (vip(3), id(3))]));
+    assert_eq!(
+        router.resolve_forward(id(3), vip(1)),
+        RouteDecision::Blocked
+    );
+    assert!(router.routes()[&id(3)].forward_header(vip(1)).is_none());
+}
+
+#[test]
+fn manual_direct_never_uses_relay() {
+    let mut router = TopologyRouter::new(id(1), vip(1));
+    router.set_manual_overrides(HashMap::from([(
+        id(3),
+        ManualOverride {
+            relays: vec![],
+            source: ManualPathSource::Local,
+        },
+    )]));
+    router.update(
+        vec![node(2, vec![link(3, 1.)]), node(3, vec![])],
+        vec![link(2, 1.)],
+    );
+    assert_eq!(
+        router.resolve_forward(id(3), vip(1)),
+        RouteDecision::Blocked
+    );
+    router.update(
+        vec![node(2, vec![link(3, 1.)]), node(3, vec![])],
+        vec![link(2, 1.), link(3, 500.)],
+    );
+    assert_eq!(router.resolve_forward(id(3), vip(1)), RouteDecision::Direct);
+    router.update(
+        vec![node(2, vec![link(3, 1.)]), node(3, vec![])],
+        vec![link(2, 1.)],
+    );
+    router.set_manual_overrides(HashMap::new());
+    assert_eq!(router.routes()[&id(3)].mode, RouteMode::AutoMultiHop);
+}
+
+#[test]
+fn forward_only_severe_loss_keeps_direct() {
+    for (loss_rate, degraded) in [(0.10, false), (0., true), (0.25, false)] {
         let mut router = TopologyRouter::new(id(1), vip(1));
         let reports = vec![
             node(2, vec![link(1, 10.), link(3, 10.)]),
@@ -205,7 +305,7 @@ fn severe_loss_or_degradation_bypasses_confirmation() {
                 },
             ],
         );
-        assert!(!router.routes()[&id(3)].is_direct);
+        assert!(router.routes()[&id(3)].is_direct);
     }
 }
 
@@ -227,6 +327,10 @@ fn competing_relays_must_win_three_refreshes_in_a_row() {
         router.routes()[&id(5)].next_hop_node_id
     };
     assert_eq!(refresh(0, 150., 150.), id(2));
+    for t in [5, 10, 15] {
+        assert_eq!(refresh(t, 10., 20.), id(2));
+    }
+    assert_eq!(refresh(25, 150., 150.), id(2));
     assert_eq!(refresh(30, 10., 20.), id(2));
     assert_eq!(refresh(35, 10., 20.), id(2));
     assert_eq!(refresh(40, 20., 10.), id(2));
@@ -235,8 +339,8 @@ fn competing_relays_must_win_three_refreshes_in_a_row() {
 }
 
 #[test]
-fn reverse_link_severe_loss_or_degradation_triggers_failover() {
-    for (loss_rate, degraded) in [(0.10, false), (0., true)] {
+fn reverse_only_severe_loss_keeps_direct() {
+    for (loss_rate, degraded) in [(0.10, false), (0., true), (0.25, false)] {
         let mut router = TopologyRouter::new(id(1), vip(1));
         router.update(
             vec![
@@ -263,6 +367,6 @@ fn reverse_link_severe_loss_or_degradation_triggers_failover() {
             ],
             vec![link(2, 10.), link(3, 45.)],
         );
-        assert!(!router.routes()[&id(3)].is_direct);
+        assert!(router.routes()[&id(3)].is_direct);
     }
 }

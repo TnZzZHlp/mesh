@@ -79,6 +79,14 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
         .route("/admin/peers", get(admin_peers))
         .route("/admin/ping", post(admin_ping))
         .route("/admin/topology", get(admin_topology))
+        .route(
+            "/admin/path-overrides",
+            get(admin_paths).post(admin_set_path),
+        )
+        .route(
+            "/admin/path-overrides/{target}",
+            axum::routing::delete(admin_clear_path),
+        )
         .route("/admin/routes", get(admin_routes))
         .route("/metrics", get(admin_metrics))
         .with_state(admin_state.clone());
@@ -118,6 +126,31 @@ async fn admin_routes(State(st): State<NodeRuntimeHandle>) -> Json<serde_json::V
 
 async fn admin_topology(State(st): State<NodeRuntimeHandle>) -> Json<serde_json::Value> {
     Json(st.topology().await)
+}
+
+async fn admin_paths(State(st): State<NodeRuntimeHandle>) -> Json<serde_json::Value> {
+    Json(st.path_overrides().await)
+}
+
+async fn admin_set_path(
+    State(st): State<NodeRuntimeHandle>,
+    Json(req): Json<crate::path_policy::LocalPath>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    st.set_local_path_override(&req.target, req.relays)
+        .await
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+
+async fn admin_clear_path(
+    State(st): State<NodeRuntimeHandle>,
+    axum::extract::Path(target): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let cleared = st
+        .clear_local_path_override(&target)
+        .await
+        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({"ok":true,"cleared":cleared})))
 }
 
 async fn admin_metrics(State(st): State<NodeRuntimeHandle>) -> String {

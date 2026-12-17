@@ -241,6 +241,95 @@ pub(super) async fn delete_route(
     revision(store.delete_route(&uuid, &body.cidr))
 }
 
+#[derive(Deserialize)]
+pub(super) struct PathPair {
+    src_node_id: String,
+    dst_node_id: String,
+}
+#[derive(Deserialize)]
+pub(super) struct PathRule {
+    #[serde(flatten)]
+    pair: PathPair,
+    relays: Vec<String>,
+    #[serde(default)]
+    bidirectional: bool,
+}
+pub(super) async fn set_peer_path(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<NetworkQuery>,
+    Json(body): Json<PathRule>,
+) -> Reply {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    save_path_rule(&store, &uuid, body)
+}
+fn save_path_rule(store: &ControlStore, uuid: &str, body: PathRule) -> Reply {
+    let relays = body
+        .relays
+        .iter()
+        .map(|s| s.parse())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    revision(store.set_peer_path_pair(
+        uuid,
+        &body.pair.src_node_id.parse().map_err(invalid)?,
+        &body.pair.dst_node_id.parse().map_err(invalid)?,
+        relays,
+        body.bidirectional,
+    ))
+}
+pub(super) async fn delete_peer_path(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<NetworkQuery>,
+    Json(body): Json<PathPair>,
+) -> Reply {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    remove_path_rule(&store, &uuid, body)
+}
+fn remove_path_rule(store: &ControlStore, uuid: &str, body: PathPair) -> Reply {
+    revision(store.delete_peer_path_override(
+        uuid,
+        &body.src_node_id.parse().map_err(invalid)?,
+        &body.dst_node_id.parse().map_err(invalid)?,
+    ))
+}
+pub(super) async fn local_paths(State(st): State<WebState>, headers: HeaderMap) -> Reply {
+    st.require_auth(&headers)?;
+    crate::fetch_admin_json(st.daemon_admin, "/admin/path-overrides")
+        .await
+        .map(Json)
+        .map_err(invalid)
+}
+pub(super) async fn set_local_path(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<crate::path_policy::LocalPath>,
+) -> Reply {
+    st.require_auth(&headers)?;
+    crate::post_admin_json(st.daemon_admin, "/admin/path-overrides", &body)
+        .await
+        .map(Json)
+        .map_err(invalid)
+}
+#[derive(Deserialize)]
+pub(super) struct LocalTarget {
+    target: String,
+}
+pub(super) async fn delete_local_path(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<LocalTarget>,
+) -> Reply {
+    st.require_auth(&headers)?;
+    crate::path_policy::clear(st.daemon_admin, &body.target)
+        .await
+        .map(Json)
+        .map_err(invalid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,7 +381,102 @@ mod tests {
                 .0,
             StatusCode::UNAUTHORIZED
         );
+        let pair = || PathPair {
+            src_node_id: String::new(),
+            dst_node_id: String::new(),
+        };
+        let s = || State(state.clone());
+        let h = HeaderMap::new;
+        for result in [
+            local_paths(s(), h()).await,
+            set_local_path(
+                s(),
+                h(),
+                Json(crate::path_policy::LocalPath {
+                    target: String::new(),
+                    relays: vec![],
+                }),
+            )
+            .await,
+            delete_local_path(
+                s(),
+                h(),
+                Json(LocalTarget {
+                    target: String::new(),
+                }),
+            )
+            .await,
+            set_peer_path(
+                s(),
+                h(),
+                query(),
+                Json(PathRule {
+                    pair: pair(),
+                    relays: vec![],
+                    bidirectional: false,
+                }),
+            )
+            .await,
+            delete_peer_path(s(), h(), query(), Json(pair())).await,
+        ] {
+            assert_eq!(result.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        }
         std::fs::remove_dir(state.db_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn symmetric_path_rules_and_validation() {
+        let store = ControlStore::open_in_memory().unwrap();
+        let uuid = &store
+            .create_network("10.1.0.0/24", None, [1; 32])
+            .unwrap()
+            .network_uuid_hex;
+        let ids: Vec<_> = (0..6)
+            .map(|_| {
+                let id = mesh_protocol::DeviceIdentity::generate();
+                store
+                    .ensure_member_approved(uuid, &id, None, vec![MemberRole::Member])
+                    .unwrap();
+                id.node_id().to_hex()
+            })
+            .collect();
+        let pair = || PathPair {
+            src_node_id: ids[0].clone(),
+            dst_node_id: ids[1].clone(),
+        };
+        let save = |relays| {
+            save_path_rule(
+                &store,
+                uuid,
+                PathRule {
+                    pair: pair(),
+                    relays,
+                    bidirectional: true,
+                },
+            )
+        };
+        for invalid in [vec![ids[0].clone()], ids[2..].to_vec()] {
+            assert_eq!(save(invalid).unwrap_err().0, StatusCode::BAD_REQUEST);
+        }
+        let list = || crate::path_policy::view(&store.list_peer_path_overrides(uuid).unwrap());
+        assert!(list().is_empty());
+        let _ = save(ids[2..4].to_vec()).unwrap();
+        let paths = list();
+        assert_eq!(paths.len(), 2);
+        for p in paths {
+            let forward = p["src_node_id"] == ids[0];
+            assert_eq!(p["dst_node_id"], ids[forward as usize]);
+            assert_eq!(
+                p["relays"],
+                if forward {
+                    serde_json::json!([ids[2], ids[3]])
+                } else {
+                    serde_json::json!([ids[3], ids[2]])
+                }
+            );
+        }
+        let _ = remove_path_rule(&store, uuid, pair()).unwrap();
+        assert_eq!(list().len(), 1);
     }
 
     #[test]

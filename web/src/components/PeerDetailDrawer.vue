@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { nextTick, onUnmounted, ref, watch } from 'vue'
 import { ms, rate, type PeerRow } from '@/services/topology'
+import LocalPathEditor from '@/components/LocalPathEditor.vue'
+import type { MeshStore } from '@/composables/useMesh'
 import CopyValue from '@/components/CopyValue.vue'
 import PathTable from '@/components/PathTable.vue'
 
 const props = defineProps<{
+  mesh: MeshStore
   peer?: PeerRow
   viaName?: string
 }>()
@@ -53,11 +56,11 @@ onUnmounted(() => {
           <header class="drawer-head">
             <div class="drawer-title-group">
               <div class="drawer-title-row">
-                <i class="status-sq" :class="peer.mode === '离线' ? 'is-off' : peer.mode === '直连' ? 'is-direct' : 'is-alt'" />
+                <i class="status-sq" :class="peer.mode === '离线' || peer.mode === '手动不可达' ? 'is-off' : peer.mode.endsWith('直连') ? 'is-direct' : 'is-alt'" />
                 <h2 :title="peer.node_id">{{ peer.nickname || peer.node_id.slice(0, 12) }}</h2>
-                <span class="tag" :class="{ 'tag-accent': peer.mode === '直连' }">{{ peer.mode }}</span>
+                <span class="tag" :class="{ 'tag-accent': peer.mode.endsWith('直连') }">{{ peer.mode }}</span>
               </div>
-              <p v-if="peer.route" class="drawer-sub mono">
+              <p v-if="peer.route?.available && !peer.route.is_direct" class="drawer-sub mono">
                 多跳经由 {{ viaName || peer.route.next_hop.slice(0, 12) }} · {{ peer.route.hops.length }} 跳 · {{ ms(peer.route.cost_ms) }}
               </p>
             </div>
@@ -74,6 +77,7 @@ onUnmounted(() => {
           </header>
 
           <div class="drawer-body">
+            <LocalPathEditor :key="peer.node_id" :mesh="mesh" :peer="peer" />
             <div class="drawer-meta mono">
               <div class="drawer-meta-cell">
                 <span class="kpi-label">虚拟 IP</span>

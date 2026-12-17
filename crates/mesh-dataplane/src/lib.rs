@@ -3,7 +3,9 @@ pub mod reorder;
 pub mod scheduler;
 pub mod session;
 pub mod topology;
-pub use topology::{ComputedPath, TopologyRouter};
+pub use topology::{
+    ComputedPath, ManualOverride, ManualPathSource, RouteDecision, RouteMode, TopologyRouter,
+};
 pub use session::{ForwardRxHandler, PathProbeResult};
 
 pub use path::{

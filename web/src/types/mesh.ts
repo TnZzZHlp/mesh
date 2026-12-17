@@ -18,7 +18,14 @@ export interface PasskeySummary {
   created_at: number
 }
 
+export interface PeerPathOverride {
+  src_node_id: string
+  dst_node_id: string
+  relays: string[]
+}
+
 export interface Overview {
+  peer_path_overrides: PeerPathOverride[]
   network_id: string
   network_uuid: string
   network_cidr: string
@@ -80,7 +87,10 @@ export interface TopologyRoute {
   target: string
   next_hop: string
   hops: string[]
-  cost_ms: number
+  mode: 'direct' | 'auto_multi_hop' | 'manual'
+  manual_source: 'local' | 'controller' | null
+  available: boolean
+  cost_ms: number | null
   is_direct: boolean
 }
 

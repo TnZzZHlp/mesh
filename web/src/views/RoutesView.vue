@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import type { MeshStore } from '@/composables/useMesh'
 import type { RouteEntry } from '@/types/mesh'
+import PeerPolicies from '@/components/PeerPolicies.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import ModalDialog from '@/components/ModalDialog.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -110,6 +111,8 @@ async function confirmDelete() {
         </table>
       </div>
     </section>
+
+    <PeerPolicies :key="mesh.selected.value" :mesh="mesh" :options="gatewayOptions" />
 
     <ModalDialog :open="modalOpen" :title="oldCidr ? '编辑子网路由' : '新增子网路由'" width="440px" @close="modalOpen = false">
       <form class="form-stack" @submit.prevent="submit">

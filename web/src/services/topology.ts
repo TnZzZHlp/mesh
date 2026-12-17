@@ -10,7 +10,7 @@ export function bytes(n: number) {
   return `${n.toFixed(i || n % 1 ? 1 : 0)} ${units[i]}`
 }
 export const rate = (n: number) => `${bytes(n)}/s`
-export const ms = (n?: number) => n == null ? '—' : `${n.toFixed(1)} ms`
+export const ms = (n?: number | null) => n == null ? '—' : `${n.toFixed(1)} ms`
 
 interface Speed { tx: number; rx: number }
 const key = (id: string, p: PeerPath) => `${id}:${p.path_id}`
@@ -45,9 +45,7 @@ export function createSampler() {
 
 const priority = { Healthy: 0, Degraded: 1, Probing: 2, Down: 3 }
 export function summarize(peers: PeerTopologyEntry[], routes: TopologyRoute[], rates: Map<string, Speed>) {
-  const ids = new Set(peers.map(p => p.node_id))
-  const via = new Map(routes.filter(r => !r.is_direct && ids.has(r.next_hop) && r.next_hop !== r.target)
-    .map(r => [r.target, r]))
+  const via = new Map(routes.map(r => [r.target, r]))
   return peers.map(peer => {
     const total = peer.paths.reduce((sum, p) => sum + p.tx_bytes + p.rx_bytes, 0)
     const paths = peer.paths.map(p => {
@@ -56,7 +54,9 @@ export function summarize(peers: PeerTopologyEntry[], routes: TopologyRoute[], r
     }).sort((a, b) => priority[a.state] - priority[b.state] || b.speed - a.speed || b.share - a.share || (a.rtt_ms ?? Infinity) - (b.rtt_ms ?? Infinity))
     const active = paths.filter(p => priority[p.state] < 2)
     const route = via.get(peer.node_id)
-    const mode = route ? '多跳' : !active.length ? '离线' : '直连'
+    const mode = route?.mode === 'manual'
+      ? !route.available ? '手动不可达' : route.is_direct ? '手动直连' : '手动多跳'
+      : route && !route.is_direct ? '多跳' : route || active.length ? '直连' : '离线'
     const rtts = active.map(p => p.rtt_ms).filter(Number.isFinite)
     const rtt = rtts.length ? Math.min(...rtts) : undefined
     return { ...peer, paths, active, mode, rtt, route, speed: paths.reduce((sum, p) => sum + p.speed, 0) } as const

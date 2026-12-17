@@ -42,9 +42,18 @@ impl NodeRuntimeHandle {
     pub async fn topology(&self) -> serde_json::Value {
         let st = &self.diagnostics;
         let router = st.topology.read().await;
-        serde_json::Value::Array(router.routes().iter().map(|(id,path)|
-        serde_json::json!({"target":id.to_hex(),"next_hop":path.next_hop_node_id.to_hex(),"hops":path.hops_vip,"cost_ms":path.total_cost_ms,"is_direct":path.is_direct})
-    ).collect())
+        serde_json::Value::Array(router.routes().iter().map(|(id,path)| {
+            serde_json::json!({
+                "target":id.to_hex(),
+                "next_hop":path.next_hop_node_id.to_hex(),
+                "hops":path.hops_vip,
+                "mode":path.mode,
+                "manual_source":path.manual_source,
+                "available":path.available,
+                "cost_ms":(path.available && path.total_cost_ms.is_finite()).then_some(path.total_cost_ms),
+                "is_direct":path.is_direct
+            })
+        }).collect())
     }
 
     pub async fn snapshot(&self) -> serde_json::Value {

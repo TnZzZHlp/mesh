@@ -13,8 +13,12 @@ const selectedId = ref<string>()
 const search = ref('')
 const tab = ref('全部')
 
-const modes = ['全部', '在线', '直连', '多跳', '离线']
-const matches = (p: PeerRow, mode: string) => mode === '全部' || (mode === '在线' ? p.mode !== '离线' : p.mode === mode)
+const modes = ['全部', '在线', '直连', '多跳', '手动', '手动不可达', '离线']
+function matches(p: PeerRow, mode: string) {
+  if (mode === '在线') return p.mode !== '离线' && p.mode !== '手动不可达'
+  if (mode === '手动') return p.mode.startsWith(mode)
+  return mode === '全部' || p.mode.endsWith(mode)
+}
 const counts = computed(() => Object.fromEntries(modes.map(m => [m, rows.value.filter(p => matches(p, m)).length])))
 const paths = computed(() => rows.value.flatMap(p => p.paths))
 const active = computed(() => rows.value.flatMap(p => p.active))
@@ -163,7 +167,7 @@ function pause() {
         @click="openPeer(p.node_id)"
       >
         <span class="peer-row-left">
-          <i class="row-dot" :class="p.mode === '离线' ? 'is-off' : p.mode === '直连' ? 'is-direct' : 'is-alt'" />
+          <i class="row-dot" :class="p.mode === '离线' || p.mode === '手动不可达' ? 'is-off' : p.mode.endsWith('直连') ? 'is-direct' : 'is-alt'" />
           <strong class="peer-row-name" :title="p.node_id">{{ p.nickname || p.node_id.slice(0, 12) }}</strong>
           <span class="peer-row-mode mono">{{ p.mode }}</span>
         </span>
@@ -176,6 +180,7 @@ function pause() {
     </div>
 
     <PeerDetailDrawer
+      :mesh="mesh"
       :peer="selectedPeer"
       :via-name="selectedViaName"
       @close="closeDrawer"

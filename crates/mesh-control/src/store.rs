@@ -1,4 +1,4 @@
-use mesh_protocol::{LinkMetric, NodeLinkReport};
+use mesh_protocol::{LinkMetric, NodeLinkReport, PeerPathOverride, validate_relay_path};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -239,6 +239,13 @@ impl ControlStore {
                 UNIQUE(network_uuid, virtual_ip)
             );
 
+            CREATE TABLE IF NOT EXISTS peer_path_overrides (
+                network_uuid TEXT NOT NULL,
+                src_node_id TEXT NOT NULL,
+                dst_node_id TEXT NOT NULL,
+                relays_json TEXT NOT NULL,
+                PRIMARY KEY(network_uuid,src_node_id,dst_node_id)
+            );
             CREATE TABLE IF NOT EXISTS routes (
                 network_uuid TEXT NOT NULL,
                 cidr TEXT NOT NULL,
@@ -594,6 +601,11 @@ impl ControlStore {
             params![network_uuid_hex, node_id.to_hex()],
         )?;
 
+        tx.execute(
+            "DELETE FROM peer_path_overrides WHERE network_uuid=?1 AND
+             (src_node_id=?2 OR dst_node_id=?2 OR EXISTS(SELECT 1 FROM json_each(relays_json) WHERE value=?2))",
+            params![network_uuid_hex, node_id.to_hex()],
+        )?;
         let new_rev = (current_rev as u64) + 1;
         tx.execute(
             "UPDATE networks SET revision = ?1 WHERE network_uuid = ?2",
@@ -601,6 +613,109 @@ impl ControlStore {
         )?;
         tx.commit()?;
         Ok(new_rev)
+    }
+
+    pub fn set_peer_path_override(
+        &self,
+        uuid: &str,
+        src: &NodeId,
+        dst: &NodeId,
+        relays: Vec<NodeId>,
+    ) -> Result<u64, ControlError> {
+        self.set_peer_path_pair(uuid, src, dst, relays, false)
+    }
+
+    pub fn set_peer_path_pair(
+        &self,
+        uuid: &str,
+        src: &NodeId,
+        dst: &NodeId,
+        relays: Vec<NodeId>,
+        bidirectional: bool,
+    ) -> Result<u64, ControlError> {
+        validate_relay_path(*src, *dst, &relays)
+            .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for id in [src, dst].into_iter().chain(&relays) {
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM members
+                 WHERE network_uuid=?1 AND node_id=?2 AND status='active')",
+                params![uuid, id.to_hex()],
+                |row| row.get(0),
+            )?;
+            if !active {
+                return Err(ControlError::BadRequest(format!(
+                    "not an active member: {id}"
+                )));
+            }
+        }
+        let reverse = bidirectional.then(|| relays.iter().rev().copied().collect::<Vec<_>>());
+        if let Some(path) = &reverse {
+            validate_relay_path(*dst, *src, path)
+                .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        }
+        let forward = std::iter::once((src, dst, relays));
+        for (src, dst, relays) in forward.chain(reverse.map(|path| (dst, src, path))) {
+            let json =
+                serde_json::to_string(&relays.iter().map(NodeId::to_hex).collect::<Vec<_>>())
+                    .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO peer_path_overrides(network_uuid,src_node_id,dst_node_id,relays_json)
+             VALUES(?1,?2,?3,?4) ON CONFLICT(network_uuid,src_node_id,dst_node_id)
+             DO UPDATE SET relays_json=excluded.relays_json",
+                params![uuid, src.to_hex(), dst.to_hex(), json],
+            )?;
+        }
+        Self::commit_revision(tx, uuid)
+    }
+
+    pub fn delete_peer_path_override(
+        &self,
+        uuid: &str,
+        src: &NodeId,
+        dst: &NodeId,
+    ) -> Result<u64, ControlError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM peer_path_overrides
+             WHERE network_uuid=?1 AND src_node_id=?2 AND dst_node_id=?3",
+            params![uuid, src.to_hex(), dst.to_hex()],
+        )?;
+        if deleted == 0 {
+            return Err(ControlError::BadRequest("path override not found".into()));
+        }
+        Self::commit_revision(tx, uuid)
+    }
+
+    pub fn list_peer_path_overrides(
+        &self,
+        uuid: &str,
+    ) -> Result<Vec<PeerPathOverride>, ControlError> {
+        Self::read_peer_paths(&self.conn.lock().unwrap(), uuid)
+    }
+
+    fn read_peer_paths(
+        conn: &Connection,
+        uuid: &str,
+    ) -> Result<Vec<PeerPathOverride>, ControlError> {
+        let mut stmt = conn.prepare(
+            "SELECT src_node_id,dst_node_id,relays_json FROM peer_path_overrides
+             WHERE network_uuid=?1 ORDER BY src_node_id,dst_node_id",
+        )?;
+        let mut rows = stmt.query([uuid])?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next()? {
+            let ids: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?)
+                .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+            paths.push(PeerPathOverride {
+                src_node_id: row.get::<_, String>(0)?.parse()?,
+                dst_node_id: row.get::<_, String>(1)?.parse()?,
+                relays: ids.iter().map(|s| s.parse()).collect::<Result<_, _>>()?,
+            });
+        }
+        Ok(paths)
     }
 
     fn commit_revision(tx: rusqlite::Transaction<'_>, uuid: &str) -> Result<u64, ControlError> {
@@ -955,6 +1070,7 @@ impl ControlStore {
         }
 
         let snapshot = NetworkSnapshot {
+            peer_path_overrides: Self::read_peer_paths(&conn, network_uuid_hex)?,
             version: 1,
             network_uuid: uuid_bytes,
             root_fingerprint: root_fp,
@@ -1402,5 +1518,55 @@ impl ControlStore {
             nickname,
         )?;
         self.approve_member(network_uuid_hex, &identity.node_id(), roles, None)
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn override_revision_snapshot_and_revocation() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let net = store.create_network("10.1.0.0/24", None, [1; 32])?;
+        let uuid = &net.network_uuid_hex;
+        let members = [2, 3, 4].map(|n| DeviceIdentity::from_secret_bytes([n; 32]));
+        for id in &members {
+            store.ensure_member_approved(uuid, id, None, vec![MemberRole::Member])?;
+        }
+        let [a, b, c] = members.map(|m| m.node_id());
+        let set = |r| store.set_peer_path_override(uuid, &a, &b, r);
+        let rev = set(vec![])?;
+        for path in [vec![a], vec![c, c], vec![c; 4], vec![NodeId([9; 32])]] {
+            assert!(set(path).is_err());
+        }
+        assert_eq!(set(vec![c])?, rev + 1);
+        let paths = store.list_peer_path_overrides(uuid)?;
+        assert_eq!(
+            paths,
+            vec![PeerPathOverride {
+                src_node_id: a,
+                dst_node_id: b,
+                relays: vec![c]
+            }]
+        );
+        let snap = store.build_signed_snapshot(uuid)?.verify(
+            &net.network_id.key(),
+            Utc::now().timestamp(),
+            None,
+        )?;
+        assert_eq!(snap.peer_path_overrides, paths);
+        assert_eq!(store.delete_peer_path_override(uuid, &a, &b)?, rev + 2);
+        assert!(store.delete_peer_path_override(uuid, &a, &b).is_err());
+        set(vec![c])?;
+        store.set_peer_path_override(uuid, &c, &a, vec![])?;
+        store.set_peer_path_override(uuid, &b, &c, vec![])?;
+        store.set_peer_path_override(uuid, &b, &a, vec![])?;
+        store.revoke_member(uuid, &c)?;
+        let remaining = store.list_peer_path_overrides(uuid)?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].src_node_id, b);
+        assert!(set(vec![c]).is_err());
+        Ok(())
     }
 }

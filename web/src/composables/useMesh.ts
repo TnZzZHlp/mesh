@@ -1,8 +1,9 @@
 import { computed, ref } from 'vue'
 import { createSampler, summarize } from '@/services/topology'
+import { setLocalPathOverride, clearLocalPathOverride, localPathOverrides } from '@/services/api'
 import { ApiError, createNetwork, deletePasskey, networkApi, networks, peers, topologyRoutes } from '@/services/api'
 import { authenticate } from '@/services/webauthn'
-import type { Member, NetworkSummary, Overview, Topology, TopologyRoute } from '@/types/mesh'
+import type { Member, PeerPathOverride, NetworkSummary, Overview, Topology, TopologyRoute } from '@/types/mesh'
 import { useToast } from '@/composables/useToast'
 
 const STORAGE_KEY = 'mesh.network'
@@ -26,6 +27,7 @@ export function useMesh(onAuthLost: () => void) {
   const sample = createSampler()
   const rates = ref(sample([]))
   let pollTimer: number | undefined
+  let pendingTopology: Promise<void> | undefined
 
   const api = computed(() => networkApi(selected.value))
 
@@ -35,7 +37,7 @@ export function useMesh(onAuthLost: () => void) {
   const peerRows = computed(() => summarize(topology.value?.peers ?? [], routes.value, rates.value.paths))
   const onlinePeersCount = computed(() => {
     if (!topology.value || topology.value.daemon_online === false) return undefined
-    return peerRows.value.filter(p => p.mode !== '离线').length
+    return peerRows.value.filter(p => p.mode !== '离线' && p.mode !== '手动不可达').length
   })
 
   const daemonOnline = computed(() => {
@@ -84,8 +86,21 @@ export function useMesh(onAuthLost: () => void) {
     }
   }
 
-  async function refreshTopology() {
-    if (topologyLoading.value) return
+  async function saveLocalPath(target: string, relays?: string[]) {
+    return run(async () => {
+      if (relays) await setLocalPathOverride(target, relays)
+      else await clearLocalPathOverride(target)
+      await pendingTopology
+      await refreshTopology()
+    }, relays ? '本机策略已保存' : '已清除本机覆盖')
+  }
+
+  function refreshTopology() {
+    pendingTopology ??= loadTopology().finally(() => { pendingTopology = undefined })
+    return pendingTopology
+  }
+
+  async function loadTopology() {
     topologyLoading.value = true
     try {
       const [res, routing] = await Promise.all([peers(), topologyRoutes().catch(() => undefined)])
@@ -174,6 +189,11 @@ export function useMesh(onAuthLost: () => void) {
     onlinePeersCount,
     daemonOnline,
     run,
+    setPeerPath: (rule: PeerPathOverride, both: boolean) => run(() => api.value.setPeerPath(rule, both), '节点路径已保存'),
+    deletePeerPath: (rule: PeerPathOverride) => run(() => api.value.deletePeerPath(rule), '节点路径已删除'),
+    localPathOverrides,
+    setLocalPathOverride: saveLocalPath,
+    clearLocalPathOverride: (target: string) => saveLocalPath(target),
     refreshTopology,
     startPolling,
     stopPolling,

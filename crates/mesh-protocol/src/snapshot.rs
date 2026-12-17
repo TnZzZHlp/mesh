@@ -38,6 +38,32 @@ pub struct RouteRecord {
     pub snat_enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPathOverride {
+    pub src_node_id: NodeId,
+    pub dst_node_id: NodeId,
+    pub relays: Vec<NodeId>,
+}
+
+pub fn validate_relay_path(
+    src: NodeId,
+    dst: NodeId,
+    relays: &[NodeId],
+) -> Result<(), ProtocolError> {
+    if src == dst {
+        return Err(ProtocolError::InvalidForward);
+    }
+    if relays.len() >= crate::frame::MAX_FORWARD_HOPS {
+        return Err(ProtocolError::InvalidForward);
+    }
+    for (idx, relay) in relays.iter().enumerate() {
+        if *relay == src || *relay == dst || relays[..idx].contains(relay) {
+            return Err(ProtocolError::InvalidForward);
+        }
+    }
+    Ok(())
+}
+
 /// Network policy snapshot signed by the controller's delegated snapshot signing key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkSnapshot {
@@ -51,6 +77,8 @@ pub struct NetworkSnapshot {
     pub network_cidr: String,
     pub members: Vec<MemberRecord>,
     pub routes: Vec<RouteRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_path_overrides: Vec<PeerPathOverride>,
 }
 
 impl NetworkSnapshot {

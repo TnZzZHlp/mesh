@@ -25,6 +25,9 @@ use tracing::{debug, info, warn};
 use crate::{NodeNetworkState, NodePlatform, PowerMode, diagnostics::Diagnostics};
 use tokio::sync::{oneshot, watch};
 
+mod paths;
+use paths::effective_manual_overrides;
+
 pub struct NodeConfig {
     pub allow_relay: bool,
     pub relay_up_mbps: Option<f32>,
@@ -45,6 +48,9 @@ pub struct NodeConfig {
 #[derive(Clone)]
 pub struct NodeRuntimeHandle {
     pub(crate) diagnostics: Diagnostics,
+    state_path: PathBuf,
+    saved_state: Arc<tokio::sync::Mutex<NodeNetworkState>>,
+    local_path_overrides: Arc<RwLock<paths::LocalPaths>>,
     routing_table: Arc<RwLock<RoutingTable>>,
     policy_revision: Arc<AtomicU64>,
     policy_lock: Arc<tokio::sync::Mutex<()>>,
@@ -371,6 +377,16 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         local_node_id,
         virtual_ip,
     )));
+    let paths = paths::decode(&state, local_node_id)?;
+    topology_router
+        .write()
+        .await
+        .set_manual_overrides(effective_manual_overrides(
+            local_node_id,
+            &initial_snapshot,
+            &paths,
+        ));
+    let local_path_overrides = Arc::new(RwLock::new(paths));
     let pings = crate::ping::PingWaiters::default();
     let forward_rx = crate::forwarding::Forwarder {
         pings: pings.clone(),
@@ -424,7 +440,11 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let (replace, mut replacements) =
         mpsc::channel::<(Option<MeshTun>, oneshot::Sender<Result<()>>)>(1);
     let (finished, done) = watch::channel(None);
+    let saved_state = Arc::new(tokio::sync::Mutex::new(state));
     let handle = NodeRuntimeHandle {
+        saved_state: saved_state.clone(),
+        state_path: args.state_path.clone(),
+        local_path_overrides: local_path_overrides.clone(),
         diagnostics: diagnostics.clone(),
         routing_table: routing_table.clone(),
         policy_revision: policy_revision.clone(),
@@ -498,7 +518,6 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 }
             };
             let mut verifier = verifier_state;
-            let mut saved_state = state;
             let adv_ip = args.advertise_ip;
             let (endpoints, mut cached) = watch::channel(Arc::new(crate::discovery::Endpoints::new()));
             let mut publish_changes = changes.clone();
@@ -510,7 +529,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 }
             };
             let mut control = async |actual_quic_port: u16, actual_tcp_port: u16, mut reflected: tokio::sync::watch::Receiver<Option<SocketAddrV4>>| {
-                let mut cached_topology_reports = Vec::new();
+                let mut cached_topology_reports = Vec::<mesh_protocol::NodeLinkReport>::new();
                 let mut interval = tokio::time::interval(modes.borrow_and_update().poll_interval(args.poll_secs));
                 loop {
                     tokio::select! {
@@ -548,10 +567,15 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                 policy_issued_at.store(new_snap.issued_at, Ordering::Relaxed);
                                 expiry.send_replace(new_snap.expires_at);
                                 policy_expired.store(false, Ordering::Relaxed);
-                                saved_state.max_revision = verifier.max_revision;
-                                saved_state.cached_snapshot = Some(signed);
-                                saved_state.remember_controller(&client);
-                                let _ = saved_state.save(&args.state_path);
+                                {
+                                    let mut state = saved_state.lock().await;
+                                    state.max_revision = verifier.max_revision;
+                                    state.cached_snapshot = Some(signed);
+                                    state.remember_controller(&client);
+                                    if let Err(e) = state.save(&args.state_path) {
+                                        warn!(error = %e, "saving network state failed");
+                                    }
+                                }
 
                                 if new_snap.member_by_node_id(&local_node_id).is_none() {
                                     warn!("THIS NODE WAS REVOKED! Tearing down all sessions & routes.");
@@ -588,6 +612,10 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                     }
                                     let members = crate::forwarding::members(&new_snap);
                                     if *vip_to_node.read().await != members {
+                                        topology_router.write().await.retain_members(&members);
+                                        cached_topology_reports.retain(|report| {
+                                            members.get(&report.virtual_ip) == Some(&report.node_id)
+                                        });
                                         *vip_to_node.write().await = members;
                                     }
                                     if let Some(hook) = &platform.interceptor
@@ -595,6 +623,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                     {
                                         hook.update_members(&new_snap.members);
                                     }
+                                    let paths = local_path_overrides.read().await;
+                                    let overrides = effective_manual_overrides(local_node_id, &new_snap, &paths);
+                                    topology_router.write().await.set_manual_overrides(overrides);
                                     *current_snapshot.write().await = new_snap.clone();
                                     policy_revision.fetch_add(1, Ordering::Release);
                                 }

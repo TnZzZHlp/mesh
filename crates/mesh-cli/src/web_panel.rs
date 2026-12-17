@@ -226,6 +226,11 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
         .route("/api/passkeys/{id}", axum::routing::delete(delete_passkey))
         .route("/api/networks", get(list_networks).post(create_network))
         .route("/api/routes/update", post(update_route))
+        .route("/api/peer-paths/set", post(set_peer_path))
+        .route("/api/peer-paths/delete", post(delete_peer_path))
+        .route("/api/local-path-overrides", get(local_paths))
+        .route("/api/local-path-overrides/set", post(set_local_path))
+        .route("/api/local-path-overrides/delete", post(delete_local_path))
         .route("/api/routes/delete", post(delete_route))
         .route("/api/members/{node}/update", post(update_member))
         .route("/api/overview", get(api_overview))
@@ -581,6 +586,7 @@ async fn api_overview(
         "active_members": snap.members.len(),
         "pending_members": pending_count,
         "routes": snap.routes,
+        "peer_path_overrides": crate::path_policy::view(&snap.peer_path_overrides),
         "passkeys": passkeys_meta
     })))
 }

@@ -31,11 +31,11 @@ const peerMap = computed(() => new Map(props.peers.map(p => [p.node_id, p])))
 
 const hops = computed(() => new Map(
   props.routes
-    ?.filter(r => !r.is_direct && peerMap.value.has(r.next_hop) && r.next_hop !== r.target)
+    ?.filter(r => r.available !== false && !r.is_direct && peerMap.value.has(r.next_hop) && r.next_hop !== r.target)
     .map(r => [r.target, r])
 ))
 
-const styles = { 直连: 'direct', 多跳: 'multi', 离线: 'down' } as const
+const styles = { 直连: 'direct', 多跳: 'multi', 离线: 'down', 手动不可达: 'down', 手动直连: 'direct', 手动多跳: 'multi' } as const
 
 const edges = computed<EdgeDef[]>(() =>
   props.peers.map(peer => {
@@ -456,7 +456,7 @@ const shortName = (p: PeerRow) => {
         @click="emit('select', p.node_id)"
       >
         <span class="mobile-node-main">
-          <i class="m-dot" :class="p.mode === '离线' ? 'is-off' : p.mode === '直连' ? 'is-direct' : 'is-alt'" />
+          <i class="m-dot" :class="styles[p.mode] === 'down' ? 'is-off' : styles[p.mode] === 'direct' ? 'is-direct' : 'is-alt'" />
           <span>{{ name(p) }}</span>
         </span>
         <span class="mobile-node-mode">{{ p.mode }} →</span>

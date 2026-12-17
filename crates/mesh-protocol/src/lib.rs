@@ -33,14 +33,25 @@ pub use ipv4::{
 pub use network_id::{NETWORK_ID_VERSION, NetworkId, NetworkKey};
 pub use snapshot::{
     BootstrapManifest, CandidateTransport, EndpointCandidate, MemberRecord, MemberRole,
-    NetworkSnapshot, RouteRecord, SignedBootstrapManifest, SignedSnapshot, SignerDelegation,
-    SnapshotVerifierState,
+    NetworkSnapshot, PeerPathOverride, RouteRecord, SignedBootstrapManifest, SignedSnapshot,
+    SignerDelegation, SnapshotVerifierState, validate_relay_path,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn relay_path_bounds() {
+        let [a, b, c, d, e, f] = [1, 2, 3, 4, 5, 6].map(|i| NodeId([i; 32]));
+        assert!(validate_relay_path(a, b, &[]).is_ok());
+        assert!(validate_relay_path(a, b, &[c, d, e]).is_ok());
+        assert!(validate_relay_path(a, a, &[]).is_err());
+        for path in [vec![a], vec![b], vec![c, d, c], vec![c, d, e, f]] {
+            assert!(validate_relay_path(a, b, &path).is_err());
+        }
+    }
 
     #[test]
     fn ping_frame_limits_and_roundtrip() {
@@ -265,8 +276,32 @@ mod tests {
                 nickname: Some("A".into()),
             }],
             routes: vec![],
+            peer_path_overrides: vec![],
         };
 
+        let bytes = crate::cbor::to_deterministic_cbor(&snap1).unwrap();
+        assert!(
+            !bytes
+                .windows(b"peer_path_overrides".len())
+                .any(|w| w == b"peer_path_overrides")
+        );
+        assert_eq!(
+            crate::cbor::from_cbor::<NetworkSnapshot>(&bytes).unwrap(),
+            snap1
+        );
+        let mut configured = snap1.clone();
+        configured.peer_path_overrides.push(PeerPathOverride {
+            src_node_id: member.node_id(),
+            dst_node_id: NodeId([1; 32]),
+            relays: vec![NodeId([2; 32])],
+        });
+        assert_eq!(
+            SignedSnapshot::sign(&configured, signer.signing_key(), delegation.clone())
+                .unwrap()
+                .verify(&net_id.key(), now, None)
+                .unwrap(),
+            configured
+        );
         let signed1 =
             SignedSnapshot::sign(&snap1, signer.signing_key(), delegation.clone()).unwrap();
         let mut verifier = SnapshotVerifierState::default();

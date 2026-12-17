@@ -155,16 +155,17 @@ pub(crate) async fn outbound(
                             // (including mTLS RelayTcp), never unauthenticated multi-hop forwarding.
                             (nh, None)
                         } else {
-                            topology_router
-                                .read()
-                                .await
-                                .routes()
-                                .get(&nh)
-                                .and_then(|p| {
-                                    p.forward_header(virtual_ip)
-                                        .map(|h| (p.next_hop_node_id, Some(h)))
-                                })
-                                .unwrap_or((nh, None))
+                            match topology_router.read().await.resolve_forward(nh, virtual_ip) {
+                                mesh_dataplane::RouteDecision::Direct => (nh, None),
+                                mesh_dataplane::RouteDecision::Forward { next_hop, header } => {
+                                    (next_hop, Some(header))
+                                }
+                                mesh_dataplane::RouteDecision::Blocked => {
+                                    cached_route = None;
+                                    datagram_drops.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
                         };
                         sessions
                             .read()

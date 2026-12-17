@@ -205,14 +205,20 @@ impl NodeRuntimeHandle {
                 .cloned(),
         )?;
         let direct = st.sessions.read().await.get(&id).cloned();
+        let router = st.topology.read().await;
+        let route = router.routes().get(&id);
+        if route.is_some_and(|r| !r.available) {
+            anyhow::bail!("unreachable: manual path unavailable");
+        }
         if req.all_paths
+            && route.is_none_or(|r| r.mode != mesh_dataplane::RouteMode::Manual)
             && let Some(session) = direct.as_ref()
             && session.active_path_count().await > 0
         {
+            drop(router);
             return PingResponse::direct(&req, target, session).await;
         }
-        let router = st.topology.read().await;
-        if let Some(route) = router.routes().get(&id).filter(|r| !r.is_direct) {
+        if let Some(route) = route.filter(|r| !r.is_direct) {
             let next = route.next_hop_node_id;
             let traces = topology_trace(&peers, &router, st.local_ip, &route.hops_vip)?;
             ensure!(
