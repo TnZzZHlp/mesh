@@ -36,8 +36,24 @@ fn bypass_plans() {
         for ip in [[8, 8, 8, 8], [10, 203, 0, 2], [192, 168, 2, 1]] {
             assert_ne!(s.contains(ip.into()), modern)
         }
-        assert_eq!(s.contains([10, 1, 2, 3].into()), modern)
+        assert_eq!(s.contains([10, 1, 2, 3].into()), modern);
+        // Loopback 127.0.0.0/8 must never be passed to Android VpnService.Builder (addRoute or excludeRoute)
+        assert!(!s.contains([127, 0, 0, 1].into()));
     }
+    // Even with bypass_private=false and adjacent 126.0.0.0/8 bypassed, legacy complement must not emit 127.0.0.0/8
+    let legacy = compute_android_exit_routes(
+        "10.203.0.0/24".into(),
+        vec![],
+        vec!["8.8.8.8".into()],
+        false,
+        vec!["126.0.0.0/8".into()],
+        false,
+    )
+    .unwrap();
+    let legacy_set = mesh_tun::Ipv4RangeSet::new(
+        &mesh_tun::parse_bypass_text(&legacy.add_routes.join(",")).ipv4_nets,
+    );
+    assert!(!legacy_set.contains([127, 0, 0, 1].into()));
     assert!(
         plan(
             false,

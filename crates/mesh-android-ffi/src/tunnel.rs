@@ -87,11 +87,17 @@ pub fn compute_android_exit_routes(
     let protected = strict(&approved_subnets)?;
     let nets =
         mesh_tun::compute_effective_bypass(&strict(&raw_bypass_cidrs)?, bypass_private, &protected);
+    let loopback: Ipv4Net = "127.0.0.0/8".parse().unwrap();
     let count = nets.len() as u32;
     let (add_routes, exclude_routes) = if supports_exclude_route {
-        (vec!["0.0.0.0/0".into()], strings(&nets))
+        // Android VpnService.Builder.excludeRoute() rejects loopback addresses (127.0.0.0/8).
+        let excluded = mesh_tun::subtract_ipv4_nets(&nets, &[loopback]);
+        (vec!["0.0.0.0/0".into()], strings(&excluded))
     } else {
-        let add = mesh_tun::compute_exit_complement(&nets, &protected);
+        // Never emit loopback subnets into addRoute() either; Android VpnService.Builder.addRoute() rejects them.
+        let mut without_loopback = nets;
+        without_loopback.push(loopback);
+        let add = mesh_tun::compute_exit_complement(&without_loopback, &protected);
         if add.len() > MAX_LEGACY_VPN_ROUTES {
             return Err(anyhow::anyhow!("Android 12 及以下不支持原生排除路由，当前规则补集路由数超限，请精简规则或升级至 Android 13+").into());
         }

@@ -13,12 +13,12 @@ internal fun VpnService.establishFd(profile: Profile, config: TunnelConfig, subn
     val dns = config.dnsIp.takeIf { profile.dnsEnabled }
     dnsServers(config.dnsIp, profile.dnsEnabled, exitActive).forEach { builder.addDnsServer(it) }
     val plan = buildRoutePlan(config.overlayCidr, subnets, dns, exitActive, bypass)
+    plan.addRoutes.forEach { builder.addRoute(it.address, it.prefix) }
     if (android.os.Build.VERSION.SDK_INT >= 33) {
         plan.excludeRoutes.forEach {
             builder.excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName(it.address), it.prefix))
         }
     }
-    plan.addRoutes.forEach { builder.addRoute(it.address, it.prefix) }
     when (val rules = appRules(profile.splitTunnelMode, profile.splitTunnelPackages, packageName)) {
         is AppRules.Allowed -> rules.packages.forEach { builder.addAllowedApplication(it) }
         is AppRules.Disallowed -> rules.packages.forEach { builder.addDisallowedApplication(it) }
