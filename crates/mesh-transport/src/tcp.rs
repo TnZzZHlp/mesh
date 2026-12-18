@@ -409,10 +409,12 @@ pub async fn connect_tcp_peer_from(
             SocketAddr::V6(_) => socket2::Domain::IPV6,
         };
         let sock = Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-        crate::apply_linux_fwmark(&sock)?;
-        if matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
-            let _ = sock.set_only_v6(false);
-        }
+        let supports_ipv4 = match addr {
+            SocketAddr::V4(_) => true,
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => sock.set_only_v6(false).is_ok(),
+            SocketAddr::V6(_) => false,
+        };
+        crate::protect_underlay_socket(&sock, Some(lip), supports_ipv4)?;
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_send_buffer_size(TCP_SOCK_BUF_BYTES);
         let _ = sock.set_recv_buffer_size(TCP_SOCK_BUF_BYTES);
@@ -426,7 +428,7 @@ pub async fn connect_tcp_peer_from(
             socket2::Type::STREAM,
             Some(socket2::Protocol::TCP),
         )?;
-        crate::apply_linux_fwmark(&sock)?;
+        crate::protect_underlay_socket(&sock, None, addr.is_ipv4())?;
         sock.set_nonblocking(true)?;
         tokio::net::TcpSocket::from_std_stream(sock.into())
             .connect(addr)
@@ -525,6 +527,9 @@ where
 }
 
 pub struct TcpPeerListener {
+    // Must be declared before `listener` so Drop unregisters the raw socket
+    // handle before the underlying TCP listener closes.
+    _underlay_guard: Option<crate::underlay::UnderlaySocketGuard>,
     listener: TcpListener,
     server_cfg: Arc<ServerConfig>,
     max_inner_mtu: u16,
@@ -541,10 +546,12 @@ impl TcpPeerListener {
             SocketAddr::V6(_) => socket2::Domain::IPV6,
         };
         let sock = Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-        crate::apply_linux_fwmark(&sock)?;
-        if matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
-            let _ = sock.set_only_v6(false);
-        }
+        let supports_ipv4 = match addr {
+            SocketAddr::V4(_) => true,
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => sock.set_only_v6(false).is_ok(),
+            SocketAddr::V6(_) => false,
+        };
+        crate::protect_underlay_socket(&sock, Some(addr.ip()), supports_ipv4)?;
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_send_buffer_size(TCP_SOCK_BUF_BYTES);
         let _ = sock.set_recv_buffer_size(TCP_SOCK_BUF_BYTES);
@@ -553,7 +560,23 @@ impl TcpPeerListener {
         sock.listen(1024)?;
         let std_listener: std::net::TcpListener = sock.into();
         let listener = TcpListener::from_std(std_listener)?;
+        #[cfg(target_os = "windows")]
+        let raw_handle = {
+            use std::os::windows::io::AsRawSocket;
+            listener.as_raw_socket()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let raw_handle = ();
+        let underlay_guard = if addr.ip().is_unspecified() {
+            Some(crate::underlay::register_underlay_socket_raw(
+                raw_handle,
+                supports_ipv4,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
+            _underlay_guard: underlay_guard,
             listener,
             server_cfg,
             max_inner_mtu,

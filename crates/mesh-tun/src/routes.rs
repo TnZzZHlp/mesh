@@ -146,6 +146,11 @@ impl RoutingTable {
         self.exit_node
     }
 
+    pub fn copy_exit_state_from(&mut self, other: &Self) {
+        self.exit_node = other.exit_node;
+        self.exit_bypass = other.exit_bypass.clone();
+    }
+
     /// Resolve destination IPv4 to next-hop NodeId. Returns None for unknown destinations (drop, never flood).
     pub fn lookup(&self, dst: Ipv4Addr) -> Option<NodeId> {
         self.lookup_with_kind(dst).map(|(node, _)| node)

@@ -116,6 +116,33 @@ pub fn compute_exit_complement(effective: &[Ipv4Net], protected: &[Ipv4Net]) -> 
     all.extend_from_slice(protected);
     collapse_ipv4_nets(&all)
 }
+const WINDOWS_RESERVED_BYPASS_EXCLUDES: [&str; 5] = [
+    "0.0.0.0/8",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+/// Normalizes effective bypass CIDRs for Windows routing table installation:
+/// - removes reserved/non-routable ranges that Windows handles locally
+/// - splits any prefix shorter than /2 into /2 subnets so every bypass route
+///   strictly beats the TUN /1 exit routes (`0.0.0.0/1`, `128.0.0.0/1`) by LPM.
+pub fn normalize_windows_bypass_nets(effective: &[Ipv4Net]) -> Vec<Ipv4Net> {
+    let excludes: Vec<Ipv4Net> = WINDOWS_RESERVED_BYPASS_EXCLUDES
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let filtered = subtract_ipv4_nets(effective, &excludes);
+    let mut out = Vec::with_capacity(filtered.len());
+    for net in filtered {
+        if net.prefix_len() < 2 {
+            out.extend(net.subnets(2).unwrap());
+        } else {
+            out.push(net);
+        }
+    }
+    out
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +180,23 @@ mod tests {
         assert_eq!(rt.lookup_with_kind(ip), None);
         assert!(!rt.is_source_authorized(&id, ip));
         assert_eq!(rt.lookup_with_kind([8, 8, 8, 8].into()), Some((id, true)));
+    }
+    #[test]
+    fn windows_bypass_normalization() {
+        let protected = parse_bypass_text("10.203.0.0/24,1.1.1.1,8.8.8.8").ipv4_nets;
+        let raw = parse_bypass_text("128.0.0.0/1,127.0.0.0/8,192.168.0.0/16,224.0.0.0/4").ipv4_nets;
+        let effective = compute_effective_bypass(&raw, true, &protected);
+        let win = normalize_windows_bypass_nets(&effective);
+        assert!(win.iter().all(|n| n.prefix_len() >= 2));
+        let set = Ipv4RangeSet::new(&win);
+        assert!(!set.contains([127, 0, 0, 1].into()));
+        assert!(!set.contains([169, 254, 1, 1].into()));
+        assert!(!set.contains([224, 0, 0, 251].into()));
+        assert!(!set.contains([240, 0, 0, 1].into()));
+        assert!(!set.contains([0, 0, 0, 1].into()));
+        assert!(!set.contains([10, 203, 0, 5].into()));
+        assert!(!set.contains([1, 1, 1, 1].into()));
+        assert!(set.contains([192, 168, 1, 1].into()));
+        assert!(set.contains([203, 0, 113, 1].into()));
     }
 }

@@ -131,6 +131,12 @@ fn framed<'a>(
 pub struct MeshTun {
     #[cfg(target_os = "linux")]
     exit_policy: Mutex<Option<Vec<Ipv4Net>>>,
+    #[cfg(target_os = "windows")]
+    exit_policy: Mutex<crate::windows_exit::WindowsExitState>,
+    #[cfg(target_os = "windows")]
+    if_index: u32,
+    #[cfg(target_os = "windows")]
+    if_luid: u64,
     dev: AsyncDevice,
     offload_enabled: bool,
     reader: AsyncMutex<RecvBatch>,
@@ -186,6 +192,15 @@ impl MeshTun {
             .map_err(|e| TunError::Device(format!("failed to create TUN '{}': {e}", cfg.name)))?;
 
         let actual_name = dev.name().unwrap_or_else(|_| cfg.name.clone());
+        #[cfg(target_os = "windows")]
+        let (if_index, if_luid) = {
+            let idx = dev
+                .if_index()
+                .map_err(|e| TunError::Device(format!("failed to query TUN if_index: {e}")))?;
+            let luid = crate::windows_exit::if_index_to_luid(idx)?;
+            crate::windows_exit::cleanup_stale_tun_exit_routes(idx, luid);
+            (idx, luid)
+        };
         #[cfg(target_os = "linux")]
         {
             let _ = Command::new("ip")
@@ -212,6 +227,12 @@ impl MeshTun {
             owned_routes: Some(Mutex::new(OwnedRouteTracker::default())),
             #[cfg(target_os = "linux")]
             exit_policy: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            exit_policy: Mutex::new(crate::windows_exit::WindowsExitState::default()),
+            #[cfg(target_os = "windows")]
+            if_index,
+            #[cfg(target_os = "windows")]
+            if_luid,
             prefix_len: cfg.prefix_len,
         })
     }
@@ -546,10 +567,30 @@ impl MeshTun {
         let _ = self.reconcile_exit_routes(false, &[]);
     }
     pub fn reconcile_exit_routes(&self, active: bool, nets: &[Ipv4Net]) -> Result<(), TunError> {
-        #[cfg(not(target_os = "linux"))]
-        let _ = (active, nets);
+        self.reconcile_exit_routes_with_underlay(active, nets, |_| Ok(()))
+    }
+    pub fn reconcile_exit_routes_with_underlay<F>(
+        &self,
+        active: bool,
+        nets: &[Ipv4Net],
+        on_underlay: F,
+    ) -> Result<(), TunError>
+    where
+        F: FnMut(Option<u32>) -> Result<(), TunError>,
+    {
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = (active, nets, on_underlay);
+        #[cfg(target_os = "windows")]
+        {
+            if self.owned_routes.is_none() {
+                return Ok(());
+            }
+            let mut state = self.exit_policy.lock().unwrap();
+            state.reconcile(self.if_index, self.if_luid, active, nets, on_underlay)?;
+        }
         #[cfg(target_os = "linux")]
         {
+            let _ = on_underlay;
             if self.owned_routes.is_none() {
                 return Ok(());
             }

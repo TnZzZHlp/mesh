@@ -149,6 +149,9 @@ impl QuicPeerConn {
 }
 
 pub struct QuicTransport {
+    // Must be declared before `endpoint` and `socket` so Drop unregisters
+    // the raw socket handle before the underlying UDP socket closes.
+    _underlay_guard: Option<crate::underlay::UnderlaySocketGuard>,
     endpoint: Endpoint,
     socket: Arc<stun::Socket>,
     client_cfg: QuinnClientConfig,
@@ -178,15 +181,24 @@ impl QuicTransport {
             SocketAddr::V6(_) => Domain::IPV6,
         };
         let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        crate::apply_linux_fwmark(&sock)?;
-        if matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
-            let _ = sock.set_only_v6(false);
-        }
+        let supports_ipv4 = match addr {
+            SocketAddr::V4(_) => true,
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => sock.set_only_v6(false).is_ok(),
+            SocketAddr::V6(_) => false,
+        };
+        crate::protect_underlay_socket(&sock, Some(addr.ip()), supports_ipv4)?;
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_send_buffer_size(UDP_SOCK_BUF_BYTES);
         let _ = sock.set_recv_buffer_size(UDP_SOCK_BUF_BYTES);
         sock.set_nonblocking(true)?;
         sock.bind(&addr.into())?;
+        #[cfg(target_os = "windows")]
+        let raw_handle = {
+            use std::os::windows::io::AsRawSocket;
+            sock.as_raw_socket()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let raw_handle = ();
         let std_udp: std::net::UdpSocket = sock.into();
 
         let runtime = quinn::default_runtime()
@@ -198,8 +210,17 @@ impl QuicTransport {
             socket.clone(),
             runtime,
         )?;
+        let underlay_guard = if addr.ip().is_unspecified() {
+            Some(crate::underlay::register_underlay_socket_raw(
+                raw_handle,
+                supports_ipv4,
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
+            _underlay_guard: underlay_guard,
             endpoint,
             socket,
             client_cfg: quinn_client,

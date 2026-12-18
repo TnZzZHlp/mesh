@@ -66,7 +66,7 @@ impl Dialer {
                         socket2::Type::STREAM,
                         Some(socket2::Protocol::TCP),
                     )?;
-                    apply_linux_fwmark(&sock)?;
+                    mesh_transport::protect_underlay_socket(&sock, None, addr.is_ipv4())?;
                     sock.set_nonblocking(true)?;
                     let tcp = tokio::net::TcpSocket::from_std_stream(sock.into())
                         .connect(addr)
@@ -123,13 +123,4 @@ impl Dialer {
         }
         self.race(connector, updated).await
     }
-}
-fn apply_linux_fwmark(_sock: &socket2::Socket) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if let Err(e) = _sock.set_mark(0x5203)
-        && e.raw_os_error() != Some(1)
-    {
-        return Err(e);
-    }
-    Ok(())
 }

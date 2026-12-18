@@ -71,7 +71,13 @@ pub struct SystemRoutes;
 impl RouteReconciler for SystemRoutes {
     fn reconcile_exit(&self, tun: Option<&MeshTun>, active: bool, nets: &[Ipv4Net]) -> Result<()> {
         if let Some(t) = tun {
-            t.reconcile_exit_routes(active, nets)?
+            t.reconcile_exit_routes_with_underlay(active, nets, |idx| {
+                mesh_transport::set_windows_underlay_if_index(idx).map_err(|e| {
+                    mesh_tun::TunError::RouteCommand(format!("set Windows IP_UNICAST_IF: {e}"))
+                })
+            })?
+        } else if !active {
+            let _ = mesh_transport::set_windows_underlay_if_index(None);
         }
         Ok(())
     }

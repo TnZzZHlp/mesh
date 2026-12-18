@@ -4,6 +4,8 @@ pub use device::{MESH_EXIT_TABLE, MESH_FWMARK};
 pub mod device;
 pub mod error;
 pub mod routes;
+#[cfg(any(target_os = "windows", test))]
+mod windows_exit;
 
 pub use device::{MeshTun, TunConfig};
 pub use error::TunError;

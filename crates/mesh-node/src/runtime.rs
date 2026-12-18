@@ -293,6 +293,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         routes: platform.routes.clone(),
         rules: Arc::new(RwLock::new(rules)),
         overlay: overlay_net,
+        cleanup_pending: Arc::new(AtomicBool::new(false)),
     };
     let mut initial_rt = build_routing_table(overlay_net, &initial_snapshot, initial_exit)?;
     let mut applied_routes = None;
@@ -566,6 +567,37 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         }
                         Ok(()) = publish_changes.changed() => {},
                     }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _guard = policy_lock.lock().await;
+                        let configured_exit = *exit_node.read().await;
+                        let snap = current_snapshot.read().await;
+                        let effective_exit = resolve_exit_node(local_node_id, configured_exit, &snap);
+                        let current_exit = routing_table.read().await.exit_node();
+                        let needs_cleanup = exit_policy.cleanup_pending.load(Ordering::Acquire);
+                        if effective_exit.is_some() || current_exit.is_some() || needs_cleanup {
+                            if let Ok(mut next_rt) =
+                                build_routing_table(overlay_net, &snap, effective_exit)
+                            {
+                                let current = tun_tx.borrow().clone();
+                                let rules = exit_policy.rules.read().await;
+                                match exit_policy.apply(
+                                    current.as_deref(),
+                                    &snap,
+                                    &mut next_rt,
+                                    &rules,
+                                ) {
+                                    Ok(()) => {
+                                        *routing_table.write().await = next_rt;
+                                    }
+                                    Err(e) => {
+                                        warn!(error = %e, "failed to refresh Windows exit routes after gateway check");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let local_phys_ips = physical_ips();
                     let advertised = adv_ip.map(|ip| vec![ip]).unwrap_or_else(|| local_phys_ips.clone());
                     let mapped = *reflected.borrow_and_update();
@@ -630,7 +662,18 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                         let rules = exit_policy.rules.read().await;
                                         if let Err(e) = exit_policy.apply(current.as_deref(), &new_snap, &mut new_rt, &rules) {
                                             warn!("exit policy: {e}");
-                                            new_rt.set_exit_node(None);
+                                            let prev_table = routing_table.read().await;
+                                            let prev_exit = prev_table.exit_node();
+                                            let prev_still_valid = prev_exit
+                                                .is_some_and(|id| resolve_exit_node(local_node_id, Some(id), &new_snap).is_some());
+                                            if prev_still_valid {
+                                                // Keep previously committed exit node & bypass set aligned with OS routes.
+                                                new_rt.copy_exit_state_from(&prev_table);
+                                            } else {
+                                                drop(prev_table);
+                                                new_rt.set_exit_node(None);
+                                                let _ = exit_policy.apply(current.as_deref(), &new_snap, &mut new_rt, &rules);
+                                            }
                                         }
                                         *routing_table.write().await = new_rt;
                                     }
@@ -750,6 +793,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             tun.cleanup_exit_routes();
             tun.cleanup_owned_routes();
         }
+        let _ = mesh_transport::set_windows_underlay_if_index(None);
         tun_tx.send_replace(None);
         tun_attached.store(false, Ordering::Release);
         drop(tun_tx);

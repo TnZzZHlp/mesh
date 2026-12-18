@@ -2,8 +2,10 @@ pub mod error;
 pub mod pki;
 pub mod quic;
 pub mod tcp;
+pub mod underlay;
 
 pub use error::TransportError;
+pub use underlay::{protect_underlay_socket, set_windows_underlay_if_index};
 pub use pki::{
     build_client_config, build_client_config_with_provider, build_control_client_config_pinned,
     build_control_server_config, build_server_config, build_server_config_with_provider,
@@ -159,13 +161,4 @@ mod tests {
         assert!(cli_res.is_err(), "classic X25519-only QUIC client must be rejected");
         assert!(srv_task.await.unwrap().is_err());
     }
-}
-fn apply_linux_fwmark(_sock: &socket2::Socket) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if let Err(e) = _sock.set_mark(0x5203)
-        && e.raw_os_error() != Some(1)
-    {
-        return Err(e);
-    }
-    Ok(())
 }

@@ -2827,6 +2827,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "windows-sys 0.59.0",
  "x509-parser",
 ]
 
@@ -2842,6 +2843,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tun-rs",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

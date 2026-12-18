@@ -5,6 +5,7 @@ pub(crate) struct ExitPolicy {
     pub routes: Arc<dyn RouteReconciler>,
     pub rules: Arc<RwLock<Rules>>,
     pub overlay: Ipv4Net,
+    pub cleanup_pending: Arc<AtomicBool>,
 }
 impl ExitPolicy {
     pub fn apply(
@@ -22,9 +23,18 @@ impl ExitPolicy {
         } else {
             vec![]
         };
-        self.routes.reconcile_exit(tun, active, &nets)?;
-        rt.set_exit_bypass(&nets);
-        Ok(())
+        let res = self.routes.reconcile_exit(tun, active, &nets);
+        match res {
+            Ok(()) => {
+                self.cleanup_pending.store(false, Ordering::Release);
+                rt.set_exit_bypass(&nets);
+                Ok(())
+            }
+            Err(err) => {
+                self.cleanup_pending.store(true, Ordering::Release);
+                Err(err)
+            }
+        }
     }
 }
 impl NodeRuntimeHandle {
