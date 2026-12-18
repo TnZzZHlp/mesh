@@ -1,13 +1,15 @@
 mod invite;
 pub use invite::{join_uri, parse_invite};
+pub mod bypass_rules;
 mod diagnostics;
-pub mod ping;
 mod discovery;
 mod forwarding;
 mod packets;
 mod path_filter;
+pub mod ping;
 mod platform;
 mod runtime;
+pub use bypass_rules::{BypassRuleUrl, BypassSourceStatus, ExitBypassConfig};
 mod state;
 #[cfg(test)]
 mod tests;

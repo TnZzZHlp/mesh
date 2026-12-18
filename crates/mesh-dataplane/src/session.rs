@@ -102,6 +102,21 @@ struct TxState {
 }
 
 impl TxState {
+    fn has_active_path(&self, request: &PathIdentity, network_change: bool) -> bool {
+        self.path_stats.iter().any(|p| {
+            let old = &p.identity;
+            p.state != PathState::Down
+                && old.transport == request.transport
+                && old.family == request.family
+                && old.remote_addr.ip() == request.remote_addr.ip()
+                && match (old.local_addr, request.local_addr) {
+                    (Some(a), Some(b)) => a.ip() == b.ip(),
+                    (None, Some(_)) => !network_change,
+                    (_, None) => true,
+                }
+        })
+    }
+
     fn refresh_underlays(&mut self) {
         for i in 0..self.path_stats.len() {
             let path = &self.path_stats[i];
@@ -424,6 +439,16 @@ impl PeerSession {
         conn: QuicPeerConn,
         identity: PathIdentity,
     ) -> Result<u64, TransportError> {
+        self.attach_quic_path_with_policy(conn, identity, false)
+            .await
+    }
+
+    pub async fn attach_quic_path_with_policy(
+        self: &Arc<Self>,
+        conn: QuicPeerConn,
+        identity: PathIdentity,
+        network_change: bool,
+    ) -> Result<u64, TransportError> {
         let generation = self.paths_closed.subscribe();
         let peer_id = conn.peer_node_id();
         let (expected_peer, inner_mtu) = {
@@ -450,39 +475,27 @@ impl PeerSession {
         let remote_msg = conn.recv_control().await?;
         self.validate_peer_hello(remote_msg, peer_id)?;
 
-        // Simultaneous-dial deduplication keyed by (local_ip, remote_ip, Quic) so multi-NIC
-        // paths to the same remote IP remain distinct while duplicate dials on the same pair drop.
+        let mut removed_ids = Vec::new();
+        let mut removed_senders = Vec::new();
+        let path_id;
+        let rx = Arc::new(PathRxCounters::default());
+        let conn = Arc::new(conn);
         {
-            let st = self.tx.lock().unwrap();
-            let req_local_ip = identity.local_addr.map(|a| a.ip());
-            if st.path_stats.iter().any(|p| {
-                p.state != PathState::Down
-                    && p.identity.transport == TransportKind::Quic
-                    && p.identity.remote_addr.ip() == identity.remote_addr.ip()
-                    && p.identity.local_addr.map(|a| a.ip()) == req_local_ip
-            }) {
-                debug!(%peer_id, ?identity, "deduplicating simultaneous QUIC path on same (local_ip, remote_ip)");
+            let mut st = self.tx.lock().unwrap();
+            if st.has_active_path(&identity, network_change) {
+                debug!(%peer_id, ?identity, "deduplicating simultaneous QUIC path");
                 conn.close("duplicate path");
                 return Ok(0);
             }
-        }
-
-        let path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
-        let conn = Arc::new(conn);
-        let now = Instant::now();
-        let mut stats = PathStats::new(path_id, identity.clone(), max_payload, now);
-        let rx = Arc::new(PathRxCounters::default());
-        stats.record_probe_rtt(conn.rtt().max(Duration::from_micros(200)), now);
-
-        let mut removed_ids = Vec::new();
-        let mut removed_senders = Vec::new();
-        {
-            let mut st = self.tx.lock().unwrap();
             if generation.has_changed().unwrap_or(true) {
                 return Err(TransportError::Closed(
                     "paths reset during handshake".into(),
                 ));
             }
+            path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
+            let now = Instant::now();
+            let mut stats = PathStats::new(path_id, identity.clone(), max_payload, now);
+            stats.record_probe_rtt(conn.rtt().max(Duration::from_micros(200)), now);
             st.remove_down_matching(
                 TransportKind::Quic,
                 identity.local_addr.map(|a| a.ip()),
@@ -515,8 +528,18 @@ impl PeerSession {
     /// Perform PeerHello handshake over a newly authenticated TCP/TLS (or relayed) path and attach it.
     pub async fn attach_tcp_path(
         self: &Arc<Self>,
+        conn: TcpPeerConn,
+        identity: PathIdentity,
+    ) -> Result<u64, TransportError> {
+        self.attach_tcp_path_with_policy(conn, identity, false)
+            .await
+    }
+
+    pub async fn attach_tcp_path_with_policy(
+        self: &Arc<Self>,
         mut conn: TcpPeerConn,
         identity: PathIdentity,
+        network_change: bool,
     ) -> Result<u64, TransportError> {
         let generation = self.paths_closed.subscribe();
         let peer_id = conn.peer_node_id();
@@ -558,38 +581,27 @@ impl PeerSession {
         }
         self.validate_peer_hello(remote_msg, peer_id)?;
 
-        // Simultaneous-dial deduplication keyed by (local_ip, remote_ip, transport)
+        let mut removed_ids = Vec::new();
+        let mut removed_senders = Vec::new();
+        let path_id;
+        let rx = Arc::new(PathRxCounters::default());
+        let (sender, receiver) = conn.split();
         {
-            let st = self.tx.lock().unwrap();
-            let req_local_ip = identity.local_addr.map(|a| a.ip());
-            if st.path_stats.iter().any(|p| {
-                p.state != PathState::Down
-                    && p.identity.transport == identity.transport
-                    && p.identity.remote_addr.ip() == identity.remote_addr.ip()
-                    && p.identity.local_addr.map(|a| a.ip()) == req_local_ip
-            }) {
+            let mut st = self.tx.lock().unwrap();
+            if st.has_active_path(&identity, network_change) {
                 debug!(%peer_id, ?identity, "deduplicating simultaneous TCP path");
                 return Ok(0);
             }
-        }
-
-        let (sender, receiver) = conn.split();
-        let path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
-        let now = Instant::now();
-        let mut stats = PathStats::new(path_id, identity.clone(), usize::from(inner_mtu), now);
-        stats.tcp_gso = tcp_gso;
-        let rx = Arc::new(PathRxCounters::default());
-        stats.state = PathState::Healthy;
-
-        let mut removed_ids = Vec::new();
-        let mut removed_senders = Vec::new();
-        {
-            let mut st = self.tx.lock().unwrap();
             if generation.has_changed().unwrap_or(true) {
                 return Err(TransportError::Closed(
                     "paths reset during handshake".into(),
                 ));
             }
+            path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
+            let now = Instant::now();
+            let mut stats = PathStats::new(path_id, identity.clone(), usize::from(inner_mtu), now);
+            stats.tcp_gso = tcp_gso;
+            stats.state = PathState::Healthy;
             st.remove_down_matching(
                 identity.transport,
                 identity.local_addr.map(|a| a.ip()),
@@ -715,7 +727,7 @@ impl PeerSession {
                 neighbor_node_id: self.peer_node_id,
                 rtt_ms: ((0.7 * p.topo_rtt_us + 0.3 * p.min_rtt_us) / 1000.) as f32,
                 loss_rate: p.topo_loss_rate as f32,
-                jitter_ms: (p.rtt_var_us / 1000.) as f32,
+                jitter_ms: (p.topo_jitter_us / 1000.) as f32,
                 effective_mbps: (p.effective_rate_bps * 8. / 1e6) as f32,
                 bandwidth_measured: p.is_bandwidth_measured(now),
                 degraded: p.state == PathState::Degraded,
@@ -1077,13 +1089,26 @@ impl PeerSession {
         remote_ip: std::net::IpAddr,
         transport: TransportKind,
     ) -> bool {
-        let st = self.tx.lock().unwrap();
-        st.path_stats.iter().any(|p| {
-            p.state != PathState::Down
-                && p.identity.transport == transport
-                && p.identity.remote_addr.ip() == remote_ip
-                && p.identity.local_addr.map(|a| a.ip()) == local_ip
-        })
+        self.has_active_path_with_policy(local_ip, remote_ip, transport, false)
+    }
+
+    pub fn has_active_path_with_policy(
+        &self,
+        local_ip: Option<std::net::IpAddr>,
+        remote_ip: std::net::IpAddr,
+        transport: TransportKind,
+        network_change: bool,
+    ) -> bool {
+        let remote_addr = SocketAddr::new(remote_ip, 0);
+        self.tx.lock().unwrap().has_active_path(
+            &PathIdentity {
+                transport,
+                family: crate::path::AddressFamily::from_addr(remote_addr),
+                local_addr: local_ip.map(|ip| SocketAddr::new(ip, 0)),
+                remote_addr,
+            },
+            network_change,
+        )
     }
 
     pub async fn active_path_count(&self) -> usize {
@@ -1646,9 +1671,9 @@ pub fn default_scheduler_config() -> SchedulerConfig {
     }
 }
 
-#[tokio::test]
-async fn topology_excludes_unsampled_and_down_paths_and_prefers_healthy() {
-    let peer = PeerSession::new(
+#[cfg(test)]
+fn test_peer() -> Arc<PeerSession> {
+    PeerSession::new(
         NodeId([1; 32]),
         1,
         NodeId([2; 32]),
@@ -1657,7 +1682,52 @@ async fn topology_excludes_unsampled_and_down_paths_and_prefers_healthy() {
         1280,
         default_scheduler_config(),
         mpsc::channel(1).0,
-    );
+    )
+}
+
+#[tokio::test]
+async fn unknown_local_matches_unless_explicitly_changing_network() {
+    let peer = test_peer();
+    let remote: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let local: SocketAddr = "192.0.2.2:1234".parse().unwrap();
+    let other = "192.0.2.3".parse().unwrap();
+    for transport in [TransportKind::Tcp, TransportKind::Quic] {
+        let mut path = PathStats::new(
+            1,
+            PathIdentity {
+                transport,
+                family: crate::path::AddressFamily::V4,
+                local_addr: None,
+                remote_addr: remote,
+            },
+            1280,
+            Instant::now(),
+        );
+        path.state = PathState::Healthy;
+        peer.tx.lock().unwrap().path_stats = vec![path.clone()];
+        assert!(
+            peer.has_active_path_matching(Some(local.ip()), remote.ip(), transport)
+                .await
+        );
+        assert!(!peer.has_active_path_with_policy(Some(local.ip()), remote.ip(), transport, true));
+        path.identity.local_addr = Some(local);
+        peer.tx.lock().unwrap().path_stats = vec![path];
+        assert!(
+            peer.has_active_path_matching(None, remote.ip(), transport)
+                .await
+        );
+        assert!(peer.has_active_path_with_policy(Some(local.ip()), remote.ip(), transport, true));
+        assert!(
+            !peer
+                .has_active_path_matching(Some(other), remote.ip(), transport)
+                .await
+        );
+    }
+}
+
+#[tokio::test]
+async fn topology_excludes_unsampled_and_down_paths_and_prefers_healthy() {
+    let peer = test_peer();
     let now = Instant::now();
     let mut p = PathStats::new(
         1,
@@ -1694,6 +1764,7 @@ async fn topology_excludes_unsampled_and_down_paths_and_prefers_healthy() {
     set(vec![p.clone()]);
     assert!(peer.best_direct_link_metric().await.is_none());
     p.record_probe_rtt(Duration::from_millis(5), now);
+    p.record_probe_failure_at(now);
     p.record_probe_failure_at(now);
     set(vec![p.clone(), healthy]);
     assert!(!peer.best_direct_link_metric().await.unwrap().degraded);

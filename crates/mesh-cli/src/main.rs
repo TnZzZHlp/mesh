@@ -1,5 +1,7 @@
 mod advertisement;
 mod dynamic_daemon;
+mod exit;
+use exit::ExitArgs;
 mod path_policy;
 mod paths;
 mod ping;
@@ -57,6 +59,12 @@ struct PathArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    Exit {
+        #[arg(long, default_value = "127.0.0.1:19400")]
+        admin: SocketAddr,
+        #[command(subcommand)]
+        action: exit::ExitCmd,
+    },
     #[command(about = "Probe a mesh peer and report path diagnostics")]
     Ping(ping::Args),
     /// One-command turnkey mode: auto-create files in OS data dir, create/reuse network,
@@ -91,6 +99,8 @@ enum Commands {
     /// One-command client join: auto-create identity in OS data dir, discover host via Iroh
     /// (embedded in Network ID), request join, wait for approval, and bring up TUN
     Join {
+        #[command(flatten)]
+        exit: ExitArgs,
         /// Shareable Network ID (`mesh1-...`) printed by `mesh host`
         network_id: String,
         /// Optional manual fallback bootstrap address (`<host-ip>:19444`) if Iroh is unavailable
@@ -359,6 +369,8 @@ enum RouteCmd {
 enum DaemonCmd {
     /// Run full M1/M2 dynamic daemon backed by controller HTTPS & cached state
     Run {
+        #[command(flatten)]
+        exit: ExitArgs,
         #[arg(long)]
         no_relay: bool,
         #[arg(long)]
@@ -491,6 +503,8 @@ async fn main() -> Result<()> {
             let local_control_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), control_port);
             let mut st = NodeNetworkState::load(&state_path).unwrap_or(NodeNetworkState {
                 local_path_overrides: Default::default(),
+                exit_node: None,
+                exit_bypass: Default::default(),
                 network_id: net_id.encode(),
                 control_addr: local_control_addr,
                 control_alternatives: Vec::new(),
@@ -526,6 +540,7 @@ async fn main() -> Result<()> {
             println!("============================================================");
 
             run_dynamic_daemon(DynamicDaemonArgs {
+                exit: Default::default(),
                 identity_path: id_path,
                 state_path,
                 tun_name,
@@ -540,7 +555,9 @@ async fn main() -> Result<()> {
             })
             .await?;
         }
+        Commands::Exit { admin, action } => exit::run(admin, action).await?,
         Commands::Join {
+            exit,
             network_id,
             bootstrap,
             nickname,
@@ -569,6 +586,7 @@ async fn main() -> Result<()> {
             .await?;
 
             if no_wait {
+                exit.apply(&state_path)?;
                 return Ok(());
             }
 
@@ -604,6 +622,7 @@ async fn main() -> Result<()> {
             }
 
             run_dynamic_daemon(DynamicDaemonArgs {
+                exit,
                 identity_path: id_path,
                 state_path,
                 tun_name,
@@ -941,6 +960,7 @@ async fn main() -> Result<()> {
         }
         Commands::Daemon { mode } => match mode {
             DaemonCmd::Run {
+                exit,
                 no_relay,
                 identity,
                 state,
@@ -954,6 +974,7 @@ async fn main() -> Result<()> {
                 skip_conflict_check,
             } => {
                 run_dynamic_daemon(DynamicDaemonArgs {
+                    exit,
                     allow_relay: !no_relay,
                     identity_path: identity.unwrap_or_else(default_identity_path),
                     state_path: state.unwrap_or_else(default_state_path),

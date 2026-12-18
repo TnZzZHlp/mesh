@@ -166,17 +166,20 @@ impl Forwarder {
                 return Ok(());
             }
             let direct = sessions.read().await.get(&src).cloned();
-            let hops = if direct.and_then(|s| s.selected_path_diagnostic()).is_some() {
-                vec![frame.src_vip]
-            } else {
-                self.topology
-                    .read()
-                    .await
-                    .routes()
-                    .get(&src)
-                    .context("no return route")?
-                    .hops_vip
-                    .clone()
+            let hops = {
+                let router = self.topology.read().await;
+                let route = router.routes().get(&src);
+                ensure!(
+                    route.is_none_or(|r| r.available),
+                    "unreachable: manual return path unavailable"
+                );
+                if route.is_none_or(|r| r.mode != mesh_dataplane::RouteMode::Manual)
+                    && direct.and_then(|s| s.selected_path_diagnostic()).is_some()
+                {
+                    vec![frame.src_vip]
+                } else {
+                    route.context("no return route")?.hops_vip.clone()
+                }
             };
             frame = PingFrame {
                 is_reply: true,

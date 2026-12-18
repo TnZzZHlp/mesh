@@ -57,10 +57,24 @@ impl NetworkInterfaceProvider for InjectedInterfaces {
 }
 
 pub trait RouteReconciler: Send + Sync {
+    fn reconcile_exit(
+        &self,
+        _tun: Option<&MeshTun>,
+        _active: bool,
+        _nets: &[Ipv4Net],
+    ) -> Result<()> {
+        Ok(())
+    }
     fn reconcile(&self, tun: Option<&MeshTun>, desired: &BTreeSet<Ipv4Net>) -> Result<()>;
 }
 pub struct SystemRoutes;
 impl RouteReconciler for SystemRoutes {
+    fn reconcile_exit(&self, tun: Option<&MeshTun>, active: bool, nets: &[Ipv4Net]) -> Result<()> {
+        if let Some(t) = tun {
+            t.reconcile_exit_routes(active, nets)?
+        }
+        Ok(())
+    }
     fn reconcile(&self, tun: Option<&MeshTun>, desired: &BTreeSet<Ipv4Net>) -> Result<()> {
         if let Some(tun) = tun {
             tun.reconcile_subnet_routes(desired)?;
@@ -146,7 +160,14 @@ mod tests {
 
     #[test]
     fn ignores_virtual_proxy_and_container_interfaces() {
-        for name in ["mesh0", "ztvwh2cuft", "veth1234", "docker0", "podman0", "dae0"] {
+        for name in [
+            "mesh0",
+            "ztvwh2cuft",
+            "veth1234",
+            "docker0",
+            "podman0",
+            "dae0",
+        ] {
             assert!(is_ignored_interface(name, "mesh0"), "should ignore {name}");
         }
         for name in ["eth0", "ens18", "enp3s0", "wlan0", "pppoe-wan"] {

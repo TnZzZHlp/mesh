@@ -44,6 +44,8 @@ class InputsTest {
         val apps = listOf(InstalledApp("Browser", selfPackage), other)
         assertEquals(listOf(other), filterApps(apps, "BROW"))
         assertEquals(listOf(other), filterApps(apps, ".web"))
+        val system = InstalledApp("System browser", "system.web", system = true)
+        assertEquals(listOf(other), filterApps(apps + system, "browser", hideSystem = true))
         val p = Profile("a", "name", "phone", id, splitTunnelMode = SplitTunnelMode.INCLUDE,
             splitTunnelPackages = setOf(selfPackage, other.pkg))
         assertEquals(setOf(other.pkg), p.checked().splitTunnelPackages)

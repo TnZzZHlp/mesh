@@ -61,6 +61,7 @@ pub struct PathStats {
     pub(crate) has_rtt_sample: bool,
     pub probe_ok_count: u32,
     pub topo_rtt_us: f64,
+    pub topo_jitter_us: f64,
     pub topo_loss_rate: f64,
     pub bandwidth_measured: bool,
     pub bandwidth_measured_at: Option<Instant>,
@@ -114,6 +115,7 @@ impl PathStats {
             has_rtt_sample: false,
             probe_ok_count: 0,
             topo_rtt_us: 0.,
+            topo_jitter_us: 0.,
             topo_loss_rate: 0.,
             bandwidth_measured: false,
             bandwidth_measured_at: None,
@@ -270,6 +272,7 @@ impl PathStats {
             self.srtt_us = sample_us;
             self.min_rtt_us = sample_us;
             self.rtt_var_us = sample_us * 0.25;
+            self.topo_jitter_us = self.rtt_var_us;
             if self.state == PathState::Probing {
                 self.state = PathState::Healthy;
             }
@@ -280,6 +283,7 @@ impl PathStats {
             }
             let err = (sample_us - self.srtt_us).abs();
             self.rtt_var_us = 0.75 * self.rtt_var_us + 0.25 * err;
+            self.topo_jitter_us = 0.95 * self.topo_jitter_us + 0.05 * self.rtt_var_us;
             self.srtt_us = 0.875 * self.srtt_us + 0.125 * sample_us;
         }
     }
@@ -314,7 +318,7 @@ impl PathStats {
             && now.saturating_duration_since(self.last_rx_at) >= Duration::from_secs(30)
         {
             self.mark_down_at(now);
-        } else if self.state == PathState::Healthy {
+        } else if self.consecutive_probe_failures >= 2 && self.state == PathState::Healthy {
             self.state = PathState::Degraded;
         }
     }
@@ -618,6 +622,10 @@ fn probe_failures_require_sustained_silence_before_down() {
         now,
     );
     path.record_probe_rtt(Duration::from_millis(80), now);
+    path.record_probe_failure_at(now + Duration::from_secs(2));
+    assert_eq!(path.state, PathState::Healthy);
+    path.record_probe_failure_at(now + Duration::from_secs(3));
+    assert_eq!(path.state, PathState::Degraded);
     for second in 4..=20 {
         path.record_probe_failure_at(now + Duration::from_secs(second));
     }
@@ -651,6 +659,7 @@ fn topology_smoothing_and_measurement_require_real_samples() {
     assert!(!p.bandwidth_measured);
     p.record_probe_rtt(Duration::from_millis(120), now);
     assert_eq!(p.topo_rtt_us, 30000.);
+    assert_eq!(p.topo_jitter_us, 6187.5);
     p.apply_delivery_report(100000, 10000, 90, 10, now);
     assert!((p.topo_loss_rate - 0.01).abs() < 1e-6);
     assert!(p.bandwidth_measured);

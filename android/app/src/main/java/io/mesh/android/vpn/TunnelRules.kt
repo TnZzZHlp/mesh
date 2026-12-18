@@ -32,6 +32,24 @@ fun routes(overlay: String, subnets: List<String>, dns: String?, exitNode: Boole
     }
 }
 
+data class VpnRoutePlan(val addRoutes: Set<Route>, val excludeRoutes: Set<Route>)
+
+fun buildRoutePlan(
+    overlay: String, subnets: List<String>, dns: String?, exitActive: Boolean,
+    bypass: List<String>, supportsExcludeRoute: Boolean = android.os.Build.VERSION.SDK_INT >= 33
+): VpnRoutePlan {
+    if (!exitActive) return VpnRoutePlan(routes(overlay, subnets, dns), emptySet())
+    val plan = uniffi.mesh_android_ffi.computeAndroidExitRoutes(
+        overlay, subnets, dnsServers("", false, true), false, bypass, supportsExcludeRoute
+    )
+    fun parse(values: List<String>) = values.mapTo(linkedSetOf()) {
+        Route(it.substringBefore('/'), it.substringAfter('/').toInt())
+    }
+    return VpnRoutePlan(parse(plan.addRoutes), parse(plan.excludeRoutes))
+}
+
+fun needsTunRebuild(old: VpnRoutePlan, next: VpnRoutePlan) = old != next
+
 fun dnsServers(dnsIp: String, dnsEnabled: Boolean, exitNode: Boolean): List<String> = when {
     dnsEnabled -> listOf(dnsIp)
     exitNode -> listOf("1.1.1.1", "8.8.8.8")

@@ -61,7 +61,16 @@ impl Dialer {
                     sleep(Duration::from_millis(200)).await;
                 }
                 let result = timeout(Duration::from_secs(4), async {
-                    let tcp = TcpStream::connect(addr).await?;
+                    let sock = socket2::Socket::new(
+                        socket2::Domain::for_address(addr),
+                        socket2::Type::STREAM,
+                        Some(socket2::Protocol::TCP),
+                    )?;
+                    apply_linux_fwmark(&sock)?;
+                    sock.set_nonblocking(true)?;
+                    let tcp = tokio::net::TcpSocket::from_std_stream(sock.into())
+                        .connect(addr)
+                        .await?;
                     let _ = tcp.set_nodelay(true);
                     let name = ServerName::try_from("control.mesh.local").unwrap();
                     connector.connect(name, tcp).await
@@ -114,4 +123,13 @@ impl Dialer {
         }
         self.race(connector, updated).await
     }
+}
+fn apply_linux_fwmark(_sock: &socket2::Socket) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = _sock.set_mark(0x5203)
+        && e.raw_os_error() != Some(1)
+    {
+        return Err(e);
+    }
+    Ok(())
 }

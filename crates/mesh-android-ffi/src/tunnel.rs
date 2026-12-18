@@ -27,8 +27,82 @@ pub struct AndroidConfig {
     pub upstreams: Vec<String>,
     pub excluded_cidrs: Vec<String>,
     pub exit_node_id: Option<String>,
+    pub exit_bypass_cidrs: Vec<String>,
 }
 
+#[derive(uniffi::Record)]
+pub struct ParsedBypassList {
+    pub cidrs: Vec<String>,
+    pub ipv4_count: u32,
+    pub ipv6_skipped: u32,
+    pub invalid_count: u32,
+}
+#[derive(uniffi::Record)]
+pub struct AndroidVpnRoutePlan {
+    pub add_routes: Vec<String>,
+    pub exclude_routes: Vec<String>,
+    pub effective_bypass_count: u32,
+}
+fn strings(n: &[Ipv4Net]) -> Vec<String> {
+    n.iter().map(ToString::to_string).collect()
+}
+fn strict(v: &[String]) -> Result<Vec<Ipv4Net>> {
+    let r = mesh_tun::parse_bypass_text(&v.join("\n"));
+    ensure!(
+        r.invalid_lines.is_empty() && r.ipv6_skipped == 0,
+        "请输入有效的 IPv4 地址或 CIDR"
+    );
+    Ok(r.ipv4_nets)
+}
+#[uniffi::export]
+pub fn parse_bypass_list_text(text: String) -> ParsedBypassList {
+    let r = mesh_tun::parse_bypass_text(&text);
+    ParsedBypassList {
+        cidrs: strings(&r.ipv4_nets),
+        ipv4_count: r.ipv4_nets.len() as _,
+        ipv6_skipped: r.ipv6_skipped as _,
+        invalid_count: r.invalid_lines.len() as _,
+    }
+}
+#[uniffi::export]
+pub fn normalize_bypass_cidrs(values: Vec<String>) -> Result<Vec<String>, MeshError> {
+    Ok(strings(&strict(&values)?))
+}
+#[uniffi::export]
+pub fn private_bypass_cidrs() -> Vec<String> {
+    mesh_tun::PRIVATE_BYPASS_CIDRS.map(String::from).to_vec()
+}
+const MAX_LEGACY_VPN_ROUTES: usize = 6000;
+#[uniffi::export]
+pub fn compute_android_exit_routes(
+    overlay_cidr: String,
+    mut approved_subnets: Vec<String>,
+    dns_ips: Vec<String>,
+    bypass_private: bool,
+    raw_bypass_cidrs: Vec<String>,
+    supports_exclude_route: bool,
+) -> Result<AndroidVpnRoutePlan, MeshError> {
+    approved_subnets.push(overlay_cidr);
+    approved_subnets.extend(dns_ips);
+    let protected = strict(&approved_subnets)?;
+    let nets =
+        mesh_tun::compute_effective_bypass(&strict(&raw_bypass_cidrs)?, bypass_private, &protected);
+    let count = nets.len() as u32;
+    let (add_routes, exclude_routes) = if supports_exclude_route {
+        (vec!["0.0.0.0/0".into()], strings(&nets))
+    } else {
+        let add = mesh_tun::compute_exit_complement(&nets, &protected);
+        if add.len() > MAX_LEGACY_VPN_ROUTES {
+            return Err(anyhow::anyhow!("Android 12 及以下不支持原生排除路由，当前规则补集路由数超限，请精简规则或升级至 Android 13+").into());
+        }
+        (strings(&add), vec![])
+    };
+    Ok(AndroidVpnRoutePlan {
+        add_routes,
+        exclude_routes,
+        effective_bypass_count: count,
+    })
+}
 fn parse_exit_node(value: Option<&str>) -> Result<Option<NodeId>> {
     let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -81,6 +155,8 @@ impl AndroidConfig {
             per_flow_fallback: false,
             skip_conflict_check: true,
             exit_node,
+            exit_bypass: Default::default(),
+            exit_bypass_cidrs: strict(&self.exit_bypass_cidrs)?,
         })
     }
 }
@@ -286,7 +362,11 @@ impl MeshAndroidHandle {
     pub fn set_dns_config(&self, enabled: bool, upstreams: Vec<String>) -> Result<(), MeshError> {
         self.active()?;
         let _guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if enabled && runtime()?.block_on(self.node.configured_exit_node()).is_some() {
+        if enabled
+            && runtime()?
+                .block_on(self.node.configured_exit_node())
+                .is_some()
+        {
             return Err(anyhow::anyhow!(
                 "开启全局出口节点时不能同时启用本地 DNS，避免上游 DNS 绕过出口节点"
             )
@@ -295,6 +375,11 @@ impl MeshAndroidHandle {
         Ok(self.dns.configure(enabled, upstreams)?)
     }
 
+    pub fn set_exit_bypass_cidrs(&self, cidrs: Vec<String>) -> Result<(), MeshError> {
+        self.active()?;
+        let _guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(runtime()?.block_on(self.node.set_exit_bypass_cidrs(strict(&cidrs)?))?)
+    }
     pub fn set_exit_node(&self, node_id: Option<String>) -> Result<(), MeshError> {
         self.active()?;
         let parsed = parse_exit_node(node_id.as_deref())?;
@@ -310,7 +395,11 @@ impl MeshAndroidHandle {
 
     pub fn get_diagnostics(&self) -> Result<String, MeshError> {
         self.active()?;
-        Ok(runtime()?.block_on(self.node.snapshot()).to_string())
+        Ok(runtime()?.block_on(async {
+            let mut snapshot = self.node.snapshot().await;
+            snapshot["topology"] = self.node.topology().await;
+            snapshot.to_string()
+        }))
     }
 
     pub fn shutdown(&self) -> Result<(), MeshError> {

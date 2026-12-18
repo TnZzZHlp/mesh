@@ -98,10 +98,10 @@ fun validateManifest(data: String): String {
     return data
 }
 
-data class InstalledApp(val label: String, val pkg: String)
+data class InstalledApp(val label: String, val pkg: String, val system: Boolean = false)
 
-fun filterApps(apps: List<InstalledApp>, query: String) = apps.filter {
-    it.pkg != selfPackage && (it.label.contains(query, true) || it.pkg.contains(query, true))
+fun filterApps(apps: List<InstalledApp>, query: String, hideSystem: Boolean = false) = apps.filter {
+    (!hideSystem || !it.system) && it.pkg != selfPackage && (it.label.contains(query, true) || it.pkg.contains(query, true))
 }
 
 fun normalizeExitNodeId(input: String?, localNodeId: String = ""): String? {

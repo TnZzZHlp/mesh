@@ -9,7 +9,11 @@ import android.net.VpnService
 import android.os.Handler
 import android.os.HandlerThread
 import io.mesh.android.MainActivity
+import io.mesh.android.R
 import io.mesh.android.storage.AndroidProfiles
+import io.mesh.android.storage.BypassRuleStore
+import io.mesh.android.storage.Profile
+import kotlinx.coroutines.*
 import io.mesh.android.storage.ProfileRepository
 import uniffi.mesh_android_ffi.AndroidConfig
 import uniffi.mesh_android_ffi.AndroidPlatformCallback
@@ -41,7 +45,7 @@ class MeshVpnService : VpnService() {
         MeshTileService.requestSync(applicationContext)
     }
 
-    private fun buildNotification(vpnPaused: Boolean = false, pausedSsid: String? = null): Notification {
+    private fun buildNotification(state: TunnelState? = null): Notification {
         val openApp = PendingIntent.getActivity(
             this,
             0,
@@ -49,23 +53,33 @@ class MeshVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val builder = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_tile_mesh)
             .setContentIntent(openApp)
             .setOngoing(true)
-        if (vpnPaused) {
+        fun action(requestCode: Int, label: String, action: String) {
+            val intent = Intent(this, MeshVpnService::class.java).setAction(action)
+            val pending = PendingIntent.getService(
+                this, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(Notification.Action.Builder(null, label, pending).build())
+        }
+        if (state != null) action(1, "断开", ACTION_STOP)
+        if (state?.vpnPaused == true) {
+            action(2, "临时开启 VPN", ACTION_RESUME_ONCE)
             builder.setContentTitle("Mesh · 后台已连接")
             builder.setContentText(
-                pausedSsid?.let { "受信任 Wi-Fi：$it（VPN 已暂停）" } ?: "受信任 Wi-Fi（VPN 已暂停）"
+                state.pausedSsid?.let { "受信任 Wi-Fi：$it（VPN 已暂停）" } ?: "受信任 Wi-Fi（VPN 已暂停）"
             )
         } else {
             builder.setContentTitle("Mesh VPN")
+            if (state != null) builder.setContentText(notificationSummary(state))
         }
         return builder.build()
     }
 
-    private fun updateNotification(vpnPaused: Boolean, pausedSsid: String?) {
-        getSystemService(NotificationManager::class.java)?.notify(1, buildNotification(vpnPaused, pausedSsid))
-    }
+    private fun notificationSummary(state: TunnelState) = listOfNotNull(
+        state.profile?.name, state.snapshot?.optStringOrNull("local_ip"), state.reachability
+    ).joinToString(" · ")
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_APPLY) {
@@ -166,6 +180,47 @@ class MeshVpnService : VpnService() {
         private var startId: Int
     ) : AndroidPlatformCallback, AutoCloseable {
         private var profile = session.profile
+        private val store = BypassRuleStore(filesDir)
+        private val downloads = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private var retryAfter = 0L
+        private var updating = false
+        private var bypass = emptyList<String>()
+
+        private fun loadRules(p: Profile): List<String> {
+            val privateNets = if (p.bypassPrivateCidrs) uniffi.mesh_android_ffi.privateBypassCidrs() else emptyList()
+            return uniffi.mesh_android_ffi.normalizeBypassCidrs(
+                p.bypassManualCidrs + privateNets + store.loadCachedCidrs(p.bypassRuleSources))
+        }
+
+        private fun refreshRules() {
+            val now = System.currentTimeMillis() / 1000
+            if (updating || now < retryAfter) return
+            val due = profile.bypassRuleSources.filter {
+                it.enabled && it.autoUpdateHours > 0 && now - it.lastUpdatedEpochSec >= it.autoUpdateHours * 3600L
+            }
+            if (due.isEmpty()) return
+            updating = true
+            retryAfter = now + 300
+            downloads.launch {
+                val updates = due.associate { it.id to store.fetchAndCache(it) }
+                enqueue {
+                    updating = false
+                    val repo = AndroidProfiles.get(applicationContext)
+                    synchronized(repo) {
+                        val saved = repo.profile(profile.id)
+                        val sources = saved.bypassRuleSources.map {
+                            updates[it.id]?.copy(enabled = it.enabled) ?: it
+                        }
+                        if (sources != saved.bypassRuleSources) {
+                            repo.update(saved.copy(bypassRuleSources = sources))
+                            applySettings(startId, profile.id, 0L)
+                        }
+                    }
+                }
+            }
+        }
+        private var needsReconnect = false
+        private var lastNotification: String? = null
         private lateinit var config: TunnelConfig
         private lateinit var handle: MeshAndroidHandle
         private var monitor: SystemMonitor? = null
@@ -182,18 +237,18 @@ class MeshVpnService : VpnService() {
             val repository = AndroidProfiles.get(applicationContext)
             trustedSsids = repository.trustedSsids
             currentSsid = readCurrentWifiSsid(applicationContext)
+            bypass = loadRules(profile)
             config = prepareTunnel(AndroidConfig(
                 session.identity.absolutePath, session.network.absolutePath,
                 profile.allowRelay, profile.dnsEnabled, profile.dnsUpstreams, profile.excludedCidrs,
-                profile.exitNodeId
+                profile.exitNodeId, bypass
             ))
             subnets = config.approvedSubnets
             val shouldPause = isTrustedSsid(currentSsid, trustedSsids)
-            val initialFd = if (shouldPause) null else establishFd(profile, config, subnets)
+            val initialFd = if (shouldPause) null else establishFd(profile, config, subnets, bypass)
             handle = startTunnel(initialFd, config, this)
             vpnPaused = shouldPause
             pausedSsid = if (shouldPause) currentSsid else null
-            updateNotification(vpnPaused, pausedSsid)
             session.identityLoaded()
             val system = SystemMonitor(applicationContext, handle, ::enqueue, ::onSsidChanged)
             monitor = system
@@ -223,13 +278,13 @@ class MeshVpnService : VpnService() {
             currentSsid = ssid
             if (overrideSsid != null && ssid != overrideSsid) {
                 overrideSsid = null
+                refresh()
             }
             val shouldPause = isTrustedSsid(currentSsid, trustedSsids, overrideSsid)
             cancelPendingSsidPolicy()
             if (shouldPause == vpnPaused) {
                 if (vpnPaused && pausedSsid != currentSsid) {
                     pausedSsid = currentSsid
-                    updateNotification(true, pausedSsid)
                     refresh()
                 }
                 return
@@ -254,21 +309,18 @@ class MeshVpnService : VpnService() {
                 handle.detachTun()
                 vpnPaused = true
                 pausedSsid = currentSsid
-                updateNotification(true, pausedSsid)
                 refresh()
             } else if (!shouldPause && vpnPaused) {
                 check(prepare(this@MeshVpnService) == null) {
                     "VPN 权限已被其他应用接管，请重新连接并授权"
                 }
-                val newFd = establishFd(profile, config, subnets)
+                val newFd = establishFd(profile, config, subnets, bypass)
                 handle.replaceTunFd(newFd)
                 vpnPaused = false
                 pausedSsid = null
-                updateNotification(false, null)
                 refresh()
             } else if (vpnPaused && pausedSsid != currentSsid) {
                 pausedSsid = currentSsid
-                updateNotification(true, pausedSsid)
                 refresh()
             }
         }
@@ -310,21 +362,27 @@ class MeshVpnService : VpnService() {
             var dnsUpdated = false
             var exitUpdated = false
             var tunEstablished = false
+            var bypassUpdated = false
             try {
                 val next = AndroidProfiles.get(applicationContext).profile(profile.id)
                 val prevExit = !prev.exitNodeId.isNullOrBlank()
                 val nextExit = !next.exitNodeId.isNullOrBlank()
                 val prevDns = config.dnsIp.takeIf { prev.dnsEnabled }
                 val nextDns = config.dnsIp.takeIf { next.dnsEnabled }
+                val nextBypass = loadRules(next)
                 val needsTunRebuild =
-                    routes(config.overlayCidr, subnets, prevDns, prevExit) !=
-                        routes(config.overlayCidr, subnets, nextDns, nextExit) ||
+                    needsTunRebuild(buildRoutePlan(config.overlayCidr, subnets, prevDns, prevExit, bypass),
+                        buildRoutePlan(config.overlayCidr, subnets, nextDns, nextExit, nextBypass)) ||
                     dnsServers(config.dnsIp, prev.dnsEnabled, prevExit) !=
                         dnsServers(config.dnsIp, next.dnsEnabled, nextExit) ||
                     prev.splitTunnelMode != next.splitTunnelMode ||
                     prev.splitTunnelPackages != next.splitTunnelPackages
 
                 // Disable conflicting feature before enabling the new one (DNS vs exit node)
+                if (nextBypass != bypass) {
+                    handle.setExitBypassCidrs(nextBypass)
+                    bypassUpdated = true
+                }
                 if (!prevExit && nextExit) {
                     handle.setDnsConfig(next.dnsEnabled, next.dnsUpstreams)
                     dnsUpdated = true
@@ -342,19 +400,23 @@ class MeshVpnService : VpnService() {
                 }
 
                 if (needsTunRebuild && !vpnPaused) {
-                    val newFd = establishFd(next, config, subnets)
+                    val newFd = establishFd(next, config, subnets, nextBypass)
                     tunEstablished = true
                     handle.replaceTunFd(newFd)
                 }
 
                 // Commit in-memory profile & acknowledge BEFORE non-transactional refresh()
+                bypass = nextBypass
                 profile = next.copy(allowRelay = profile.allowRelay, excludedCidrs = profile.excludedCidrs)
+                needsReconnect = next.allowRelay != profile.allowRelay || next.excludedCidrs != profile.excludedCidrs
                 if (applyId != 0L) TunnelStateHolder.publishApply(ApplyResult(applyId, profile.id, null))
                 runCatching { refresh() }
             } catch (error: Throwable) {
                 val rollbackErrors = mutableListOf<String>()
+                if (bypassUpdated) runCatching { handle.setExitBypassCidrs(bypass) }
+                    .onFailure { rollbackErrors += "直连规则回滚失败: ${it.message}" }
                 if (tunEstablished) {
-                    runCatching { handle.replaceTunFd(establishFd(prev, config, subnets)) }
+                    runCatching { handle.replaceTunFd(establishFd(prev, config, subnets, bypass)) }
                         .onFailure { rollbackErrors += "TUN 恢复失败: ${it.message}" }
                 }
                 if (!prev.exitNodeId.isNullOrBlank()) {
@@ -381,10 +443,18 @@ class MeshVpnService : VpnService() {
             worker.removeCallbacks(tick)
             try {
                 session.checkpoint()
-                publishState(TunnelState(
+                refreshRules()
+                val state = TunnelState(
                     TunnelStatus.RUNNING, profile, handle.getDiagnostics(), subnets,
-                    monitor?.idle == true, vpnPaused, pausedSsid
-                ))
+                    idle = monitor?.idle == true, vpnPaused = vpnPaused, pausedSsid = pausedSsid,
+                    overrideSsid = overrideSsid, needsReconnect = needsReconnect
+                )
+                publishState(state)
+                val summary = if (vpnPaused) "paused:$pausedSsid" else notificationSummary(state)
+                if (summary != lastNotification) {
+                    getSystemService(NotificationManager::class.java)?.notify(1, buildNotification(state))
+                    lastNotification = summary
+                }
             } finally {
                 if (current === this) worker.postDelayed(tick, 5000)
             }
@@ -394,10 +464,10 @@ class MeshVpnService : VpnService() {
             if (subnets.toSet() != this.subnets.toSet()) {
                 val exitActive = !profile.exitNodeId.isNullOrBlank()
                 val dns = config.dnsIp.takeIf { profile.dnsEnabled }
-                val oldRoutes = routes(config.overlayCidr, this.subnets, dns, exitActive)
-                val newRoutes = routes(config.overlayCidr, subnets, dns, exitActive)
+                val oldRoutes = buildRoutePlan(config.overlayCidr, this.subnets, dns, exitActive, bypass)
+                val newRoutes = buildRoutePlan(config.overlayCidr, subnets, dns, exitActive, bypass)
                 if (oldRoutes != newRoutes && !vpnPaused) {
-                    handle.replaceTunFd(establishFd(profile, config, subnets))
+                    handle.replaceTunFd(establishFd(profile, config, subnets, bypass))
                 }
                 this.subnets = subnets
                 refresh()
@@ -416,6 +486,7 @@ class MeshVpnService : VpnService() {
         }
 
         override fun close() {
+            downloads.cancel()
             worker.removeCallbacks(tick)
             cancelPendingSsidPolicy()
             session.use {

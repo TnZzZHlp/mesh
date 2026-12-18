@@ -1,7 +1,8 @@
 package io.mesh.android.vpn
 
 import io.mesh.android.storage.Profile
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicLong
@@ -16,15 +17,16 @@ data class TunnelState(
     val idle: Boolean = false,
     val vpnPaused: Boolean = false,
     val pausedSsid: String? = null,
+    val overrideSsid: String? = null,
+    val needsReconnect: Boolean = false,
     val lastError: String? = null
 ) {
-    val snapshot = diagnostics?.let { runCatching { JSONObject(it) }.getOrNull() }
+    val snapshot = diagnostics?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+    val members = snapshot?.members().orEmpty()
+    val reachability = "${members.count { it.online }}/${members.size} 节点可达"
 }
 
 data class ApplyResult(val id: Long, val profileId: String, val error: String? = null)
-
-fun JSONObject.optStringOrNull(key: String): String? =
-    if (isNull(key)) null else optString(key).ifBlank { null }
 
 object TunnelStateHolder {
     private val mutable = MutableStateFlow(TunnelState())

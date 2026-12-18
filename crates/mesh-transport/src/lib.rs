@@ -160,3 +160,12 @@ mod tests {
         assert!(srv_task.await.unwrap().is_err());
     }
 }
+fn apply_linux_fwmark(_sock: &socket2::Socket) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = _sock.set_mark(0x5203)
+        && e.raw_os_error() != Some(1)
+    {
+        return Err(e);
+    }
+    Ok(())
+}

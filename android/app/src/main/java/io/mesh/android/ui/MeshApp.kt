@@ -42,13 +42,24 @@ fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
 
     fun navigate(target: Page, discard: Boolean = false) {
         if (vm.busy || target == page) return
-        if (!discard && page == Page.SETTINGS && target != Page.APP_PICKER && vm.dirty) {
+        val leavingSettings = (page == Page.SETTINGS || page == Page.APP_PICKER) &&
+            target != Page.SETTINGS && target != Page.APP_PICKER
+        if (!discard && leavingSettings && vm.dirty) {
             discardTo = target
             return
         }
         if (page == Page.JOIN) vm.manifest = null
         if (target == Page.SETTINGS && page != Page.APP_PICKER) vm.settings()
         else vm.page = target
+    }
+
+    LaunchedEffect(vm.joinUri, vm.busy) {
+        if (vm.joinUri != null && !vm.busy) {
+            pendingAutoConnect = 0
+            networks = false
+            vm.manifest = null
+            navigate(Page.JOIN)
+        }
     }
 
     val back = { navigate(if (page == Page.APP_PICKER) Page.SETTINGS else Page.HOME) }
@@ -84,9 +95,6 @@ fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
                 },
                 actions = {
                     when (page) {
-                        Page.HOME -> IconButton({ networks = true }, enabled = !state.changing) {
-                            Icon(Icons.Default.ManageAccounts, "管理网络")
-                        }
                         Page.SETTINGS -> TextButton({
                             if (vm.dnsInput.isNotBlank()) vm.message = "请先添加或清空 DNS 输入"
                             else vm.draft?.let { vm.save(it, vm.excluded) }
@@ -126,8 +134,12 @@ fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
     }
     if (networks) ProfileSheet(vm, !state.changing && !vm.busy) { networks = false }
     discardTo?.let { target ->
-        AlertDialog(onDismissRequest = { discardTo = null }, title = { Text("放弃未保存的修改？") },
-            dismissButton = { TextButton({ discardTo = null }) { Text("继续编辑") } },
+        val cancel = {
+            if (target == Page.JOIN) vm.joinUri = null
+            discardTo = null
+        }
+        AlertDialog(onDismissRequest = cancel, title = { Text("放弃未保存的修改？") },
+            dismissButton = { TextButton(cancel) { Text("继续编辑") } },
             confirmButton = { TextButton({ discardTo = null; navigate(target, true) }) { Text("放弃修改") } })
     }
     Feedback(vm)

@@ -1,6 +1,7 @@
 package io.mesh.android.ui
 
 import android.app.Application
+import android.content.pm.ApplicationInfo
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.runtime.*
@@ -29,6 +30,7 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     var error by mutableStateOf<String?>(null)
     var busy by mutableStateOf(false)
         private set
+    var joinUri by mutableStateOf<String?>(null)
     var manifest by mutableStateOf<String?>(null)
     var draft by mutableStateOf<Profile?>(null)
     var apps by mutableStateOf(emptyList<InstalledApp>())
@@ -74,6 +76,12 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     fun disconnect() = work { stop() }
     fun select(id: String) = work { Profiles(repo, ::stop).select(id) }
     fun delete(id: String) = work { Profiles(repo, ::stop).delete(id) }
+
+    fun repauseTrusted() {
+        if (tunnel.value.overrideSsid == null) return
+        runCatching { app.startService(command(MeshVpnService.ACTION_SYNC_TRUSTED_SSIDS)) }
+            .onFailure { error = it.message ?: it.javaClass.simpleName }
+    }
 
     fun resumeVpnOnce() {
         if (tunnel.value.status != TunnelStatus.RUNNING || !tunnel.value.vpnPaused) return
@@ -173,7 +181,10 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
                 apps = withContext(Dispatchers.IO) {
                     val pm = app.packageManager
                     pm.getInstalledApplications(0).filter { it.enabled && it.packageName != selfPackage }
-                        .map { InstalledApp(it.loadLabel(pm).toString(), it.packageName) }.sortedBy { it.label }
+                        .map {
+                            InstalledApp(it.loadLabel(pm).toString(), it.packageName,
+                                it.flags and ApplicationInfo.FLAG_SYSTEM != 0)
+                        }.sortedBy { it.label }
                 }
                 appsLoaded = true
             } catch (e: CancellationException) {
@@ -238,6 +249,35 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         val cidrs = excluded.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
         val next = profile.checked().copy(excludedCidrs = normalizeExcludedCidrs(cidrs))
         persistAndApply(next)
+    }
+
+    fun refreshBypass(profile: Profile, id: String?) {
+        var updates = emptyMap<String, BypassRuleSource>()
+        work(done = {
+            draft?.takeIf { it.id == profile.id }?.let { current ->
+                draft = current.copy(bypassRuleSources = current.bypassRuleSources.map {
+                    updates[it.id]?.copy(enabled = it.enabled) ?: it
+                })
+            }
+        }) {
+            val store = BypassRuleStore(app.filesDir)
+            updates = profile.bypassRuleSources.filter { if (id == null) it.enabled else it.id == id }
+                .associate { it.id to store.fetchAndCache(it) }
+            val saved = repo.profile(profile.id)
+            val sources = saved.bypassRuleSources.map { updates[it.id]?.copy(enabled = it.enabled) ?: it }
+            if (sources != saved.bypassRuleSources) persistAndApply(saved.copy(bypassRuleSources = sources))
+        }
+    }
+
+    fun saveBypass(profile: Profile, manual: String, close: () -> Unit) {
+        var next = profile
+        work(done = { draft = next; message = "直连规则已保存"; close() }) {
+            val cidrs = uniffi.mesh_android_ffi.normalizeBypassCidrs(listOf(manual))
+            next = profile.copy(bypassManualCidrs = cidrs)
+            persistAndApply(repo.profile(profile.id).copy(bypassManualCidrs = cidrs,
+                bypassPrivateCidrs = profile.bypassPrivateCidrs, bypassRuleSources = profile.bypassRuleSources))
+            BypassRuleStore(app.filesDir).pruneUnused(repo.list().flatMap { it.bypassRuleSources }.map { it.id }.toSet())
+        }
     }
 
     fun setExitNode(profileId: String, nodeId: String?) {

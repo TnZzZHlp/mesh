@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.graphics.Color
 import io.mesh.android.storage.Profile
+import io.mesh.android.vpn.Member
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -23,7 +24,7 @@ fun ExitSheet(profile: Profile, online: List<Member>, close: () -> Unit, choose:
         LazyColumn(Modifier.imePadding(), contentPadding = PaddingValues(16.dp)) {
             item {
                 Text("全局出口节点", style = MaterialTheme.typography.titleLarge)
-                Text("转发公网 IPv4，不可达时阻断。启用后将关闭本地 DNS。", Modifier.padding(vertical = 12.dp))
+                Text("转发公网 IPv4，不可达时阻断。开启后使用公共 DNS（1.1.1.1 / 8.8.8.8），暂停 .mesh 本地域名解析。", Modifier.padding(vertical = 12.dp))
                 ListItem(headlineContent = { Text("关闭") }, modifier = Modifier.clickable { choose(null) },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     leadingContent = { RadioButton(profile.exitNodeId == null, null) })
@@ -31,7 +32,7 @@ fun ExitSheet(profile: Profile, online: List<Member>, close: () -> Unit, choose:
             items(online, key = { it.id }) { peer ->
                 ListItem(headlineContent = { Text(peer.name) }, modifier = Modifier.clickable { choose(peer.id) },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    supportingContent = { Text("${peer.ip} · ${if (peer.online) "在线" else "离线"}", style = Numeric) },
+                    supportingContent = { Text("${peer.ip} · ${peer.connection}", style = Numeric) },
                     leadingContent = { RadioButton(profile.exitNodeId == peer.id, null) })
             }
             item {

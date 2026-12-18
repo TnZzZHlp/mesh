@@ -3,6 +3,8 @@ package io.mesh.android
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.viewModels
+import io.mesh.android.ui.MeshViewModel
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
@@ -16,22 +18,29 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_AUTO_CONNECT = "io.mesh.android.AUTO_CONNECT"
     }
 
+    private val vm by viewModels<MeshViewModel>()
     private var autoConnectTrigger by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleAutoConnect(intent)
+        handleIntent(intent)
         enableEdgeToEdge()
-        setContent { MeshTheme { MeshApp(autoConnectTrigger = autoConnectTrigger) } }
+        setContent { MeshTheme { MeshApp(vm, autoConnectTrigger = autoConnectTrigger) } }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleAutoConnect(intent)
+        handleIntent(intent)
     }
 
-    private fun handleAutoConnect(intent: Intent?) {
+    private fun handleIntent(intent: Intent?) {
+        val uri = intent?.data
+        if (intent?.action == Intent.ACTION_VIEW && uri?.scheme == "mesh" && uri.host == "join") {
+            vm.joinUri = uri.toString()
+            intent.data = null
+            return
+        }
         if (intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, false) == true) {
             intent.removeExtra(EXTRA_AUTO_CONNECT)
             autoConnectTrigger++

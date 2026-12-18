@@ -40,6 +40,7 @@ pub async fn join_network(
 }
 
 pub struct DynamicDaemonArgs {
+    pub exit: crate::ExitArgs,
     pub allow_relay: bool,
     pub identity_path: PathBuf,
     pub state_path: PathBuf,
@@ -54,6 +55,7 @@ pub struct DynamicDaemonArgs {
 }
 
 pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
+    let state = args.exit.apply(&args.state_path)?;
     let admin_state = start_node(
         NodeConfig {
             allow_relay: args.allow_relay,
@@ -70,12 +72,16 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
             exclude_cidr: args.paths.exclude_cidr,
             per_flow_fallback: args.per_flow_fallback,
             skip_conflict_check: args.skip_conflict_check,
-            exit_node: None,
+            exit_node: state.exit_node,
+            exit_bypass: state.exit_bypass,
+            exit_bypass_cidrs: vec![],
         },
         NodePlatform::default(),
     )
     .await?;
     let admin_app = Router::new()
+        .route("/admin/exit", get(admin_exit).post(set_exit))
+        .route("/admin/exit/bypass-refresh", post(refresh_exit))
         .route("/admin/peers", get(admin_peers))
         .route("/admin/ping", post(admin_ping))
         .route("/admin/topology", get(admin_topology))
@@ -106,6 +112,45 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
     }
 }
 
+type AdminError = (axum::http::StatusCode, String);
+fn bad(e: impl std::fmt::Display) -> AdminError {
+    (axum::http::StatusCode::BAD_REQUEST, e.to_string())
+}
+async fn admin_exit(State(st): State<NodeRuntimeHandle>) -> Json<serde_json::Value> {
+    let mut v = st.snapshot().await;
+    if let Some(obj) = v.as_object_mut() {
+        obj.retain(|key, _| key.starts_with("exit_") || key.ends_with("_exit_node"))
+    }
+    Json(v)
+}
+async fn set_exit(
+    State(st): State<NodeRuntimeHandle>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let mut updated = false;
+    if let Some(v) = body.get("exit_bypass") {
+        st.set_exit_bypass_config(serde_json::from_value(v.clone()).map_err(bad)?)
+            .await
+            .map_err(bad)?;
+        updated = true;
+    }
+    if let Some(v) = body.get("exit_node") {
+        let id: Option<String> = serde_json::from_value(v.clone()).map_err(bad)?;
+        st.set_exit_node(id.map(|s| s.parse()).transpose().map_err(bad)?)
+            .await
+            .map_err(bad)?;
+        updated = true;
+    }
+    if !updated {
+        return Err(bad("missing exit_node or exit_bypass"));
+    }
+    Ok(admin_exit(State(st)).await)
+}
+async fn refresh_exit(
+    State(st): State<NodeRuntimeHandle>,
+) -> Result<Json<Vec<mesh_node::BypassSourceStatus>>, AdminError> {
+    st.refresh_exit_bypass_urls().await.map(Json).map_err(bad)
+}
 async fn admin_ping(
     State(st): State<NodeRuntimeHandle>,
     Json(req): Json<PingRequest>,

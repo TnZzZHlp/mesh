@@ -25,10 +25,13 @@ fun AppPicker(vm: MeshViewModel) {
     val profile = vm.draft ?: return
     val selected = profile.splitTunnelPackages
     var query by rememberSaveable { mutableStateOf("") }
+    var hideSystem by rememberSaveable { mutableStateOf(false) }
     val available = remember(vm.apps) { vm.apps.associateBy { it.pkg } }
-    val groups = remember(available, selected, query) {
+    val groups = remember(available, selected, query, hideSystem) {
         val missing = (selected - available.keys).map { InstalledApp("不可用", it) }
-        filterApps(missing + vm.apps, query.trim()).partition { it.pkg in selected }
+        val filtered = filterApps(missing + vm.apps, query.trim(), false)
+        val (picked, others) = filtered.partition { it.pkg in selected }
+        picked to if (hideSystem) others.filterNot { it.system } else others
     }
     Column {
         OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(16.dp),
@@ -37,6 +40,12 @@ fun AppPicker(vm: MeshViewModel) {
             trailingIcon = {
                 if (query.isNotEmpty()) IconButton({ query = "" }) { Icon(Icons.Default.Clear, "清除") }
             })
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            FilterChip(hideSystem, { hideSystem = !hideSystem }, label = { Text("隐藏系统应用") })
+            TextButton({ vm.draft = profile.copy(splitTunnelPackages = emptySet()) }, enabled = selected.isNotEmpty()) {
+                Text("清空已选")
+            }
+        }
         if (vm.loadingApps) LinearProgressIndicator(Modifier.fillMaxWidth())
         else LazyColumn {
             if (groups.first.isEmpty() && groups.second.isEmpty()) item { Text("没有匹配的应用", Modifier.padding(16.dp)) }

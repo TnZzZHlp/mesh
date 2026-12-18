@@ -127,6 +127,11 @@ fun Home(
     }
     val color by animateColorAsState(background, label = "连接状态")
     PageColumn {
+        if (data?.optStringOrNull("policy_expired") == "true") {
+            Section(color = colors.errorContainer, ink = colors.onErrorContainer) {
+                Text("策略已过期，流量可能受限", style = MaterialTheme.typography.titleMedium)
+            }
+        }
         Section(color = color, ink = ink) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Tag(label, ink.copy(alpha = .1f), ink)
@@ -144,12 +149,34 @@ fun Home(
                 )
             }
             BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-                val ip = data?.optStringOrNull("local_ip") ?: "—"
-                val size = (maxWidth.value / (ip.length * .64f)).coerceIn(18f, 32f)
-                Text(ip, style = Numeric.copy(fontSize = size.sp, lineHeight = (size * 1.25f).sp))
+                val ip = data?.optStringOrNull("local_ip") ?: ""
+                val size = ((maxWidth.value - 26) / (ip.length.coerceAtLeast(1) * .64f)).coerceIn(18f, 32f)
+                CopyIp(vm, ip, Numeric.copy(fontSize = size.sp, lineHeight = (size * 1.25f).sp))
+            }
+            if (connected) {
+                Text(state.reachability)
+                val rules = buildList {
+                    if (!paused && state.profile?.dnsEnabled == true) add("本地 DNS")
+                    if (!paused && !state.profile?.splitTunnelPackages.isNullOrEmpty()) add("分应用分流")
+                    if (!paused && data?.optStringOrNull("exit_status") == "active") add("全局出口")
+                }
+                if (rules.isNotEmpty()) Tag(rules.joinToString(" · "), ink.copy(alpha = .1f), ink)
+            } else if (active.requestId.isNotBlank()) {
+                OutlinedButton(copyAction(vm, "审批信息", active.approvalInfo())) { Text("复制审批信息") }
             }
             if (failed) state.lastError?.let { Text(it) }
             Connect(vm, state, autoConnectTrigger, onAutoConnectHandled)
+        }
+        if (connected && state.needsReconnect) {
+            Section("配置已保存，重连后生效") {
+                FilledTonalButton({ vm.connect() }, enabled = !vm.busy && !state.changing) { Text("立即重连") }
+            }
+        }
+        if (connected && state.overrideSsid != null) {
+            Section("已临时开启 VPN · ${state.overrideSsid}") {
+                Text("正在临时覆盖受信任 Wi-Fi，离开后自动恢复暂停规则。")
+                OutlinedButton({ vm.repauseTrusted() }, enabled = !vm.busy && !state.changing) { Text("恢复暂停") }
+            }
         }
         if (vm.trustedSsids.isNotEmpty() && !readiness.canReadInBackground) {
             Section(color = colors.secondaryContainer, ink = colors.onSecondaryContainer) {

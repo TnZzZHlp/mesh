@@ -94,7 +94,11 @@ class MeshTileService : TileService() {
         var label = "Mesh"
         var subtitle: String? = null
         val tileState = when {
-            activeProfile == null && state.status in listOf(TunnelStatus.STOPPED, TunnelStatus.ERROR) -> {
+            state.status == TunnelStatus.ERROR -> {
+                subtitle = "连接异常"
+                Tile.STATE_INACTIVE
+            }
+            activeProfile == null && state.status == TunnelStatus.STOPPED -> {
                 subtitle = "未配置网络"
                 Tile.STATE_UNAVAILABLE
             }

@@ -7,6 +7,14 @@ import android.content.Intent
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import android.provider.Settings as SystemSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
@@ -23,7 +31,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.mesh.android.R
 import io.mesh.android.storage.*
@@ -42,7 +49,7 @@ private fun SettingRow(title: String, detail: String? = null, click: () -> Unit)
 }
 
 @Composable
-private fun SwitchRow(title: String, checked: Boolean, hint: String? = null, change: (Boolean) -> Unit) {
+internal fun SwitchRow(title: String, checked: Boolean, hint: String? = null, change: (Boolean) -> Unit) {
     ListItem(
         modifier = Modifier.toggleable(checked, role = Role.Switch, onValueChange = change),
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
@@ -56,8 +63,18 @@ private fun SwitchRow(title: String, checked: Boolean, hint: String? = null, cha
 fun Settings(vm: MeshViewModel, state: TunnelState) {
     val profile = vm.draft
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var exempt by remember { mutableStateOf(false) }
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            exempt = context.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(context.packageName) == true
+        }
+    }
     val members = remember(state, profile?.id) { profile?.let { state.members(it.id) }.orEmpty() }
     var choosing by remember { mutableStateOf(false) }
+    var bypass by remember { mutableStateOf(false) }
+    if (bypass && profile != null) ExitBypassSheet(vm, profile) { bypass = false }
     PageColumn {
         if (profile != null) {
             Section("出口节点与传输") {
@@ -65,6 +82,13 @@ fun Settings(vm: MeshViewModel, state: TunnelState) {
                 SettingRow("全局出口节点", members.find { it.id == exit }?.name ?: exit?.abbreviated() ?: "关闭") {
                     choosing = true
                 }
+                val sources = profile.bypassRuleSources.filter { it.enabled }
+                val summary = listOfNotNull(
+                    "私有段".takeIf { profile.bypassPrivateCidrs },
+                    "${sources.size} 个规则集 (${sources.sumOf { it.entryCount }} 条)".takeIf { sources.isNotEmpty() },
+                    "手动 ${profile.bypassManualCidrs.size} 条".takeIf { profile.bypassManualCidrs.isNotEmpty() }
+                ).joinToString(" + ").ifBlank { "未配置" }
+                SettingRow("出口直连规则（不走全局出口）", summary) { bypass = true }
                 SwitchRow("允许 Relay 中继", profile.allowRelay, "重连生效") {
                     vm.draft = profile.copy(allowRelay = it)
                 }
@@ -113,13 +137,13 @@ fun Settings(vm: MeshViewModel, state: TunnelState) {
                     }
                 }
             }
-            SettingRow("系统电池优化") {
+            SettingRow("系统电池优化", if (exempt) "已豁免" else "未豁免") {
                 runCatching { context.startActivity(Intent(SystemSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                     .onFailure { vm.error = "请在系统设置中手动打开电池优化" }
             }
         }
     }
-    if (choosing && profile != null) ExitSheet(profile, members.sortedByDescending { it.online }, { choosing = false }) { id ->
+    if (choosing && profile != null) ExitSheet(profile, members, { choosing = false }) { id ->
         if (id != null && profile.dnsEnabled) vm.message = "已关闭本地 DNS"
         vm.draft = profile.copy(exitNodeId = id, dnsEnabled = id == null && profile.dnsEnabled)
         choosing = false
@@ -134,14 +158,19 @@ private fun TrustedWifiSettings(vm: MeshViewModel) {
     var readiness by remember { mutableStateOf(checkWifiSsidReadiness(context)) }
     var pendingAddCurrent by remember { mutableStateOf(false) }
 
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                readiness = checkWifiSsidReadiness(context)
+    var currentSsid by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                val (nextReadiness, nextSsid) = withContext(Dispatchers.IO) {
+                    val r = checkWifiSsidReadiness(context)
+                    r to if (r.canReadInForeground) readCurrentWifiSsid(context) else null
+                }
+                readiness = nextReadiness
+                currentSsid = nextSsid
+                delay(2000)
             }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val fineLauncher = rememberLauncherForActivityResult(RequestPermission()) { granted ->
@@ -171,7 +200,20 @@ private fun TrustedWifiSettings(vm: MeshViewModel) {
         else -> null
     }
 
+    val canAdd = input.isNotEmpty() && error == null && !vm.busy
+    fun add() {
+        if (!canAdd) return
+        vm.addTrustedSsid(input)
+        vm.ssidInput = ""
+    }
     Section("受信任 Wi-Fi（全局 · 自动暂停 VPN）") {
+        Text(when {
+            !readiness.hasFineLocation -> "无法读取当前 Wi-Fi：缺少精确定位权限"
+            !readiness.locationServiceEnabled -> "无法读取当前 Wi-Fi：位置信息已关闭"
+            currentSsid == null -> "未连接 Wi-Fi 或系统未提供名称"
+            currentSsid in ssids -> "当前 Wi-Fi：$currentSsid · 受信任"
+            else -> "当前 Wi-Fi：$currentSsid · 未受信任"
+        })
         Text(
             "连接到以下 Wi-Fi 时自动关闭 VPN 隧道并直连局域网，同时保留后台 Mesh 连接；离开后自动恢复。精确区分大小写，即时生效。",
             style = MaterialTheme.typography.bodySmall,
@@ -229,6 +271,8 @@ private fun TrustedWifiSettings(vm: MeshViewModel) {
             }
         }
         OutlinedTextField(
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { add() }),
             value = vm.ssidInput,
             onValueChange = { vm.ssidInput = it },
             modifier = Modifier.fillMaxWidth(),
@@ -239,13 +283,7 @@ private fun TrustedWifiSettings(vm: MeshViewModel) {
             isError = error != null,
             supportingText = { Text(error ?: "精确区分大小写，最多 $MAX_TRUSTED_SSIDS 个") },
             trailingIcon = {
-                IconButton(
-                    onClick = {
-                        vm.addTrustedSsid(input)
-                        vm.ssidInput = ""
-                    },
-                    enabled = input.isNotEmpty() && error == null && !vm.busy
-                ) { Icon(Icons.Default.Add, "添加 Wi-Fi") }
+                IconButton(::add, enabled = canAdd) { Icon(Icons.Default.Add, "添加 Wi-Fi") }
             }
         )
         OutlinedButton(
@@ -289,6 +327,12 @@ private fun DnsSettings(vm: MeshViewModel, profile: Profile) {
         servers.size >= 8 -> "最多 8 个上游"
         else -> null
     }
+    val canAdd = ip.isNotEmpty() && error == null
+    fun add() {
+        if (!canAdd) return
+        vm.draft = profile.copy(dnsUpstreams = servers + ip)
+        vm.dnsInput = ""
+    }
     Section("本地 DNS") {
         SwitchRow("启用本地 DNS (.mesh)", profile.dnsEnabled) { enable ->
             if (enable && profile.exitNodeId != null) vm.message = "已关闭全局出口节点"
@@ -303,13 +347,12 @@ private fun DnsSettings(vm: MeshViewModel, profile: Profile) {
         }
         OutlinedTextField(vm.dnsInput, { vm.dnsInput = it }, Modifier.fillMaxWidth(),
             singleLine = true, shape = MaterialTheme.shapes.small, textStyle = Numeric,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { add() }),
             label = { Text("上游 DNS") }, isError = error != null,
             supportingText = { Text(error ?: "IPv4 或 IPv6，最多 8 个") },
             trailingIcon = {
-                IconButton({
-                    vm.draft = profile.copy(dnsUpstreams = servers + ip)
-                    vm.dnsInput = ""
-                }, enabled = ip.isNotEmpty() && error == null) { Icon(Icons.Default.Add, "添加上游") }
+                IconButton(::add, enabled = canAdd) { Icon(Icons.Default.Add, "添加上游") }
             })
     }
 }

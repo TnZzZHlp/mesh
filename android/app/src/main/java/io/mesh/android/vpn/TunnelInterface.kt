@@ -4,7 +4,7 @@ import android.net.VpnService
 import io.mesh.android.storage.Profile
 import uniffi.mesh_android_ffi.TunnelConfig
 
-internal fun VpnService.establishFd(profile: Profile, config: TunnelConfig, subnets: List<String>): Int {
+internal fun VpnService.establishFd(profile: Profile, config: TunnelConfig, subnets: List<String>, bypass: List<String>): Int {
     val builder = Builder()
         .setSession(profile.name)
         .addAddress(config.virtualIp, config.prefixLen.toInt())
@@ -12,7 +12,13 @@ internal fun VpnService.establishFd(profile: Profile, config: TunnelConfig, subn
     val exitActive = !profile.exitNodeId.isNullOrBlank()
     val dns = config.dnsIp.takeIf { profile.dnsEnabled }
     dnsServers(config.dnsIp, profile.dnsEnabled, exitActive).forEach { builder.addDnsServer(it) }
-    routes(config.overlayCidr, subnets, dns, exitActive).forEach { builder.addRoute(it.address, it.prefix) }
+    val plan = buildRoutePlan(config.overlayCidr, subnets, dns, exitActive, bypass)
+    if (android.os.Build.VERSION.SDK_INT >= 33) {
+        plan.excludeRoutes.forEach {
+            builder.excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName(it.address), it.prefix))
+        }
+    }
+    plan.addRoutes.forEach { builder.addRoute(it.address, it.prefix) }
     when (val rules = appRules(profile.splitTunnelMode, profile.splitTunnelPackages, packageName)) {
         is AppRules.Allowed -> rules.packages.forEach { builder.addAllowedApplication(it) }
         is AppRules.Disallowed -> rules.packages.forEach { builder.addDisallowedApplication(it) }

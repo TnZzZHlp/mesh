@@ -178,6 +178,7 @@ impl QuicTransport {
             SocketAddr::V6(_) => Domain::IPV6,
         };
         let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        crate::apply_linux_fwmark(&sock)?;
         if matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
             let _ = sock.set_only_v6(false);
         }

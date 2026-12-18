@@ -11,6 +11,43 @@ use std::{
     time::Duration,
 };
 
+#[test]
+fn bypass_plans() {
+    assert!(normalize_bypass_cidrs(vec!["::1".into()]).is_err());
+    let plan = |modern, raw| {
+        compute_android_exit_routes(
+            "10.203.0.0/24".into(),
+            vec!["192.168.2.0/24".into()],
+            vec!["8.8.8.8".into()],
+            true,
+            raw,
+            modern,
+        )
+    };
+    for modern in [true, false] {
+        let p = plan(modern, vec!["8.0.0.0/8".into()]).unwrap();
+        let nets = if modern {
+            p.exclude_routes
+        } else {
+            p.add_routes
+        };
+        let s =
+            mesh_tun::Ipv4RangeSet::new(&mesh_tun::parse_bypass_text(&nets.join(",")).ipv4_nets);
+        for ip in [[8, 8, 8, 8], [10, 203, 0, 2], [192, 168, 2, 1]] {
+            assert_ne!(s.contains(ip.into()), modern)
+        }
+        assert_eq!(s.contains([10, 1, 2, 3].into()), modern)
+    }
+    assert!(
+        plan(
+            false,
+            (0..1000)
+                .map(|i| format!("11.{}.{}.1", i / 256, i % 256))
+                .collect()
+        )
+        .is_err()
+    );
+}
 struct Callback(mpsc::Sender<String>);
 impl AndroidPlatformCallback for Callback {
     fn on_routes_changed(&self, subnets: Vec<String>) {
@@ -49,6 +86,7 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
     )?;
     let ip = "10.203.0.11".parse()?;
     let snapshot = NetworkSnapshot {
+        peer_path_overrides: vec![],
         version: 1,
         network_uuid: network.network_uuid,
         root_fingerprint: fp,
@@ -72,6 +110,9 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
     };
     let cert = mesh_transport::NetworkCa::generate("offline")?.issue_member_cert(&member)?;
     let state = mesh_node::NodeNetworkState {
+        local_path_overrides: Default::default(),
+        exit_node: None,
+        exit_bypass: Default::default(),
         network_id: network.encode(),
         control_addr: "127.0.0.1:0".parse()?,
         control_alternatives: Vec::new(),
@@ -102,6 +143,7 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
         allow_relay: false,
         dns_enabled: true,
         upstreams: vec![server.local_addr()?.to_string()],
+        exit_bypass_cidrs: vec![],
         excluded_cidrs: Vec::new(),
         exit_node_id: None,
     })?;
@@ -123,12 +165,15 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
     handle.set_power_mode(true)?;
     handle.notify_network_change()?;
     handle.set_power_mode(false)?;
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&handle.get_diagnostics()?)?["revision"],
-        7
-    );
+    let diagnostics: serde_json::Value = serde_json::from_str(&handle.get_diagnostics()?)?;
+    assert!(diagnostics["topology"].is_array());
+    assert_eq!(diagnostics["revision"], 7);
     assert!(handle.set_exit_node(Some("not-a-node-id".into())).is_err());
-    assert!(handle.set_exit_node(Some(member.node_id().to_hex())).is_err());
+    assert!(
+        handle
+            .set_exit_node(Some(member.node_id().to_hex()))
+            .is_err()
+    );
     let peer_exit = DeviceIdentity::generate().node_id().to_hex();
     // Local DNS is enabled above; exit node must be rejected to prevent DNS bypass
     assert!(handle.set_exit_node(Some(peer_exit.clone())).is_err());
@@ -178,6 +223,7 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
         allow_relay: false,
         dns_enabled: false,
         upstreams: Vec::new(),
+        exit_bypass_cidrs: vec![],
         excluded_cidrs: Vec::new(),
         exit_node_id: None,
     })?;

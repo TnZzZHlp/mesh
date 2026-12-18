@@ -12,6 +12,7 @@ import io.mesh.android.ui.theme.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.ImeAction
 import android.Manifest
+import android.os.Build
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -23,11 +24,31 @@ import androidx.compose.ui.platform.LocalContext
 @Composable
 fun Onboarding(vm: MeshViewModel) {
     var name by rememberSaveable { mutableStateOf("") }
-    var nickname by rememberSaveable { mutableStateOf("") }
+    var nickname by rememberSaveable { mutableStateOf(Build.MODEL.orEmpty()) }
     var input by rememberSaveable { mutableStateOf("") }
     var address by rememberSaveable { mutableStateOf("") }
     var scanning by rememberSaveable { mutableStateOf(false) }
     var denied by rememberSaveable { mutableStateOf(false) }
+    fun fillInvite(value: String) {
+        input = value
+        if (name.isBlank() && value.trim().startsWith("mesh://join?")) name = "Mesh 网络"
+    }
+    LaunchedEffect(vm.joinUri, vm.busy) {
+        if (vm.busy) return@LaunchedEffect
+        vm.joinUri?.let {
+            scanning = false
+            address = ""
+            fillInvite(it)
+            vm.joinUri = null
+        }
+    }
+    val bootstrap = if (vm.manifest == null) address else ""
+    val validation = remember(input, bootstrap, vm.manifest) {
+        runCatching {
+            val invite = parseInvite(input, bootstrap)
+            require(vm.manifest == null || invite.bootstrap == null) { "离线清单与 Bootstrap 只能选择一种" }
+        }.exceptionOrNull()
+    }
     val context = LocalContext.current
     val permission = rememberLauncherForActivityResult(RequestPermission()) {
         scanning = it
@@ -59,6 +80,7 @@ fun Onboarding(vm: MeshViewModel) {
             scanning = false
             runCatching { parseInvite(raw) }
                 .onSuccess {
+                    if (name.isBlank()) name = "Mesh 网络"
                     input = it.id
                     address = it.bootstrap.orEmpty()
                     vm.manifest = null
@@ -76,13 +98,14 @@ fun Onboarding(vm: MeshViewModel) {
         }
     }
     Section("网络与设备") {
-        JoinField("NetworkId 或 mesh://join URI", input, "仅使用可信来源的入网信息") { input = it }
-        if (vm.manifest == null) JoinField("Bootstrap", address, "可选，IP:端口 或 [IPv6]:端口") { address = it }
-        JoinField("设备昵称", nickname) { nickname = it }
-        JoinField("Profile 名称", name, done = true) { name = it }
+        JoinField("NetworkId 或 mesh://join URI", input, "仅使用可信来源的入网信息", change = ::fillInvite)
+        if (vm.manifest == null) JoinField("Bootstrap（选填）", address, "可选，IP:端口 或 [IPv6]:端口") { address = it }
+        JoinField("设备昵称（选填）", nickname) { nickname = it }
+        JoinField("Profile 名称（必填）", name, done = true) { name = it }
+        if (input.isNotBlank() && validation != null) Text(validation.message ?: "入网信息无效", color = MaterialTheme.colorScheme.error)
     }
-    Button({ vm.join(name, nickname, input, if (vm.manifest == null) address else "") },
-        Modifier.fillMaxWidth(), enabled = !vm.busy) { Text("提交入网申请") }
+    Button({ vm.join(name, nickname, input, bootstrap) },
+        Modifier.fillMaxWidth(), enabled = !vm.busy && name.isNotBlank() && validation == null) { Text("提交入网申请") }
 }
 
 @Composable

@@ -11,9 +11,10 @@ import androidx.compose.ui.unit.dp
 import io.mesh.android.ui.theme.LocalMeshStatusColors
 import io.mesh.android.storage.Profile
 
+fun Profile.approvalInfo() = "Profile: $name\nRequest ID: $requestId\nNode ID: $nodeId"
+
 @Composable
 fun Receipt(vm: MeshViewModel, profile: Profile, finish: () -> Unit) {
-    val info = "Profile: ${profile.name}\nRequest ID: ${profile.requestId}\nNode ID: ${profile.nodeId}"
     PageColumn {
         Icon(Icons.Default.CheckCircle, null, Modifier.align(Alignment.CenterHorizontally).size(68.dp),
             tint = LocalMeshStatusColors.current.connected)
@@ -24,7 +25,7 @@ fun Receipt(vm: MeshViewModel, profile: Profile, finish: () -> Unit) {
             IdentifierRow(vm, "Request ID", profile.requestId)
             IdentifierRow(vm, "Node ID", profile.nodeId)
         }
-        FilledTonalButton(copyAction(vm, "审批信息", info), Modifier.fillMaxWidth()) {
+        FilledTonalButton(copyAction(vm, "审批信息", profile.approvalInfo()), Modifier.fillMaxWidth()) {
             Icon(Icons.Default.ContentCopy, null)
             Spacer(Modifier.width(8.dp))
             Text("一键复制审批信息")

@@ -28,8 +28,8 @@ pub(crate) async fn accept(
                 Ok(conn) => {
                     let peer_id = conn.peer_node_id();
                     let remote = conn.remote_addr();
-                    if !filter.allows(remote.ip())
-                        || conn.local_ip().is_some_and(|ip| !filter.allows(ip))
+                    let local_ip = conn.local_ip();
+                    if !filter.allows(remote.ip()) || local_ip.is_some_and(|ip| !filter.allows(ip))
                     {
                         continue;
                     }
@@ -42,7 +42,7 @@ pub(crate) async fn accept(
                                     PathIdentity {
                                         transport: TransportKind::Quic,
                                         family: AddressFamily::from_addr(remote),
-                                        local_addr: None,
+                                        local_addr: local_ip.map(|ip| SocketAddr::new(ip, 0)),
                                         remote_addr: remote,
                                     },
                                 )
@@ -77,7 +77,7 @@ pub(crate) async fn accept(
                                     PathIdentity {
                                         transport: TransportKind::Tcp,
                                         family: AddressFamily::from_addr(remote),
-                                        local_addr: None,
+                                        local_addr: Some(local),
                                         remote_addr: remote,
                                     },
                                 )
@@ -151,7 +151,8 @@ impl Discovery<'_> {
                     CandidateTransport::Tcp => TransportKind::Tcp,
                 };
                 let mut matching_locals = self.filter.sources(local_phys_ips, cand.addr.ip());
-                if matches!(reason, DialReason::NetworkChange)
+                let network_change = matches!(reason, DialReason::NetworkChange);
+                if network_change
                     && matching_locals == [None]
                     && sess
                         .has_active_path_matching(None, cand.addr.ip(), kind)
@@ -165,10 +166,12 @@ impl Discovery<'_> {
                         .collect();
                 }
                 for local_ip in matching_locals {
-                    if sess
-                        .has_active_path_matching(local_ip, cand.addr.ip(), kind)
-                        .await
-                    {
+                    if sess.has_active_path_with_policy(
+                        local_ip,
+                        cand.addr.ip(),
+                        kind,
+                        network_change,
+                    ) {
                         continue;
                     }
                     let addr = cand.addr;
@@ -188,7 +191,12 @@ impl Discovery<'_> {
                     let task = pending.tasks.spawn(async move {
                         if !stagger.is_zero() {
                             tokio::time::sleep(stagger).await;
-                            if s.has_active_path_matching(local_ip, addr.ip(), kind).await {
+                            if s.has_active_path_with_policy(
+                                local_ip,
+                                addr.ip(),
+                                kind,
+                                network_change,
+                            ) {
                                 return;
                             }
                         }
@@ -210,7 +218,7 @@ impl Discovery<'_> {
                                     };
                                     if let Ok(conn) = conn_res {
                                         let _ = s
-                                            .attach_quic_path(
+                                            .attach_quic_path_with_policy(
                                                 conn,
                                                 PathIdentity {
                                                     transport: TransportKind::Quic,
@@ -219,6 +227,7 @@ impl Discovery<'_> {
                                                         .map(|ip| SocketAddr::new(ip, 0)),
                                                     remote_addr: addr,
                                                 },
+                                                network_change,
                                             )
                                             .await;
                                     }
@@ -230,7 +239,7 @@ impl Discovery<'_> {
                                     .await
                                     {
                                         let _ = s
-                                            .attach_tcp_path(
+                                            .attach_tcp_path_with_policy(
                                                 conn,
                                                 PathIdentity {
                                                     transport: TransportKind::Tcp,
@@ -239,6 +248,7 @@ impl Discovery<'_> {
                                                         .map(|ip| SocketAddr::new(ip, 0)),
                                                     remote_addr: addr,
                                                 },
+                                                network_change,
                                             )
                                             .await;
                                     }

@@ -95,6 +95,8 @@ pub struct RoutingTable {
     overlay_cidr: Option<Ipv4Net>,
     subnet_routes: Vec<(Ipv4Net, NodeId)>,
     exit_node: Option<NodeId>,
+    exit_bypass: crate::Ipv4RangeSet,
+    bypass_count: usize,
 }
 
 impl RoutingTable {
@@ -110,6 +112,8 @@ impl RoutingTable {
             overlay_cidr: None,
             subnet_routes: sorted,
             exit_node: None,
+            exit_bypass: Default::default(),
+            bypass_count: 0,
         }
     }
 
@@ -118,6 +122,17 @@ impl RoutingTable {
         self
     }
 
+    pub fn with_exit_bypass(mut self, n: &[Ipv4Net]) -> Self {
+        self.set_exit_bypass(n);
+        self
+    }
+    pub fn set_exit_bypass(&mut self, n: &[Ipv4Net]) {
+        self.exit_bypass = crate::Ipv4RangeSet::new(n);
+        self.bypass_count = n.len();
+    }
+    pub fn exit_bypass_count(&self) -> usize {
+        self.bypass_count
+    }
     pub fn with_exit_node(mut self, exit_node: Option<NodeId>) -> Self {
         self.exit_node = exit_node;
         self
@@ -152,7 +167,7 @@ impl RoutingTable {
                 return Some((*gw, false));
             }
         }
-        if is_exit_routable(dst) {
+        if !self.exit_bypass.contains(dst) && is_exit_routable(dst) {
             return self.exit_node.map(|exit| (exit, true));
         }
         None
@@ -196,7 +211,7 @@ impl RoutingTable {
         if matched_subnet {
             return false;
         }
-        self.exit_node == Some(*peer) && is_exit_routable(src)
+        self.exit_node == Some(*peer) && !self.exit_bypass.contains(src) && is_exit_routable(src)
     }
 }
 

@@ -130,6 +130,8 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
     let cert = mesh_transport::NetworkCa::generate("offline")?.issue_member_cert(&member)?;
     let state = NodeNetworkState {
         local_path_overrides: Default::default(),
+        exit_node: None,
+        exit_bypass: Default::default(),
         network_id: network.encode(),
         control_addr: "127.0.0.1:0".parse()?,
         control_alternatives: Vec::new(),
@@ -167,6 +169,8 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
         per_flow_fallback: false,
         skip_conflict_check: false,
         exit_node: None,
+        exit_bypass: Default::default(),
+        exit_bypass_cidrs: vec![],
     };
     let pair = move || -> anyhow::Result<_> {
         let (device, peer) = UnixDatagram::pair()?;
@@ -240,6 +244,16 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
     assert_eq!(snap["exit_status"], "disabled");
     assert!(handle.set_exit_node(Some(member.node_id())).await.is_err());
     handle.set_exit_node(Some(other.node_id())).await?;
+    handle
+        .set_exit_bypass_config(crate::ExitBypassConfig {
+            manual_cidrs: vec!["9.9.9.9,8.8.8.8".into()],
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(handle.snapshot().await["exit_bypass_count"], 1);
+    let saved = NodeNetworkState::load(&dir.join("network.json"))?;
+    assert_eq!(saved.exit_node, Some(other.node_id()));
+    assert_eq!(saved.exit_bypass.manual_cidrs, ["9.9.9.9,8.8.8.8"]);
     let snap = handle.snapshot().await;
     assert_eq!(snap["exit_node"], other.node_id().to_hex());
     assert_eq!(snap["configured_exit_node"], other.node_id().to_hex());

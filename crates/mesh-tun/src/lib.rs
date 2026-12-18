@@ -1,3 +1,6 @@
+pub mod bypass;
+pub use bypass::*;
+pub use device::{MESH_EXIT_TABLE, MESH_FWMARK};
 pub mod device;
 pub mod error;
 pub mod routes;
@@ -96,8 +99,14 @@ mod tests {
         .with_exit_node(Some(exit));
 
         // Member VIP and approved subnet still take precedence over exit node
-        assert_eq!(rt.lookup_with_kind(Ipv4Addr::new(10, 203, 0, 141)), Some((b, false)));
-        assert_eq!(rt.lookup_with_kind(Ipv4Addr::new(192, 168, 50, 42)), Some((gw, false)));
+        assert_eq!(
+            rt.lookup_with_kind(Ipv4Addr::new(10, 203, 0, 141)),
+            Some((b, false))
+        );
+        assert_eq!(
+            rt.lookup_with_kind(Ipv4Addr::new(192, 168, 50, 42)),
+            Some((gw, false))
+        );
         // Unassigned overlay CIDR addresses (including network/broadcast) are dropped, never leaked or spoofable
         for overlay_unassigned in [
             Ipv4Addr::new(10, 203, 0, 0),
@@ -108,8 +117,14 @@ mod tests {
             assert!(!rt.is_source_authorized(&exit, overlay_unassigned));
         }
         // Public and other unicast IPs fall back to exit node
-        assert_eq!(rt.lookup_with_kind(Ipv4Addr::new(1, 1, 1, 1)), Some((exit, true)));
-        assert_eq!(rt.lookup_with_kind(Ipv4Addr::new(192, 168, 1, 1)), Some((exit, true)));
+        assert_eq!(
+            rt.lookup_with_kind(Ipv4Addr::new(1, 1, 1, 1)),
+            Some((exit, true))
+        );
+        assert_eq!(
+            rt.lookup_with_kind(Ipv4Addr::new(192, 168, 1, 1)),
+            Some((exit, true))
+        );
         // Non-routable local/multicast/broadcast/reserved IPs are never forwarded to exit node
         for blocked in [
             Ipv4Addr::new(0, 1, 2, 3),

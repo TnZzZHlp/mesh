@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+socket2 = { workspace=true, features=["all"] }
 mesh-protocol.workspace = true
 mesh-transport.workspace = true
 chrono.workspace = true

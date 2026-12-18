@@ -409,6 +409,7 @@ pub async fn connect_tcp_peer_from(
             SocketAddr::V6(_) => socket2::Domain::IPV6,
         };
         let sock = Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        crate::apply_linux_fwmark(&sock)?;
         if matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
             let _ = sock.set_only_v6(false);
         }
@@ -420,7 +421,16 @@ pub async fn connect_tcp_peer_from(
         let tokio_sock = tokio::net::TcpSocket::from_std_stream(sock.into());
         tokio_sock.connect(addr).await?
     } else {
-        TcpStream::connect(addr).await?
+        let sock = Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        crate::apply_linux_fwmark(&sock)?;
+        sock.set_nonblocking(true)?;
+        tokio::net::TcpSocket::from_std_stream(sock.into())
+            .connect(addr)
+            .await?
     };
     tune_tcp_stream(&stream);
     let dial = TcpDial {
@@ -531,6 +541,7 @@ impl TcpPeerListener {
             SocketAddr::V6(_) => socket2::Domain::IPV6,
         };
         let sock = Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        crate::apply_linux_fwmark(&sock)?;
         if matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
             let _ = sock.set_only_v6(false);
         }

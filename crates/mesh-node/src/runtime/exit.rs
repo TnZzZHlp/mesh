@@ -1,0 +1,116 @@
+use super::*;
+use crate::{BypassSourceStatus, ExitBypassConfig, RouteReconciler, bypass_rules::Rules};
+#[derive(Clone)]
+pub(crate) struct ExitPolicy {
+    pub routes: Arc<dyn RouteReconciler>,
+    pub rules: Arc<RwLock<Rules>>,
+    pub overlay: Ipv4Net,
+}
+impl ExitPolicy {
+    pub fn apply(
+        &self,
+        tun: Option<&MeshTun>,
+        snap: &NetworkSnapshot,
+        rt: &mut RoutingTable,
+        rules: &Rules,
+    ) -> Result<()> {
+        let active = rt.exit_node().is_some();
+        let mut protected = vec![self.overlay, "1.1.1.1/32".parse()?, "8.8.8.8/32".parse()?];
+        protected.extend(extract_subnet_set(self.overlay, snap));
+        let nets = if active {
+            mesh_tun::compute_effective_bypass(&rules.raw, rules.config.bypass_private, &protected)
+        } else {
+            vec![]
+        };
+        self.routes.reconcile_exit(tun, active, &nets)?;
+        rt.set_exit_bypass(&nets);
+        Ok(())
+    }
+}
+impl NodeRuntimeHandle {
+    pub(super) async fn update_exit(
+        &self,
+        node: Option<Option<NodeId>>,
+        rules: Option<Rules>,
+        persist: bool,
+    ) -> Result<()> {
+        let _guard = self.policy_lock.lock().await;
+        let snap = self.diagnostics.snapshot.read().await;
+        let configured = node.unwrap_or(*self.diagnostics.exit_node.read().await);
+        let mut rt = build_routing_table(
+            self.exit_policy.overlay,
+            &snap,
+            resolve_exit_node(self.diagnostics.local_node_id, configured, &snap),
+        )?;
+        let mut current = self.exit_policy.rules.write().await;
+        let next = rules.as_ref().unwrap_or(&current);
+        let tun = self.tun.borrow().clone();
+        let mut table = self.routing_table.write().await;
+        self.exit_policy
+            .apply(tun.as_deref(), &snap, &mut rt, next)?;
+        if persist {
+            let mut state = self.saved_state.lock().await;
+            let mut updated = state.clone();
+            updated.exit_node = configured;
+            updated.exit_bypass = next.config.clone();
+            if let Err(err) = updated.save(&self.state_path) {
+                self.exit_policy
+                    .apply(tun.as_deref(), &snap, &mut table, &current)?;
+                return Err(err);
+            }
+            *state = updated;
+        }
+        *table = rt;
+        if let Some(r) = rules {
+            *current = r
+        }
+        *self.diagnostics.exit_node.write().await = configured;
+        self.policy_revision.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+    pub async fn set_exit_bypass_cidrs(&self, cidrs: Vec<Ipv4Net>) -> Result<()> {
+        self.update_exit(
+            None,
+            Some(Rules {
+                raw: cidrs,
+                ..Default::default()
+            }),
+            false,
+        )
+        .await
+    }
+    pub async fn set_exit_bypass_config(&self, config: ExitBypassConfig) -> Result<()> {
+        let _guard = self.refresh_lock.lock().await;
+        let rules = Rules::load(&self.state_path, config)?;
+        self.update_exit(None, Some(rules), true).await?;
+        self.refresh_signal.notify_one();
+        Ok(())
+    }
+    pub async fn refresh_exit_bypass_urls(&self) -> Result<Vec<BypassSourceStatus>> {
+        self.refresh_rules(true).await
+    }
+    pub(super) async fn refresh_loop(&self) {
+        loop {
+            if let Err(e) = self.refresh_rules(false).await {
+                warn!("refresh bypass: {e}");
+            }
+            tokio::select! {
+                _ = self.refresh_signal.notified() => {},
+                _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {},
+            }
+        }
+    }
+
+    async fn refresh_rules(&self, force: bool) -> Result<Vec<BypassSourceStatus>> {
+        let _guard = self.refresh_lock.lock().await;
+        let rules = self.exit_policy.rules.read().await.clone();
+        if let Some(next) = rules.refresh(&self.state_path, force).await? {
+            if next.raw != rules.raw {
+                self.update_exit(None, Some(next), false).await?
+            } else {
+                self.exit_policy.rules.write().await.sources = next.sources
+            }
+        }
+        Ok(self.exit_policy.rules.read().await.sources.clone())
+    }
+}

@@ -25,6 +25,7 @@ use tracing::{debug, info, warn};
 use crate::{NodeNetworkState, NodePlatform, PowerMode, diagnostics::Diagnostics};
 use tokio::sync::{oneshot, watch};
 
+mod exit;
 mod paths;
 use paths::effective_manual_overrides;
 
@@ -43,10 +44,16 @@ pub struct NodeConfig {
     pub per_flow_fallback: bool,
     pub skip_conflict_check: bool,
     pub exit_node: Option<NodeId>,
+    pub exit_bypass: crate::ExitBypassConfig,
+    pub exit_bypass_cidrs: Vec<Ipv4Net>,
 }
 
 #[derive(Clone)]
 pub struct NodeRuntimeHandle {
+    pub(crate) exit_policy: exit::ExitPolicy,
+    tun: watch::Receiver<Option<Arc<MeshTun>>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    refresh_signal: Arc<tokio::sync::Notify>,
     pub(crate) diagnostics: Diagnostics,
     state_path: PathBuf,
     saved_state: Arc<tokio::sync::Mutex<NodeNetworkState>>,
@@ -71,13 +78,7 @@ impl NodeRuntimeHandle {
             exit_node != Some(self.diagnostics.local_node_id),
             "cannot use local node as exit node"
         );
-        let _guard = self.policy_lock.lock().await;
-        *self.diagnostics.exit_node.write().await = exit_node;
-        let snap = self.diagnostics.snapshot.read().await;
-        let effective = resolve_exit_node(self.diagnostics.local_node_id, exit_node, &snap);
-        self.routing_table.write().await.set_exit_node(effective);
-        self.policy_revision.fetch_add(1, Ordering::Release);
-        Ok(())
+        self.update_exit(Some(exit_node), None, true).await
     }
     pub fn set_power_mode(&self, mode: PowerMode) {
         self.power.send_if_modified(|old| {
@@ -286,7 +287,14 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     );
     let exit_node = Arc::new(RwLock::new(args.exit_node));
     let initial_exit = resolve_exit_node(local_node_id, args.exit_node, &initial_snapshot);
-    let initial_rt = build_routing_table(overlay_net, &initial_snapshot, initial_exit)?;
+    let mut rules = crate::bypass_rules::Rules::load(&args.state_path, args.exit_bypass.clone())?;
+    rules.raw.extend_from_slice(&args.exit_bypass_cidrs);
+    let exit_policy = exit::ExitPolicy {
+        routes: platform.routes.clone(),
+        rules: Arc::new(RwLock::new(rules)),
+        overlay: overlay_net,
+    };
+    let mut initial_rt = build_routing_table(overlay_net, &initial_snapshot, initial_exit)?;
     let mut applied_routes = None;
     let mut reconcile = move |tun: Option<&MeshTun>, snapshot: &NetworkSnapshot| {
         let desired = extract_subnet_set(overlay_net, snapshot);
@@ -302,6 +310,12 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         }
     };
     reconcile(tun.as_deref(), &initial_snapshot);
+    exit_policy.apply(
+        tun.as_deref(),
+        &initial_snapshot,
+        &mut initial_rt,
+        &*exit_policy.rules.read().await,
+    )?;
     if let Some(hook) = &platform.interceptor {
         hook.update_members(&initial_snapshot.members);
     }
@@ -442,6 +456,10 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let (finished, done) = watch::channel(None);
     let saved_state = Arc::new(tokio::sync::Mutex::new(state));
     let handle = NodeRuntimeHandle {
+        exit_policy: exit_policy.clone(),
+        tun: tun_rx.clone(),
+        refresh_lock: Default::default(),
+        refresh_signal: Default::default(),
         saved_state: saved_state.clone(),
         state_path: args.state_path.clone(),
         local_path_overrides: local_path_overrides.clone(),
@@ -603,11 +621,17 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                         configured_exit,
                                         &new_snap,
                                     );
-                                    if let Ok(new_rt) = build_routing_table(
+                                    if let Ok(mut new_rt) = build_routing_table(
                                         overlay_net,
                                         &new_snap,
                                         effective_exit,
                                     ) {
+                                        let current = tun_tx.borrow().clone();
+                                        let rules = exit_policy.rules.read().await;
+                                        if let Err(e) = exit_policy.apply(current.as_deref(), &new_snap, &mut new_rt, &rules) {
+                                            warn!("exit policy: {e}");
+                                            new_rt.set_exit_node(None);
+                                        }
                                         *routing_table.write().await = new_rt;
                                     }
                                     let members = crate::forwarding::members(&new_snap);
@@ -723,6 +747,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             session.close_all_paths("node stopped").await;
         }
         if let Some(tun) = tun_tx.borrow().as_deref() {
+            tun.cleanup_exit_routes();
             tun.cleanup_owned_routes();
         }
         tun_tx.send_replace(None);
@@ -731,6 +756,15 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         finished.send_replace(Some(result.map_err(|e| format!("{e:#}"))));
     };
     tokio::spawn(worker);
+    let mut bg = handle.clone();
+    bg.stop = watch::channel(false).0;
+    let mut done = bg.done.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = done.changed() => {},
+            _ = bg.refresh_loop() => {},
+        }
+    });
     Ok(handle)
 }
 fn ensure_tun(tun: &MeshTun, cfg: &TunConfig) -> Result<()> {
