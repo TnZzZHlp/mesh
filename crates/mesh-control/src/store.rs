@@ -216,6 +216,7 @@ impl ControlStore {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS networks (
@@ -651,17 +652,18 @@ impl ControlStore {
     ) -> Result<u64, ControlError> {
         let uuid_bytes = Self::decode_uuid(network_uuid_hex)?;
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let current_mtu: i64 = tx
+        let (current_mtu, current_rev): (i64, i64) = tx
             .query_row(
-                "SELECT inner_mtu FROM networks WHERE network_uuid = ?1",
+                "SELECT inner_mtu, revision FROM networks WHERE network_uuid = ?1",
                 params![network_uuid_hex],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
         let new_mtu = inner_mtu.unwrap_or(current_mtu as u16);
+        let (current_cfg, _) = Self::load_ip_config(&tx, network_uuid_hex)?;
 
         let existing_routes: Vec<IpNet> = {
             let mut stmt = tx.prepare("SELECT cidr FROM routes WHERE network_uuid = ?1")?;
@@ -695,6 +697,9 @@ impl ControlStore {
             new_mtu,
             &existing_routes,
         )?;
+        if normalized == current_cfg && new_mtu == current_mtu as u16 {
+            return Ok(current_rev as u64);
+        }
         let primary_cidr = normalized.primary_ipv4_cidr().unwrap_or("").to_string();
         let cfg_json = serde_json::to_string(&normalized)
             .map_err(|e| ControlError::BadRequest(e.to_string()))?;
@@ -704,6 +709,74 @@ impl ControlStore {
             params![primary_cidr, i64::from(new_mtu), cfg_json, network_uuid_hex],
         )?;
         Self::commit_revision(tx, network_uuid_hex)
+    }
+
+    /// Atomically update only a network's `inner_mtu` inside a single SQLite transaction without
+    /// touching its IP assignment pools. Returns `(old_mtu, revision)`. If `new_mtu == old_mtu`,
+    /// returns the current revision without bumping it.
+    pub fn update_network_mtu(
+        &self,
+        network_uuid_hex: &str,
+        new_mtu: u16,
+    ) -> Result<(u16, u64), ControlError> {
+        let _ = Self::decode_uuid(network_uuid_hex)?;
+        if !(576..=1500).contains(&new_mtu) {
+            return Err(ControlError::BadRequest(
+                "inner_mtu must be between 576 and 1500".into(),
+            ));
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let (old_mtu, current_rev): (i64, i64) = tx
+            .query_row(
+                "SELECT inner_mtu, revision FROM networks WHERE network_uuid = ?1",
+                params![network_uuid_hex],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
+        let old_mtu = old_mtu as u16;
+        if new_mtu == old_mtu {
+            return Ok((old_mtu, current_rev as u64));
+        }
+
+        if new_mtu < IPV6_MIN_MTU {
+            let (cfg, _) = Self::load_ip_config(&tx, network_uuid_hex)?;
+            if cfg.has_ipv6() {
+                return Err(ControlError::BadRequest(format!(
+                    "IPv6 requires inner_mtu >= {IPV6_MIN_MTU} (got {new_mtu})"
+                )));
+            }
+            let has_v6_member: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM member_ips WHERE network_uuid = ?1 AND family = 'v6')",
+                params![network_uuid_hex],
+                |r| r.get(0),
+            )?;
+            let has_v6_route: bool = {
+                let mut stmt = tx.prepare("SELECT cidr FROM routes WHERE network_uuid = ?1")?;
+                let mut found = false;
+                for row in stmt.query_map(params![network_uuid_hex], |r| r.get::<_, String>(0))? {
+                    if let Ok(IpNet::V6(_)) = row?.parse::<IpNet>() {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if has_v6_member || has_v6_route {
+                return Err(ControlError::BadRequest(format!(
+                    "cannot lower inner_mtu below {IPV6_MIN_MTU} while active members or subnet routes use IPv6"
+                )));
+            }
+        }
+
+        tx.execute(
+            "UPDATE networks SET inner_mtu = ?1 WHERE network_uuid = ?2",
+            params![i64::from(new_mtu), network_uuid_hex],
+        )?;
+        let rev = Self::commit_revision(tx, network_uuid_hex)?;
+        Ok((old_mtu, rev))
     }
 
     pub fn get_network_ip_config(
@@ -1695,16 +1768,53 @@ impl ControlStore {
         network_uuid_hex: &str,
     ) -> Result<SignedSnapshot, ControlError> {
         let now = Utc::now().timestamp();
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
 
-        let (cidr, inner_mtu, policy_ttl, revision, root_key_hex, snap_key_hex): (
+        // Fast read-only cache check (avoids taking a SQLite write lock on cache hits).
+        {
+            let row: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT policy_ttl_secs, revision FROM networks WHERE network_uuid = ?1",
+                    params![network_uuid_hex],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((policy_ttl, revision)) = row else {
+                return Err(ControlError::NetworkNotFound(network_uuid_hex.to_string()));
+            };
+            let cached: Option<(i64, i64, String)> = conn
+                .query_row(
+                    "SELECT revision, expires_at, signed_snapshot_json
+                     FROM snapshot_cache WHERE network_uuid = ?1",
+                    params![network_uuid_hex],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((cached_rev, cached_exp, cached_signed_json)) = cached
+                && cached_rev == revision
+            {
+                let refresh_margin = (policy_ttl / 2).max(60);
+                if now < cached_exp - refresh_margin
+                    && let Ok(signed) = serde_json::from_str::<SignedSnapshot>(&cached_signed_json)
+                {
+                    return Ok(signed);
+                }
+            }
+        }
+
+        // Slow path (cache miss or nearing expiry): run under an IMMEDIATE transaction so
+        // reading network config, bumping revision, and writing snapshot_cache are atomic
+        // across concurrent ControlStore connections.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let (cidr, inner_mtu, policy_ttl, mut revision, root_key_hex, snap_key_hex): (
             String,
             i64,
             i64,
             i64,
             String,
             String,
-        ) = conn
+        ) = tx
             .query_row(
                 "SELECT cidr, inner_mtu, policy_ttl_secs, revision, root_key_hex, snapshot_key_hex
                  FROM networks WHERE network_uuid = ?1",
@@ -1723,6 +1833,32 @@ impl ControlStore {
             .optional()?
             .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
 
+        let cached: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT revision, expires_at, signed_snapshot_json
+                 FROM snapshot_cache WHERE network_uuid = ?1",
+                params![network_uuid_hex],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((cached_rev, cached_exp, cached_signed_json)) = cached
+            && cached_rev == revision
+        {
+            let refresh_margin = (policy_ttl / 2).max(60);
+            if now < cached_exp - refresh_margin
+                && let Ok(signed) = serde_json::from_str::<SignedSnapshot>(&cached_signed_json)
+            {
+                return Ok(signed);
+            }
+            // Snapshot for this revision is nearing expiry:
+            // strictly bump revision atomically inside this IMMEDIATE transaction.
+            revision += 1;
+            tx.execute(
+                "UPDATE networks SET revision = ?2 WHERE network_uuid = ?1",
+                params![network_uuid_hex, revision],
+            )?;
+        }
+
         let uuid_bytes: [u8; 16] = hex::decode(network_uuid_hex)
             .map_err(|e| ControlError::BadRequest(e.to_string()))?
             .try_into()
@@ -1733,11 +1869,11 @@ impl ControlStore {
         let snap_key = SigningKey::from_bytes(&snap_secret);
         let root_fp = RootKeyFingerprint::from_verifying_key(&root_key.verifying_key());
 
-        let (ip_config, _) = Self::load_ip_config(&conn, network_uuid_hex)?;
+        let (ip_config, _) = Self::load_ip_config(&tx, network_uuid_hex)?;
 
         let mut members = Vec::new();
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT node_id, ed25519_pubkey_hex, virtual_ip, roles_json, nickname
                  FROM members WHERE network_uuid = ?1 AND status = 'active' ORDER BY node_id ASC",
             )?;
@@ -1754,7 +1890,7 @@ impl ControlStore {
                 let (nid_s, pk_s, ip_s, roles_s, nick) = row?;
                 let node_id: NodeId = nid_s.parse()?;
                 let pk: [u8; 32] = hex::decode(pk_s).unwrap().try_into().unwrap();
-                let managed_nets = Self::load_member_ips(&conn, network_uuid_hex, &nid_s)?;
+                let managed_nets = Self::load_member_ips(&tx, network_uuid_hex, &nid_s)?;
                 let managed_ips: Vec<String> =
                     managed_nets.iter().map(ToString::to_string).collect();
                 let virtual_ip: Ipv4Addr = managed_nets
@@ -1779,7 +1915,7 @@ impl ControlStore {
 
         let mut routes = Vec::new();
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT cidr, gateway_node_id, snat_enabled FROM routes WHERE network_uuid = ?1 ORDER BY cidr ASC",
             )?;
             let rows = stmt.query_map(params![network_uuid_hex], |r| {
@@ -1799,37 +1935,8 @@ impl ControlStore {
             }
         }
 
-        let mut revision = revision;
-        let cached: Option<(i64, i64, String)> = conn
-            .query_row(
-                "SELECT revision, expires_at, signed_snapshot_json
-                 FROM snapshot_cache WHERE network_uuid = ?1",
-                params![network_uuid_hex],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-
-        if let Some((cached_rev, cached_exp, cached_signed_json)) = cached {
-            if cached_rev == revision {
-                let refresh_margin = (policy_ttl / 2).max(60);
-                if now < cached_exp - refresh_margin {
-                    if let Ok(signed) = serde_json::from_str::<SignedSnapshot>(&cached_signed_json)
-                    {
-                        return Ok(signed);
-                    }
-                }
-                // Snapshot for this revision is nearing expiry:
-                // strictly bump revision so peers never see conflicting bytes for the same revision.
-                revision += 1;
-                conn.execute(
-                    "UPDATE networks SET revision = ?2 WHERE network_uuid = ?1",
-                    params![network_uuid_hex, revision],
-                )?;
-            }
-        }
-
         let snapshot = NetworkSnapshot {
-            peer_path_overrides: Self::read_peer_paths(&conn, network_uuid_hex)?,
+            peer_path_overrides: Self::read_peer_paths(&tx, network_uuid_hex)?,
             version: 1,
             network_uuid: uuid_bytes,
             root_fingerprint: root_fp,
@@ -1852,20 +1959,21 @@ impl ControlStore {
             now + 86400 * 30,
         )?;
         let signed = SignedSnapshot::sign(&snapshot, &snap_key, delegation)?;
-        if let Ok(signed_json) = serde_json::to_string(&signed) {
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO snapshot_cache
-                 (network_uuid, revision, issued_at, expires_at, relays_json, signed_snapshot_json)
-                 VALUES (?1, ?2, ?3, ?4, '[]', ?5)",
-                params![
-                    network_uuid_hex,
-                    revision,
-                    now,
-                    now + policy_ttl,
-                    signed_json
-                ],
-            );
-        }
+        let signed_json =
+            serde_json::to_string(&signed).map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO snapshot_cache
+             (network_uuid, revision, issued_at, expires_at, relays_json, signed_snapshot_json)
+             VALUES (?1, ?2, ?3, ?4, '[]', ?5)",
+            params![
+                network_uuid_hex,
+                revision,
+                now,
+                now + policy_ttl,
+                signed_json
+            ],
+        )?;
+        tx.commit()?;
         Ok(signed)
     }
 

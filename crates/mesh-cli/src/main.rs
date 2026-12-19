@@ -279,6 +279,15 @@ enum NetworkCmd {
         #[arg(long)]
         mtu: Option<u16>,
     },
+    /// Update inner MTU of an existing network (IPv6 requires >= 1280)
+    SetMtu {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        network_uuid: Option<String>,
+        #[arg(long)]
+        mtu: u16,
+    },
     /// Bootstrap and submit a signed join request to a network
     Join {
         #[arg(long)]
@@ -446,6 +455,25 @@ fn resolve_default_network_uuid(store: &ControlStore, explicit: Option<String>) 
             .ok_or_else(|| {
                 anyhow!("no network in database; run `mesh host` or `mesh network create` first")
             }),
+    }
+}
+
+fn resolve_unique_network_uuid(store: &ControlStore, explicit: Option<String>) -> Result<String> {
+    match explicit {
+        Some(u) => Ok(u),
+        None => {
+            let uuids = store.list_network_uuids()?;
+            match uuids.as_slice() {
+                [] => Err(anyhow!(
+                    "no network in database; run `mesh host` or `mesh network create` first"
+                )),
+                [only] => Ok(only.clone()),
+                many => Err(anyhow!(
+                    "multiple networks exist in database ({}); please specify --network-uuid",
+                    many.join(", ")
+                )),
+            }
+        }
     }
 }
 
@@ -783,6 +811,23 @@ async fn main() -> Result<()> {
                 println!("Inner MTU:    {}", created.inner_mtu);
                 println!("Database:     {}", db_path.display());
             }
+            NetworkCmd::SetMtu {
+                db,
+                network_uuid,
+                mtu,
+            } => {
+                let db_path = db.unwrap_or_else(default_db_path);
+                let store = ControlStore::open(&db_path)?;
+                let uuid = resolve_unique_network_uuid(&store, network_uuid)?;
+                let (old_mtu, rev) = store.update_network_mtu(&uuid, mtu)?;
+                println!("Network UUID: {uuid}");
+                if old_mtu == mtu {
+                    println!("Inner MTU:    {mtu} (unchanged)");
+                } else {
+                    println!("Inner MTU:    {old_mtu} -> {mtu}");
+                }
+                println!("Revision:     {rev}");
+            }
             NetworkCmd::Join {
                 network_id,
                 bootstrap_addr,
@@ -954,14 +999,15 @@ async fn main() -> Result<()> {
                     p["virtual_ip"].as_str().unwrap_or("-"),
                     p["node_id"].as_str().unwrap_or("-")
                 );
-                let routes = fetch_admin_json(admin, "/admin/topology").await?;
-                if let Some(route) = routes
-                    .as_array()
-                    .and_then(|rs| rs.iter().find(|r| r["target"] == p["node_id"]))
-                {
-                    println!("{}", serde_json::to_string_pretty(route)?);
-                } else {
-                    println!("No route (available: false)");
+                if let Ok(routes) = fetch_admin_json(admin, "/admin/topology").await {
+                    if let Some(route) = routes
+                        .as_array()
+                        .and_then(|rs| rs.iter().find(|r| r["target"] == p["node_id"]))
+                    {
+                        println!("{}", serde_json::to_string_pretty(route)?);
+                    } else {
+                        println!("No route (available: false)");
+                    }
                 }
                 let paths = p["paths"].as_array().cloned().unwrap_or_default();
                 let total_tx: u64 = paths

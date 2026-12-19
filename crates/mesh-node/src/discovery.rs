@@ -6,7 +6,10 @@ use mesh_transport::{QuicTransport, TcpPeerListener, connect_tcp_peer_from};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
     time::Duration,
 };
 use tokio::task::JoinSet;
@@ -15,7 +18,7 @@ pub(crate) async fn accept(
     quic_ep: &Arc<QuicTransport>,
     tcp_listener: &TcpPeerListener,
     sessions: &Sessions,
-    inner_mtu: u16,
+    inner_mtu: &Arc<AtomicU16>,
     filter: PathFilter<'_>,
 ) {
     // QUIC accept loop
@@ -24,7 +27,8 @@ pub(crate) async fn accept(
         let sessions_q = sessions;
         let mut pending = JoinSet::new();
         loop {
-            match q.accept(inner_mtu).await {
+            let cur_mtu = inner_mtu.load(Ordering::Acquire);
+            match q.accept(cur_mtu).await {
                 Ok(conn) => {
                     let peer_id = conn.peer_node_id();
                     let remote = conn.remote_addr();
@@ -117,7 +121,7 @@ pub(crate) struct Discovery<'a> {
     pub filter: PathFilter<'a>,
     pub sessions: &'a Sessions,
     pub local_node_id: NodeId,
-    pub inner_mtu: u16,
+    pub inner_mtu: &'a Arc<AtomicU16>,
     pub tls: &'a Arc<rustls::ClientConfig>,
     pub server_tls: &'a Arc<rustls::ServerConfig>,
 }
@@ -131,7 +135,7 @@ impl Discovery<'_> {
         local_phys_ips: &[IpAddr],
     ) {
         let local_node_id = self.local_node_id;
-        let inner_mtu = self.inner_mtu;
+        let inner_mtu = self.inner_mtu.load(Ordering::Acquire);
         while pending.tasks.try_join_next().is_some() {}
         pending.active.retain(|_, task| !task.is_finished());
         for (&peer_id, cands) in endpoints {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { MeshStore } from '@/composables/useMesh'
+import { useRouter } from '@/composables/useRouter'
 import type { RouteEntry } from '@/types/mesh'
 import PeerPolicies from '@/components/PeerPolicies.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
@@ -9,6 +10,18 @@ import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import SelectMenu from '@/components/SelectMenu.vue'
 
 const props = defineProps<{ mesh: MeshStore }>()
+const { navigate } = useRouter()
+
+async function raiseMtuForIpv6() {
+  const ov = props.mesh.overview.value
+  if (!ov || ov.inner_mtu >= 1280) return
+  await props.mesh.handleUpdateMtu(1280)
+}
+
+function goToMtuSettings() {
+  modalOpen.value = false
+  navigate('settings')
+}
 
 const gatewayOptions = computed(() =>
   props.mesh.activeMembers.value.map(m => ({
@@ -116,6 +129,20 @@ async function confirmDelete() {
 
     <ModalDialog :open="modalOpen" :title="oldCidr ? '编辑子网路由' : '新增子网路由'" width="440px" @close="modalOpen = false">
       <form class="form-stack" @submit.prevent="submit">
+        <div v-if="mesh.overview.value && mesh.overview.value.inner_mtu < 1280" class="callout callout-warn">
+          <div>
+            <strong>当前网络 Inner MTU 为 {{ mesh.overview.value.inner_mtu }} B</strong>
+            <span>配置 IPv6 子网路由前需先将网络 MTU 提升至 ≥ 1280 B。</span>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="primary btn-xs" :disabled="mesh.busy.value" @click="raiseMtuForIpv6">
+              一键设为 1280
+            </button>
+            <button type="button" class="btn-xs" :disabled="mesh.busy.value" @click="goToMtuSettings">
+              前往设置
+            </button>
+          </div>
+        </div>
         <label class="field">
           <span>目标网段 (IPv4 / IPv6 CIDR)</span>
           <input v-model.trim="cidr" required placeholder="例如 192.168.10.0/24 或 fd00:10::/48" :disabled="mesh.busy.value">

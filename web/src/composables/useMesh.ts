@@ -156,6 +156,10 @@ export function useMesh(onAuthLost: () => void) {
     return run(() => api.value.updateIpConfig(ipConfig, innerMtu), '网络 IP 分配配置已保存')
   }
 
+  async function handleUpdateMtu(innerMtu: number) {
+    return run(() => api.value.updateMtu(innerMtu), `Inner MTU 已更新为 ${innerMtu} B`)
+  }
+
   async function handleAddPasskey(label: string) {
     return run(async () => {
       await authenticate(label)
@@ -204,6 +208,7 @@ export function useMesh(onAuthLost: () => void) {
     switchNetwork,
     handleCreateNetwork,
     handleUpdateIpConfig,
+    handleUpdateMtu,
     handleAddPasskey,
     handleDeletePasskey,
     init,

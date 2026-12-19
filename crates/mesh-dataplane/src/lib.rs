@@ -623,4 +623,235 @@ mod tests {
 
         accept_task.abort();
     }
+
+    #[tokio::test]
+    async fn peer_session_hot_mtu_upgrade_delivers_1280_ipv6() {
+        use mesh_transport::{
+            ALPN_MESH_DATA, NetworkCa, TcpPeerListener, build_client_config, build_server_config,
+            connect_tcp_peer,
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let ca = NetworkCa::generate("mtu-upgrade-session").unwrap();
+            let a_id = DeviceIdentity::from_secret_bytes([51u8; 32]);
+            let b_id = DeviceIdentity::from_secret_bytes([52u8; 32]);
+            let net_id = RootKeyFingerprint([0x77; 32]);
+
+            let a_client_tls =
+                build_client_config(&ca.issue_member_cert(&a_id).unwrap(), ALPN_MESH_DATA).unwrap();
+            let b_server_tls =
+                build_server_config(&ca.issue_member_cert(&b_id).unwrap(), ALPN_MESH_DATA).unwrap();
+
+            let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(64);
+            let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(64);
+            let (gso_tx_a, mut gso_rx_a) = tokio::sync::mpsc::unbounded_channel();
+            let (gso_tx_b, mut gso_rx_b) = tokio::sync::mpsc::unbounded_channel();
+
+            let sess_a = PeerSession::new(
+                a_id.node_id(),
+                1,
+                b_id.node_id(),
+                [0x11; 16],
+                net_id,
+                1200,
+                default_scheduler_config(),
+                tx_a,
+            );
+            sess_a.set_fast_rx_batch_sink(std::sync::Arc::new(move |peer, pkts| {
+                for p in pkts.iter() {
+                    if p.first() == Some(&1) {
+                        let _ = gso_tx_a.send((peer, p.clone()));
+                    }
+                }
+                if pkts.iter().any(|p| p.first() == Some(&1)) {
+                    Some(Box::pin(async {}))
+                } else {
+                    None
+                }
+            }));
+            let sess_b = PeerSession::new(
+                b_id.node_id(),
+                2,
+                a_id.node_id(),
+                [0x11; 16],
+                net_id,
+                1200,
+                default_scheduler_config(),
+                tx_b,
+            );
+            sess_b.set_fast_rx_batch_sink(std::sync::Arc::new(move |peer, pkts| {
+                for p in pkts.iter() {
+                    if p.first() == Some(&1) {
+                        let _ = gso_tx_b.send((peer, p.clone()));
+                    }
+                }
+                if pkts.iter().any(|p| p.first() == Some(&1)) {
+                    Some(Box::pin(async {}))
+                } else {
+                    None
+                }
+            }));
+            sess_a.enable_tcp_gso();
+            sess_b.enable_tcp_gso();
+
+            let listener =
+                TcpPeerListener::bind("127.0.0.1:0".parse().unwrap(), b_server_tls, 1200)
+                    .await
+                    .unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let b_accept = {
+                let sess_b = sess_b.clone();
+                tokio::spawn(async move {
+                    let (conn, remote) = listener.accept().await.unwrap();
+                    sess_b
+                        .attach_tcp_path(
+                            conn,
+                            PathIdentity {
+                                transport: TransportKind::Tcp,
+                                family: AddressFamily::V4,
+                                local_addr: None,
+                                remote_addr: remote,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                })
+            };
+
+            let conn_a = connect_tcp_peer(addr, b_id.node_id(), a_client_tls, 1200)
+                .await
+                .unwrap();
+            sess_a
+                .attach_tcp_path(
+                    conn_a,
+                    PathIdentity {
+                        transport: TransportKind::Tcp,
+                        family: AddressFamily::V4,
+                        local_addr: None,
+                        remote_addr: addr,
+                    },
+                )
+                .await
+                .unwrap();
+            b_accept.await.unwrap();
+
+            // Build a valid 1280-byte IPv6 UDP packet.
+            let mut pkt_v6 = vec![0u8; 1280];
+            pkt_v6[0] = 0x60;
+            pkt_v6[4..6].copy_from_slice(&(1240u16).to_be_bytes());
+            pkt_v6[6] = 17; // UDP
+            pkt_v6[7] = 64;
+            pkt_v6[8..24]
+                .copy_from_slice(&"fd00::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+            pkt_v6[24..40]
+                .copy_from_slice(&"fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+
+            // At MTU 1200, sending 1280-byte IPv6 packet must fail.
+            assert!(sess_a.send_ip_packet(&pkt_v6).await.is_err());
+
+            // Helper to construct a valid TCPv4 GSO frame (header=40, mss=1240 or 1160, 2 segments).
+            let make_gso_buf = |mss_u16: u16, fill: u8| {
+                use mesh_protocol::gso::{BUFFER_LEN, HEADROOM, VNET_LEN};
+                let mut buffer = vec![0u8; BUFFER_LEN];
+                let ip_len: usize = 40 + usize::from(mss_u16) * 2;
+                let n = VNET_LEN + ip_len;
+                let raw = &mut buffer[HEADROOM..HEADROOM + n];
+                let mss = mss_u16.to_le_bytes();
+                raw[..VNET_LEN].copy_from_slice(&[1, 1, 40, 0, mss[0], mss[1], 20, 0, 16, 0]);
+                raw[10] = 0x45;
+                raw[12..14].copy_from_slice(&(ip_len as u16).to_be_bytes());
+                raw[19] = 6;
+                raw[42] = 0x50;
+                raw[VNET_LEN + 40..].fill(fill);
+                let expected = raw.to_vec();
+                let parsed = mesh_protocol::parse_ip(&raw[VNET_LEN..]).unwrap();
+                (buffer, n, parsed, expected)
+            };
+
+            // Staggered upgrade (H-01): A upgrades to 1280 first while B is still at 1200.
+            sess_a.set_inner_mtu(1280);
+            // Rapid rollback & re-upgrade on A (H-02): watch channel coalesces in-order.
+            sess_a.set_inner_mtu(1120);
+            sess_a.set_inner_mtu(1280);
+
+            // Deterministically wait until B has processed A's updated PeerHello(1280) and disabled TX GSO at 1200.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let (mut buf_1200, n_1200, parsed_1200, _) = make_gso_buf(1160, 0x11);
+                if !sess_b.try_send_gso(&mut buf_1200, n_1200, &parsed_1200) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for B to disable GSO on staggered MTU mismatch"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // A must also not transmit 1280-MTU GSO while B is still at 1200.
+            {
+                let (mut buf_a, n_a, parsed_a, _) = make_gso_buf(1240, 0x22);
+                assert!(!sess_a.try_send_gso(&mut buf_a, n_a, &parsed_a));
+            }
+
+            // Drain any 1200-MTU GSO probe frames emitted before B processed A's PeerHello(1280).
+            while gso_rx_a.try_recv().is_ok() {}
+
+            // H-04: B upgrades to 1280 and IMMEDIATELY (zero sleep) sends its first 1280-MTU GSO frame.
+            // A already allows GSO RX at 1280, so the very first frame must arrive with identical bytes.
+            sess_b.set_inner_mtu(1280);
+            {
+                let (mut buf_b, n_b, parsed_b, expected_b) = make_gso_buf(1240, 0xAB);
+                assert!(sess_b.try_send_gso(&mut buf_b, n_b, &parsed_b));
+                let (from_b, got_gso) = loop {
+                    let (from, pkt) = gso_rx_a.recv().await.unwrap();
+                    if pkt.len() == expected_b.len() {
+                        break (from, pkt);
+                    }
+                };
+                assert_eq!(from_b, b_id.node_id());
+                assert_eq!(&got_gso[..], &expected_b[..]);
+            }
+
+            // Deterministically wait until A receives B's PeerHello(1280), then verify A -> B GSO with full payload match.
+            let deadline_a = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            let expected_a = loop {
+                let (mut buf_a, n_a, parsed_a, expected_a) = make_gso_buf(1240, 0xCD);
+                if sess_a.try_send_gso(&mut buf_a, n_a, &parsed_a) {
+                    break expected_a;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline_a,
+                    "timed out waiting for A to re-enable GSO after B upgraded to 1280"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            let (from_a, got_gso_b) = gso_rx_b.recv().await.unwrap();
+            assert_eq!(from_a, a_id.node_id());
+            assert_eq!(&got_gso_b[..], &expected_a[..]);
+
+            // Sending full 1280-byte IPv6 packet A -> B and B -> A must both arrive intact.
+            sess_a.send_ip_packet(&pkt_v6).await.unwrap();
+            let (from_a, got_b) = rx_b.recv().await.unwrap();
+            assert_eq!(from_a, a_id.node_id());
+            assert_eq!(got_b.len(), 1280);
+            assert_eq!(&got_b[..], &pkt_v6[..]);
+
+            sess_b.send_ip_packet(&pkt_v6).await.unwrap();
+            let (from_b, got_a) = rx_a.recv().await.unwrap();
+            assert_eq!(from_b, b_id.node_id());
+            assert_eq!(got_a.len(), 1280);
+            assert_eq!(&got_a[..], &pkt_v6[..]);
+
+            // H-06: final packet sent right before peer closes TCP path must still be drained on EOF.
+            let mut final_pkt = pkt_v6.clone();
+            final_pkt[40..44].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+            sess_a.send_ip_packet(&final_pkt).await.unwrap();
+            sess_a.close_all_paths("eof-drain-test").await;
+            let (from_final, got_final) = rx_b.recv().await.unwrap();
+            assert_eq!(from_final, a_id.node_id());
+            assert_eq!(&got_final[..], &final_pkt[..]);
+        })
+        .await
+        .unwrap();
+    }
 }

@@ -16,6 +16,24 @@ fn invalid(error: impl std::fmt::Display) -> ApiError {
     api_error(StatusCode::BAD_REQUEST, &error.to_string())
 }
 
+pub(super) fn map_control_error(error: mesh_control::ControlError) -> ApiError {
+    if error.is_busy() {
+        tracing::warn!(%error, "control database busy");
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Database is busy, please retry",
+        );
+    }
+    match &error {
+        mesh_control::ControlError::NetworkNotFound(_) => {
+            api_error(StatusCode::NOT_FOUND, "Network not found")
+        }
+        mesh_control::ControlError::BadRequest(msg) => api_error(StatusCode::BAD_REQUEST, msg),
+        mesh_control::ControlError::Conflict(msg) => api_error(StatusCode::CONFLICT, msg),
+        _ => internal(error),
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct NetworkQuery {
     network: Option<String>,
@@ -23,7 +41,7 @@ pub(super) struct NetworkQuery {
 
 impl NetworkQuery {
     pub(super) fn resolve(self, store: &ControlStore) -> Result<String, ApiError> {
-        let ids = store.list_network_uuids().map_err(internal)?;
+        let ids = store.list_network_uuids().map_err(map_control_error)?;
         ids.into_iter()
             .find(|id| {
                 self.network
@@ -31,6 +49,24 @@ impl NetworkQuery {
                     .is_none_or(|requested| requested == id)
             })
             .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Network not found"))
+    }
+
+    pub(super) fn resolve_strict(self, store: &ControlStore) -> Result<String, ApiError> {
+        let ids = store.list_network_uuids().map_err(map_control_error)?;
+        match self.network {
+            Some(requested) => ids
+                .into_iter()
+                .find(|id| id == &requested)
+                .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Network not found")),
+            None => match ids.as_slice() {
+                [] => Err(api_error(StatusCode::NOT_FOUND, "Network not found")),
+                [only] => Ok(only.clone()),
+                _ => Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "Multiple networks exist; specify ?network=<uuid>",
+                )),
+            },
+        }
     }
 }
 
@@ -234,8 +270,36 @@ pub(super) async fn update_network_ip_config(
     Json(body): Json<NetworkIpConfigUpdate>,
 ) -> Reply {
     st.require_auth(&headers)?;
-    let (store, uuid) = st.open_store(query)?;
-    revision(store.update_network_ip_config(&uuid, body.ip_config, body.inner_mtu))
+    let store = st.store()?;
+    let uuid = query.resolve_strict(&store)?;
+    let rev = store
+        .update_network_ip_config(&uuid, body.ip_config, body.inner_mtu)
+        .map_err(map_control_error)?;
+    Ok(Json(serde_json::json!({"ok": true, "revision": rev})))
+}
+
+#[derive(Deserialize)]
+pub(super) struct NetworkMtuUpdate {
+    inner_mtu: u16,
+}
+
+pub(super) async fn update_network_mtu(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<NetworkQuery>,
+    Json(body): Json<NetworkMtuUpdate>,
+) -> Reply {
+    st.require_auth(&headers)?;
+    let store = st.store()?;
+    let uuid = query.resolve_strict(&store)?;
+    let (_, rev) = store
+        .update_network_mtu(&uuid, body.inner_mtu)
+        .map_err(map_control_error)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "inner_mtu": body.inner_mtu,
+        "revision": rev
+    })))
 }
 
 #[derive(Deserialize)]

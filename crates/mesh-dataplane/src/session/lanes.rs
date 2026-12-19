@@ -260,7 +260,7 @@ impl PeerSession {
     ) -> Result<(), TransportError> {
         let (sender, mut receiver) = conn.split();
         let (stop, mut stopped) = oneshot::channel();
-        let (mut gate, rx, mtu) = {
+        let (mut gate, rx, tcp_gso_rx) = {
             let mut st = self.tx.lock().unwrap();
             let i = st
                 .path_stats
@@ -284,13 +284,17 @@ impl PeerSession {
                 token,
                 _stop: stop,
             });
-            (lanes.gates[slot].subscribe(), io.rx.clone(), st.inner_mtu)
+            (
+                lanes.gates[slot].subscribe(),
+                io.rx.clone(),
+                io.tcp_gso_rx.clone(),
+            )
         };
         info!(id, slot, "attached encrypted TCP data lane");
         let sess = self.clone();
         tokio::spawn(async move {
             let mut state = RxLoop::new(sess.handlers.subscribe());
-            state.tcp_gso = true;
+            state.tcp_gso = tcp_gso_rx;
             state.secondary = true;
             tokio::select! {
                 _ = &mut stopped => return,
@@ -298,7 +302,7 @@ impl PeerSession {
                 _ = async {
                     if !matches!(tokio::time::timeout(Duration::from_secs(3),gate.wait_for(|v| *v == token)).await, Ok(Ok(_))) { return; }
                     while let Some(frames) = receiver.data_rx.recv_batch().await {
-                        sess.handle_inbound_batch(id,frames,mtu,&mut state,&rx).await;
+                        sess.handle_inbound_batch(id, frames, &mut state, &rx).await;
                     }
                 } => {}
             }
@@ -317,7 +321,6 @@ impl PeerSession {
         &self,
         id: u64,
         frames: Vec<Bytes>,
-        mtu: u16,
         state: &mut RxLoop,
         rx: &PathRxCounters,
     ) {
@@ -330,7 +333,7 @@ impl PeerSession {
                     lanes.gates[slot].send_replace(token);
                 }
             } else {
-                self.handle_inbound_batch(id, [frame], mtu, state, rx).await;
+                self.handle_inbound_batch(id, [frame], state, rx).await;
             }
         }
     }

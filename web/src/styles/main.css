@@ -160,12 +160,12 @@ button.icon-btn {
     color: #000000;
   }
 
-  .select-option:not(.is-selected):hover {
+  .select-option:not(.is-selected):not(:disabled):hover {
     background: var(--surface-hover);
     color: #ffffff;
   }
 
-  .select-option.is-selected:hover {
+  .select-option.is-selected:not(:disabled):hover {
     background: #e8e8e8;
     color: #000000;
   }
@@ -528,7 +528,7 @@ input[type="checkbox"] {
   border-bottom: none;
 }
 
-.select-option.is-active:not(.is-selected) {
+.select-option.is-active:not(.is-selected):not(:disabled) {
   background: var(--surface-hover);
   color: #ffffff;
 }
@@ -541,6 +541,17 @@ input[type="checkbox"] {
 
 .select-option.is-selected .select-opt-sub {
   color: #333333;
+}
+
+.select-option:disabled {
+  background: #0a0a0a;
+  color: var(--text-dim);
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.select-option:disabled .select-opt-sub {
+  color: inherit;
 }
 
 .select-opt-main {
@@ -640,6 +651,11 @@ input[type="checkbox"] {
 .clickable-card {
   cursor: pointer;
   transition: border-color 140ms ease, background-color 140ms ease, transform 150ms var(--ease-out);
+}
+
+.clickable-card:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
 }
 
 .clickable-card:active {

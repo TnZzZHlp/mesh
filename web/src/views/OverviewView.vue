@@ -69,9 +69,20 @@ async function copyJoinCmd() {
         <span class="kpi-label">策略版本 (Revision)</span>
         <strong class="kpi-val mono">#{{ mesh.overview.value.revision }}</strong>
       </div>
-      <div class="kpi-card">
+      <div
+        class="kpi-card clickable-card"
+        role="button"
+        tabindex="0"
+        title="点击前往设置修改 Inner MTU"
+        @click="navigate('settings')"
+        @keydown.enter.prevent="navigate('settings')"
+        @keydown.space.prevent="navigate('settings')"
+      >
         <span class="kpi-label">Inner MTU</span>
         <strong class="kpi-val mono">{{ mesh.overview.value.inner_mtu }} B</strong>
+        <span class="sub mono">
+          {{ mesh.overview.value.inner_mtu < 1280 ? 'IPv6 需 ≥ 1280 · 点击修改' : '点击修改' }}
+        </span>
       </div>
     </div>
 

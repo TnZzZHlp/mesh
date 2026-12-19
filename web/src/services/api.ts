@@ -65,6 +65,8 @@ export function networkApi(uuid: string) {
     members: () => request<{ members: Member[] }>('members' + query),
     updateIpConfig: (ip_config: IpAssignmentConfig, inner_mtu?: number) =>
       change('network/ip-config', { ip_config, inner_mtu }),
+    updateMtu: (inner_mtu: number) =>
+      change('network/mtu', { inner_mtu }),
     approve: (id: string, fixed_ips?: string[]) =>
       change('members/' + id + '/approve', fixed_ips?.length ? { fixed_ips } : {}),
     revoke: (id: string) => change('members/' + id + '/revoke'),

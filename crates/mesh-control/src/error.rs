@@ -32,3 +32,19 @@ pub enum ControlError {
     #[error("invalid request: {0}")]
     BadRequest(String),
 }
+
+impl ControlError {
+    pub fn is_busy(&self) -> bool {
+        let Self::Db(db_err) = self else {
+            return false;
+        };
+        matches!(
+            db_err,
+            rusqlite::Error::SqliteFailure(err, _)
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    }
+}

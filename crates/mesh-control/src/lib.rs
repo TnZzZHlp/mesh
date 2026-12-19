@@ -365,6 +365,46 @@ mod tests {
         assert_eq!(ma.managed_ips.len(), 3);
     }
 
+    #[test]
+    fn update_network_mtu_is_atomic_idempotent_and_enforces_ipv6() {
+        let store = ControlStore::open_in_memory().unwrap();
+        let net = store
+            .create_network("10.70.0.0/24", Some(1200), [6u8; 32])
+            .unwrap();
+        let uuid = &net.network_uuid_hex;
+
+        // Idempotent update MUST NOT bump revision.
+        let (old_mtu, rev1) = store.update_network_mtu(uuid, 1200).unwrap();
+        assert_eq!(old_mtu, 1200);
+        assert_eq!(rev1, 1);
+
+        // Raising MTU to 1280 bumps revision and preserves IP pools.
+        let (old_mtu, rev2) = store.update_network_mtu(uuid, 1280).unwrap();
+        assert_eq!(old_mtu, 1200);
+        assert_eq!(rev2, 2);
+        let (cfg, mtu) = store.get_network_ip_config(uuid).unwrap();
+        assert_eq!(mtu, 1280);
+        assert_eq!(cfg.primary_ipv4_cidr(), Some("10.70.0.0/24"));
+
+        // Enable IPv6 RFC4193 -> lowering MTU below 1280 MUST fail.
+        let mut v6_cfg = cfg.clone();
+        v6_cfg.ipv6_rfc4193 = true;
+        let rev3 = store
+            .update_network_ip_config(uuid, v6_cfg.clone(), None)
+            .unwrap();
+        assert_eq!(rev3, 3);
+        // Re-saving identical IP config + MTU MUST be idempotent and not bump revision.
+        let rev3_again = store
+            .update_network_ip_config(uuid, v6_cfg, Some(1280))
+            .unwrap();
+        assert_eq!(rev3_again, 3);
+        assert!(store.update_network_mtu(uuid, 1279).is_err());
+
+        // Out-of-range MTU MUST fail.
+        assert!(store.update_network_mtu(uuid, 575).is_err());
+        assert!(store.update_network_mtu(uuid, 1501).is_err());
+    }
+
     #[tokio::test]
     async fn binary_cbor_tls_control_plane_csr_and_relay_ticket_e2e() {
         let store = ControlStore::open_in_memory().unwrap();

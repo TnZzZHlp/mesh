@@ -162,7 +162,7 @@ impl WebState {
     }
 
     fn store(&self) -> Result<ControlStore, ApiError> {
-        ControlStore::open(&self.db_path).map_err(internal)
+        ControlStore::open(&self.db_path).map_err(map_control_error)
     }
 
     fn open_store(&self, query: NetworkQuery) -> Result<(ControlStore, String), ApiError> {
@@ -226,6 +226,7 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
         .route("/api/passkeys/{id}", axum::routing::delete(delete_passkey))
         .route("/api/networks", get(list_networks).post(create_network))
         .route("/api/network/ip-config", post(update_network_ip_config))
+        .route("/api/network/mtu", post(update_network_mtu))
         .route("/api/routes/update", post(update_route))
         .route("/api/peer-paths/set", post(set_peer_path))
         .route("/api/peer-paths/delete", post(delete_peer_path))

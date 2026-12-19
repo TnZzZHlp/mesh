@@ -58,7 +58,7 @@ pub struct TcpPeerConn {
     pub dial: Option<TcpDial>,
     peer_node_id: NodeId,
     negotiated_kx: Option<String>,
-    max_inner_mtu: u16,
+    max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
     ctrl_tx: mpsc::Sender<Bytes>,
     data_tx: DataTx,
     ctrl_rx: mpsc::Receiver<ControlMessage>,
@@ -76,7 +76,11 @@ impl TcpPeerConn {
     }
 
     pub fn max_inner_mtu(&self) -> u16 {
-        self.max_inner_mtu
+        self.max_inner_mtu.load(Ordering::Acquire)
+    }
+
+    pub fn set_max_inner_mtu(&self, mtu: u16) {
+        self.max_inner_mtu.store(mtu, Ordering::Release);
     }
 
     pub fn try_send_data(&self, frame: Bytes) -> Result<(), TransportError> {
@@ -113,7 +117,7 @@ impl TcpPeerConn {
         (
             TcpPeerSender {
                 peer_node_id: self.peer_node_id,
-                max_inner_mtu: Arc::new(std::sync::atomic::AtomicU16::new(self.max_inner_mtu)),
+                max_inner_mtu: self.max_inner_mtu,
                 ctrl_tx: self.ctrl_tx,
                 data_tx: self.data_tx,
                 backlog: self.backlog,
@@ -542,7 +546,7 @@ pub struct TcpPeerListener {
     _underlay_guard: Option<crate::underlay::UnderlaySocketGuard>,
     listener: TcpListener,
     server_cfg: Arc<ServerConfig>,
-    max_inner_mtu: u16,
+    max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
 }
 
 impl TcpPeerListener {
@@ -589,8 +593,16 @@ impl TcpPeerListener {
             _underlay_guard: underlay_guard,
             listener,
             server_cfg,
-            max_inner_mtu,
+            max_inner_mtu: Arc::new(std::sync::atomic::AtomicU16::new(max_inner_mtu)),
         })
+    }
+
+    pub fn set_max_inner_mtu(&self, mtu: u16) {
+        self.max_inner_mtu.store(mtu, Ordering::Release);
+    }
+
+    pub fn max_inner_mtu(&self) -> u16 {
+        self.max_inner_mtu.load(Ordering::Acquire)
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
@@ -608,7 +620,8 @@ impl TcpPeerListener {
         let (stream, remote) = self.listener.accept().await?;
         let local = normalize_socket_addr(stream.local_addr()?);
         tune_tcp_stream(&stream);
-        let conn = accept_tls_stream(stream, self.server_cfg.clone(), self.max_inner_mtu).await?;
+        let max_inner_mtu = self.max_inner_mtu.load(Ordering::Acquire);
+        let conn = accept_tls_stream(stream, self.server_cfg.clone(), max_inner_mtu).await?;
         Ok((conn, local, normalize_socket_addr(remote)))
     }
 }
@@ -709,7 +722,7 @@ struct FrameWriter {
     batch: BytesMut,
     gso: Option<(Vec<u8>, usize)>,
     offset: usize,
-    max_len: usize,
+    max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
     backlog: Arc<Backlog>,
 }
 
@@ -789,7 +802,9 @@ impl FrameWriter {
                 bytes += frame.len() + 2;
                 frame
             };
-            if !append_wire_frame(&mut self.batch, &frame, self.max_len) {
+            let max_len = MAX_CONTROL_FRAME_LEN
+                .max(DATA_HEADER_LEN + usize::from(self.max_inner_mtu.load(Ordering::Acquire)));
+            if !append_wire_frame(&mut self.batch, &frame, max_len) {
                 return Poll::Ready(false);
             }
         }
@@ -845,12 +860,13 @@ impl FrameWriter {
 
 async fn deliver_frames(
     read_buf: &mut BytesMut,
-    max_inner_mtu: u16,
+    max_inner_mtu: &std::sync::atomic::AtomicU16,
     peer_node_id: NodeId,
     ctrl_in_tx: &mpsc::Sender<ControlMessage>,
     data_in_tx: &mpsc::Sender<Vec<Bytes>>,
 ) -> bool {
     let mut frames = Vec::new();
+    let cur_mtu = max_inner_mtu.load(Ordering::Acquire);
     loop {
         if read_buf.len() < 2 {
             break;
@@ -868,7 +884,7 @@ async fn deliver_frames(
         } else {
             (
                 2,
-                match validate_tcp_frame_len(wire_len, max_inner_mtu) {
+                match validate_tcp_frame_len(wire_len, cur_mtu) {
                     Ok(n) => n,
                     Err(e) => {
                         debug!(%peer_node_id, error = %e, wire_len, "rejected oversized/invalid tcp frame length");
@@ -952,6 +968,7 @@ where
     };
     let (ctrl_in_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(CONTROL_QUEUE_CAP);
     let (data_in_tx, batches) = mpsc::channel::<Vec<Bytes>>(16);
+    let shared_mtu = Arc::new(std::sync::atomic::AtomicU16::new(max_inner_mtu));
     let mut writer = FrameWriter {
         control,
         data,
@@ -959,9 +976,10 @@ where
         batch: BytesMut::with_capacity(WRITE_BUFFER_CAP),
         gso: None,
         offset: 0,
-        max_len: MAX_CONTROL_FRAME_LEN.max(DATA_HEADER_LEN + usize::from(max_inner_mtu)),
+        max_inner_mtu: shared_mtu.clone(),
         backlog: backlog.clone(),
     };
+    let rx_mtu = shared_mtu.clone();
 
     tokio::spawn(async move {
         #[cfg(target_os = "linux")]
@@ -1031,7 +1049,7 @@ where
                 }
                 let mut deliver = pin!(deliver_frames(
                     &mut read_buf,
-                    max_inner_mtu,
+                    &rx_mtu,
                     peer_node_id,
                     &ctrl_in_tx,
                     &data_in_tx
@@ -1062,7 +1080,7 @@ where
         dial: None,
         peer_node_id,
         negotiated_kx,
-        max_inner_mtu,
+        max_inner_mtu: shared_mtu,
         ctrl_tx,
         data_tx,
         ctrl_rx,
@@ -1167,6 +1185,86 @@ mod tests {
                     receive(&mut b_rx.data_rx, 1)
                 );
             });
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hot_update_mtu_allows_1280_on_existing_and_new_connections() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let ca = NetworkCa::generate("mtu-hot-update").unwrap();
+            let a = DeviceIdentity::from_secret_bytes([11; 32]);
+            let b = DeviceIdentity::from_secret_bytes([12; 32]);
+            let server =
+                build_server_config(&ca.issue_member_cert(&b).unwrap(), ALPN_MESH_DATA).unwrap();
+            let client =
+                build_client_config(&ca.issue_member_cert(&a).unwrap(), ALPN_MESH_DATA).unwrap();
+
+            let listener = TcpPeerListener::bind("127.0.0.1:0".parse().unwrap(), server, 1200)
+                .await
+                .unwrap();
+            assert_eq!(listener.max_inner_mtu(), 1200);
+
+            let connect = connect_tcp_peer(
+                listener.local_addr().unwrap(),
+                b.node_id(),
+                client.clone(),
+                1200,
+            );
+            let (a_conn, b_conn) = tokio::join!(connect, listener.accept());
+            let (a_tx, mut a_rx) = a_conn.unwrap().split();
+            let (b_tx, mut b_rx) = b_conn.unwrap().0.split();
+
+            let payload_v6 = vec![0x60u8; 1280];
+
+            // At MTU 1200, try_send_ip_batch MUST reject a 1280-byte IPv6 payload.
+            assert!(
+                a_tx.try_send_ip_batch(&[(DataHeader::new(0, 1, 1, 1), payload_v6.as_slice())])
+                    .is_err()
+            );
+
+            // Hot-upgrade existing TCP connection from 1200 -> 1280 on both sides.
+            a_tx.set_max_inner_mtu(1280);
+            b_tx.set_max_inner_mtu(1280);
+
+            a_tx.try_send_ip_batch(&[(DataHeader::new(0, 2, 1, 2), payload_v6.as_slice())])
+                .unwrap();
+            let got_b = b_rx.data_rx.recv().await.unwrap();
+            let (hdr_b, decoded_b) = decode_data_frame(&got_b, 1280).unwrap();
+            assert_eq!(hdr_b.packet_seq, 2);
+            assert_eq!(decoded_b.len(), 1280);
+
+            b_tx.try_send_ip_batch(&[(DataHeader::new(0, 3, 1, 3), payload_v6.as_slice())])
+                .unwrap();
+            let got_a = a_rx.data_rx.recv().await.unwrap();
+            let (hdr_a, decoded_a) = decode_data_frame(&got_a, 1280).unwrap();
+            assert_eq!(hdr_a.packet_seq, 3);
+            assert_eq!(decoded_a.len(), 1280);
+
+            // Hot-downgrade back to 1200: 1280-byte IP batch MUST be rejected again.
+            a_tx.set_max_inner_mtu(1200);
+            assert!(
+                a_tx.try_send_ip_batch(&[(DataHeader::new(0, 4, 1, 4), payload_v6.as_slice())])
+                    .is_err()
+            );
+
+            // Hot-upgrade listener and verify subsequent accepted connections inherit 1280.
+            listener.set_max_inner_mtu(1280);
+            assert_eq!(listener.max_inner_mtu(), 1280);
+            let connect2 =
+                connect_tcp_peer(listener.local_addr().unwrap(), b.node_id(), client, 1280);
+            let (a2, b2) = tokio::join!(connect2, listener.accept());
+            let (a2_tx, _a2_rx) = a2.unwrap().split();
+            let (b2_tx, mut b2_rx) = b2.unwrap().0.split();
+            assert_eq!(b2_tx.max_inner_mtu(), 1280);
+            a2_tx
+                .try_send_ip_batch(&[(DataHeader::new(0, 5, 1, 5), payload_v6.as_slice())])
+                .unwrap();
+            let got2 = b2_rx.data_rx.recv().await.unwrap();
+            let (hdr2, decoded2) = decode_data_frame(&got2, 1280).unwrap();
+            assert_eq!(hdr2.packet_seq, 5);
+            assert_eq!(decoded2.len(), 1280);
         })
         .await
         .unwrap();

@@ -54,17 +54,19 @@ impl NodeRuntimeHandle {
     ) -> Result<()> {
         let _guard = self.policy_lock.lock().await;
         let snap = self.diagnostics.snapshot.read().await;
+        let effective_mtu = self.diagnostics.mtu.load(Ordering::Acquire);
+        let routing_snap = super::effective_routing_snapshot(&snap, effective_mtu);
         let configured = node.unwrap_or(*self.diagnostics.exit_node.read().await);
         let mut rt = build_routing_table(
-            &snap,
-            resolve_exit_node(self.diagnostics.local_node_id, configured, &snap),
+            &routing_snap,
+            resolve_exit_node(self.diagnostics.local_node_id, configured, &routing_snap),
         )?;
         let mut current = self.exit_policy.rules.write().await;
         let next = rules.as_ref().unwrap_or(&current);
         let tun = self.tun.borrow().clone();
         let mut table = self.routing_table.write().await;
         self.exit_policy
-            .apply(tun.as_deref(), &snap, &mut rt, next)?;
+            .apply(tun.as_deref(), &routing_snap, &mut rt, next)?;
         if persist {
             let mut state = self.saved_state.lock().await;
             let mut updated = state.clone();
@@ -72,7 +74,7 @@ impl NodeRuntimeHandle {
             updated.exit_bypass = next.config.clone();
             if let Err(err) = updated.save(&self.state_path) {
                 self.exit_policy
-                    .apply(tun.as_deref(), &snap, &mut table, &current)?;
+                    .apply(tun.as_deref(), &routing_snap, &mut table, &current)?;
                 return Err(err);
             }
             *state = updated;
