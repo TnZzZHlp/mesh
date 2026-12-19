@@ -169,6 +169,7 @@ class ProfileRepository(private val root: File, private val cipher: CipherProvid
     inner class Session internal constructor(val profile: Profile, initial: String) : AutoCloseable {
         private val sha256 = MessageDigest.getInstance("SHA-256")
         private var saved = sha256.digest(initial.toByteArray())
+        private var revoked = false
         val identity = runtime.resolve("identity.pem")
         val network = runtime.resolve("network.json")
 
@@ -177,8 +178,44 @@ class ProfileRepository(private val root: File, private val cipher: CipherProvid
             erase(identity)
         }
 
+        fun invalidateCachedSnapshot() = synchronized(this@ProfileRepository) {
+            check(session === this)
+            revoked = true
+            stripCachedSnapshotFromProfile()
+        }
+
+        private fun stripCachedSnapshotFromProfile() {
+            val record = read(profile.id)
+            val json = org.json.JSONObject(record.network)
+            var changed = false
+            if (network.exists()) {
+                runCatching {
+                    val runtimeRev = org.json.JSONObject(network.readText()).optLong("max_revision", 0L)
+                    if (runtimeRev > json.optLong("max_revision", 0L)) {
+                        json.put("max_revision", runtimeRev)
+                        changed = true
+                    }
+                }
+            }
+            if (json.has("cached_snapshot") && !json.isNull("cached_snapshot")) {
+                json.remove("cached_snapshot")
+                changed = true
+            }
+            if (changed) {
+                val cleaned = json.toString()
+                write(record.copy(network = cleaned))
+                saved = sha256.digest(cleaned.toByteArray())
+            }
+        }
+
         fun checkpoint() = synchronized(this@ProfileRepository) {
             check(session === this)
+            if (revoked || !network.exists()) {
+                // Revocation is latched (or runtime deleted network.json to fail-closed):
+                // never restore a cached snapshot from disk into encrypted profile storage.
+                stripCachedSnapshotFromProfile()
+                return
+            }
             val bytes = network.readBytes()
             val digest = sha256.digest(bytes)
             if (!saved.contentEquals(digest)) {

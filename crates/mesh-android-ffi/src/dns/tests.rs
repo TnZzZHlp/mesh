@@ -14,6 +14,7 @@ fn member(id: u8, name: &str) -> MemberRecord {
         roles: vec![],
         nickname: Some(name.into()),
         virtual_ip: Ipv4Addr::new(10, 203, 0, id),
+        managed_ips: vec![],
     }
 }
 

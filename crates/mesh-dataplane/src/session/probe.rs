@@ -126,6 +126,10 @@ impl PeerSession {
         self.peer_capabilities.load(Ordering::Relaxed) & mesh_protocol::CAP_MESH_PING != 0
     }
 
+    pub fn peer_supports_forward_v2(&self) -> bool {
+        self.peer_capabilities.load(Ordering::Relaxed) & mesh_protocol::CAP_FORWARD_V2 != 0
+    }
+
     fn selected(&self) -> Option<(PathDiagnostic, PathSender)> {
         let st = self.tx.lock().unwrap();
         let i = st.scheduler.interactive_path(&st.path_stats)?;

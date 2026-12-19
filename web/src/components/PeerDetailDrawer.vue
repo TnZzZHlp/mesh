@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { ms, rate, type PeerRow } from '@/services/topology'
 import LocalPathEditor from '@/components/LocalPathEditor.vue'
 import type { MeshStore } from '@/composables/useMesh'
@@ -16,6 +16,11 @@ const emit = defineEmits<{ close: [] }>()
 const detailed = ref(false)
 const hideDown = ref(false)
 const closeBtn = ref<HTMLButtonElement | null>(null)
+const extraIps = computed(() => {
+  const p = props.peer
+  if (!p?.managed_ips?.length) return []
+  return p.managed_ips.filter(ip => ip !== p.virtual_ip && !ip.startsWith(`${p.virtual_ip}/`))
+})
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && props.peer) {
@@ -82,6 +87,13 @@ onUnmounted(() => {
               <div class="drawer-meta-cell">
                 <span class="kpi-label">虚拟 IP</span>
                 <CopyValue :value="peer.virtual_ip" />
+                <span
+                  v-for="extra in extraIps"
+                  :key="extra"
+                  class="sub mono"
+                >
+                  {{ extra }}
+                </span>
               </div>
               <div class="drawer-meta-cell">
                 <span class="kpi-label">Node ID</span>

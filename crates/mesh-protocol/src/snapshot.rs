@@ -1,13 +1,12 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ed25519_dalek::SigningKey;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 
 use crate::cbor::{from_cbor, to_deterministic_cbor};
 use crate::error::ProtocolError;
-use crate::identity::{
-    sign_with_domain, verify_with_domain, NodeId, RootKeyFingerprint,
-};
+use crate::identity::{NodeId, RootKeyFingerprint, sign_with_domain, verify_with_domain};
 use crate::network_id::NetworkKey;
 
 pub const SNAPSHOT_DOMAIN: &[u8] = b"mesh-snapshot-v1";
@@ -22,12 +21,146 @@ pub enum MemberRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ipv4Pool {
+    pub cidr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<Ipv4Addr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ipv6Pool {
+    pub cidr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Ipv6Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<Ipv6Addr>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpAssignmentConfig {
+    pub ipv4_auto_assign: bool,
+    #[serde(default)]
+    pub ipv4_pools: Vec<Ipv4Pool>,
+    pub ipv6_rfc4193: bool,
+    pub ipv6_auto_assign: bool,
+    #[serde(default)]
+    pub ipv6_pools: Vec<Ipv6Pool>,
+}
+
+impl IpAssignmentConfig {
+    pub fn from_legacy_cidr(cidr: &str) -> Self {
+        let trimmed = cidr.trim();
+        if trimmed.is_empty() {
+            return Self::default();
+        }
+        Self {
+            ipv4_auto_assign: true,
+            ipv4_pools: vec![Ipv4Pool {
+                cidr: trimmed.to_string(),
+                start: None,
+                end: None,
+            }],
+            ipv6_rfc4193: false,
+            ipv6_auto_assign: false,
+            ipv6_pools: vec![],
+        }
+    }
+
+    pub fn has_ipv6(&self) -> bool {
+        self.ipv6_rfc4193 || !self.ipv6_pools.is_empty()
+    }
+
+    pub fn primary_ipv4_cidr(&self) -> Option<&str> {
+        self.ipv4_pools.first().map(|p| p.cidr.as_str())
+    }
+}
+
+/// Deterministic ZeroTier-style RFC4193 ULA `/88` prefix for a network:
+/// `fd<network_uuid[0..8]>:9993::/88`.
+pub fn rfc4193_prefix(network_uuid: &[u8; 16]) -> Ipv6Net {
+    let mut octets = [0u8; 16];
+    octets[0] = 0xfd;
+    octets[1..9].copy_from_slice(&network_uuid[0..8]);
+    octets[9] = 0x99;
+    octets[10] = 0x93;
+    Ipv6Net::new(Ipv6Addr::from(octets), 88).expect("valid /88 prefix")
+}
+
+/// Deterministic ZeroTier-style RFC4193 ULA `/88` address for a member:
+/// `fd<network_uuid[0..8]>:9993:<node_id[0..5]>/88`.
+pub fn rfc4193_address(network_uuid: &[u8; 16], node_id: &NodeId) -> Ipv6Net {
+    let mut octets = [0u8; 16];
+    octets[0] = 0xfd;
+    octets[1..9].copy_from_slice(&network_uuid[0..8]);
+    octets[9] = 0x99;
+    octets[10] = 0x93;
+    octets[11..16].copy_from_slice(&node_id.0[0..5]);
+    Ipv6Net::new(Ipv6Addr::from(octets), 88).expect("valid /88 address")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberRecord {
     pub node_id: NodeId,
     pub ed25519_pubkey: [u8; 32],
     pub virtual_ip: Ipv4Addr,
     pub roles: Vec<MemberRole>,
     pub nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_ips: Vec<String>,
+}
+
+impl MemberRecord {
+    /// Return all effective managed IP/prefix entries for this member.
+    /// Falls back to legacy `virtual_ip` + `fallback_v4_prefix` for older snapshots.
+    pub fn effective_ips(&self, fallback_v4_prefix: u8) -> Vec<IpNet> {
+        if !self.managed_ips.is_empty() {
+            let parsed: Vec<IpNet> = self
+                .managed_ips
+                .iter()
+                .filter_map(|s| s.parse::<IpNet>().ok())
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        if !self.virtual_ip.is_unspecified() {
+            if let Ok(net) = Ipv4Net::new(self.virtual_ip, fallback_v4_prefix) {
+                return vec![IpNet::V4(net)];
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn primary_ipv4(&self) -> Option<Ipv4Addr> {
+        for raw in &self.managed_ips {
+            if let Ok(IpNet::V4(v4)) = raw.parse::<IpNet>() {
+                return Some(v4.addr());
+            }
+        }
+        (!self.virtual_ip.is_unspecified()).then_some(self.virtual_ip)
+    }
+
+    pub fn primary_ipv6(&self) -> Option<Ipv6Addr> {
+        for raw in &self.managed_ips {
+            if let Ok(IpNet::V6(v6)) = raw.parse::<IpNet>() {
+                return Some(v6.addr());
+            }
+        }
+        None
+    }
+
+    pub fn has_ip(&self, ip: IpAddr) -> bool {
+        if !self.managed_ips.is_empty() {
+            return self
+                .managed_ips
+                .iter()
+                .filter_map(|s| s.parse::<IpNet>().ok())
+                .any(|net| net.addr() == ip);
+        }
+        matches!(ip, IpAddr::V4(v4) if !self.virtual_ip.is_unspecified() && self.virtual_ip == v4)
+    }
 }
 
 /// Admin-approved single-owner subnet route.
@@ -79,6 +212,8 @@ pub struct NetworkSnapshot {
     pub routes: Vec<RouteRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_path_overrides: Vec<PeerPathOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_config: Option<IpAssignmentConfig>,
 }
 
 impl NetworkSnapshot {
@@ -89,12 +224,63 @@ impl NetworkSnapshot {
         }
     }
 
+    pub fn effective_ip_config(&self) -> IpAssignmentConfig {
+        self.ip_config
+            .clone()
+            .unwrap_or_else(|| IpAssignmentConfig::from_legacy_cidr(&self.network_cidr))
+    }
+
+    pub fn fallback_v4_prefix(&self) -> u8 {
+        self.network_cidr
+            .parse::<Ipv4Net>()
+            .map(|n| n.prefix_len())
+            .unwrap_or(24)
+    }
+
+    pub fn overlay_cidrs(&self) -> Vec<IpNet> {
+        fn push_unique(out: &mut Vec<IpNet>, net: IpNet) {
+            let trunc = net.trunc();
+            if !out.contains(&trunc) {
+                out.push(trunc);
+            }
+        }
+        let cfg = self.effective_ip_config();
+        let mut out = Vec::new();
+        for pool in &cfg.ipv4_pools {
+            if let Ok(net) = pool.cidr.parse::<Ipv4Net>() {
+                push_unique(&mut out, IpNet::V4(net));
+            }
+        }
+        if cfg.ipv6_rfc4193 {
+            push_unique(&mut out, IpNet::V6(rfc4193_prefix(&self.network_uuid)));
+        }
+        for pool in &cfg.ipv6_pools {
+            if let Ok(net) = pool.cidr.parse::<Ipv6Net>() {
+                push_unique(&mut out, IpNet::V6(net));
+            }
+        }
+        if out.is_empty() {
+            if let Ok(net) = self.network_cidr.parse::<Ipv4Net>() {
+                push_unique(&mut out, IpNet::V4(net));
+            }
+        }
+        // Protect active members' retained/static prefixes (e.g., from an earlier pool before CIDR change)
+        let fallback_pfx = self.fallback_v4_prefix();
+        for m in &self.members {
+            for net in m.effective_ips(fallback_pfx) {
+                push_unique(&mut out, net);
+            }
+        }
+        out
+    }
+
     pub fn member_by_node_id(&self, node_id: &NodeId) -> Option<&MemberRecord> {
         self.members.iter().find(|m| &m.node_id == node_id)
     }
 
-    pub fn member_by_ip(&self, ip: Ipv4Addr) -> Option<&MemberRecord> {
-        self.members.iter().find(|m| m.virtual_ip == ip)
+    pub fn member_by_ip(&self, ip: impl Into<IpAddr>) -> Option<&MemberRecord> {
+        let ip = ip.into();
+        self.members.iter().find(|m| m.has_ip(ip))
     }
 }
 
@@ -176,11 +362,9 @@ impl SignerDelegation {
                 now,
             });
         }
-        let sig: [u8; 64] = self
-            .root_signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| ProtocolError::CryptoError("invalid delegation signature length".into()))?;
+        let sig: [u8; 64] = self.root_signature.as_slice().try_into().map_err(|_| {
+            ProtocolError::CryptoError("invalid delegation signature length".into())
+        })?;
         let payload = Self::signing_payload(
             self.version,
             &self.network_uuid,
@@ -190,7 +374,12 @@ impl SignerDelegation {
             self.issued_at,
             self.expires_at,
         )?;
-        verify_with_domain(&self.root_pubkey, SNAPSHOT_DELEGATION_DOMAIN, &payload, &sig)
+        verify_with_domain(
+            &self.root_pubkey,
+            SNAPSHOT_DELEGATION_DOMAIN,
+            &payload,
+            &sig,
+        )
     }
 
     fn signing_payload(
@@ -259,13 +448,13 @@ impl SignedSnapshot {
         now: i64,
         state: Option<&mut SnapshotVerifierState>,
     ) -> Result<NetworkSnapshot, ProtocolError> {
-        self.delegation.verify(expected_key, "snapshot-signer", now)?;
+        self.delegation
+            .verify(expected_key, "snapshot-signer", now)?;
 
-        let sig: [u8; 64] = self
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| ProtocolError::CryptoError("invalid snapshot signature length".into()))?;
+        let sig: [u8; 64] =
+            self.signature.as_slice().try_into().map_err(|_| {
+                ProtocolError::CryptoError("invalid snapshot signature length".into())
+            })?;
         verify_with_domain(
             &self.delegation.signer_pubkey,
             SNAPSHOT_DOMAIN,
@@ -354,12 +543,16 @@ impl SignedBootstrapManifest {
                 "bootstrap manifest root_pubkey mismatch".into(),
             ));
         }
-        let sig: [u8; 64] = self
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| ProtocolError::CryptoError("invalid bootstrap signature length".into()))?;
-        verify_with_domain(&self.root_pubkey, BOOTSTRAP_DOMAIN, &self.payload_cbor, &sig)?;
+        let sig: [u8; 64] =
+            self.signature.as_slice().try_into().map_err(|_| {
+                ProtocolError::CryptoError("invalid bootstrap signature length".into())
+            })?;
+        verify_with_domain(
+            &self.root_pubkey,
+            BOOTSTRAP_DOMAIN,
+            &self.payload_cbor,
+            &sig,
+        )?;
 
         let manifest: BootstrapManifest = from_cbor(&self.payload_cbor)?;
         if manifest.version != 1 {

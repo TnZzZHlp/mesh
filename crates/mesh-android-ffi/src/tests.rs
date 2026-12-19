@@ -117,12 +117,14 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
             virtual_ip: ip,
             roles: vec![MemberRole::Member],
             nickname: Some("Phone".into()),
+            managed_ips: vec![],
         }],
         routes: vec![RouteRecord {
             cidr: "192.168.20.0/24".into(),
             gateway_node_id: member.node_id(),
             snat_enabled: false,
         }],
+        ip_config: None,
     };
     let cert = mesh_transport::NetworkCa::generate("offline")?.issue_member_cert(&member)?;
     let state = mesh_node::NodeNetworkState {

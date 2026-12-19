@@ -10,8 +10,8 @@ mod windows_exit;
 pub use device::{MeshTun, TunConfig};
 pub use error::TunError;
 pub use routes::{
-    OwnedRouteTracker, RoutingTable, check_local_route_conflict, networks_overlap,
-    validate_subnet_routes,
+    OwnedRouteTracker, RoutingTable, check_local_route_conflict, ip_networks_overlap,
+    networks_overlap, validate_subnet_routes,
 };
 
 #[cfg(test)]
@@ -160,22 +160,27 @@ mod tests {
     fn route_validation_rejects_default_and_overlaps() {
         let gw1 = DeviceIdentity::from_secret_bytes([10u8; 32]).node_id();
         let gw2 = DeviceIdentity::from_secret_bytes([11u8; 32]).node_id();
-        let overlay: ipnet::Ipv4Net = "10.203.0.0/24".parse().unwrap();
+        let overlay: [ipnet::IpNet; 2] = [
+            "10.203.0.0/24".parse().unwrap(),
+            "fd12:3456:789a::/88".parse().unwrap(),
+        ];
 
-        // Default route forbidden
-        let res = validate_subnet_routes(
-            overlay,
-            &[RouteRecord {
-                cidr: "0.0.0.0/0".into(),
-                gateway_node_id: gw1,
-                snat_enabled: false,
-            }],
-        );
-        assert!(res.is_err());
+        // Default routes forbidden (IPv4 & IPv6)
+        for def in ["0.0.0.0/0", "::/0"] {
+            let res = validate_subnet_routes(
+                &overlay,
+                &[RouteRecord {
+                    cidr: def.into(),
+                    gateway_node_id: gw1,
+                    snat_enabled: false,
+                }],
+            );
+            assert!(res.is_err());
+        }
 
         // Overlapping routes from different gateways forbidden
         let res2 = validate_subnet_routes(
-            overlay,
+            &overlay,
             &[
                 RouteRecord {
                     cidr: "192.168.10.0/24".into(),
@@ -190,5 +195,42 @@ mod tests {
             ],
         );
         assert!(matches!(res2, Err(TunError::OverlappingRoute { .. })));
+
+        // Valid IPv6 subnet route passes
+        let res3 = validate_subnet_routes(
+            &overlay,
+            &[RouteRecord {
+                cidr: "fd00:abcd::/48".into(),
+                gateway_node_id: gw1,
+                snat_enabled: false,
+            }],
+        );
+        assert_eq!(res3.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dual_stack_routing_table_ipv6_lookup_and_acl() {
+        use std::net::{IpAddr, Ipv6Addr};
+        let a = DeviceIdentity::from_secret_bytes([21u8; 32]).node_id();
+        let gw = DeviceIdentity::from_secret_bytes([22u8; 32]).node_id();
+        let v6_a: Ipv6Addr = "fd12:3456::1".parse().unwrap();
+        let rt = RoutingTable::new(
+            [(IpAddr::V6(v6_a), a)],
+            vec![("fd00:cafe::/48".parse().unwrap(), gw)],
+        )
+        .with_overlay_cidrs(vec!["fd12:3456::/64".parse().unwrap()]);
+
+        assert_eq!(rt.lookup(v6_a), Some(a));
+        assert_eq!(
+            rt.lookup("fd12:3456::999".parse::<Ipv6Addr>().unwrap()),
+            None
+        );
+        assert_eq!(
+            rt.lookup("fd00:cafe::42".parse::<Ipv6Addr>().unwrap()),
+            Some(gw)
+        );
+        assert!(rt.is_source_authorized(&a, v6_a));
+        assert!(!rt.is_source_authorized(&gw, v6_a));
+        assert!(rt.is_source_authorized(&gw, "fd00:cafe::42".parse::<Ipv6Addr>().unwrap()));
     }
 }

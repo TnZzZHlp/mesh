@@ -8,6 +8,8 @@ use crate::identity::{NodeId, RootKeyFingerprint};
 /// Capability bitmask advertised in PeerHello.
 pub const CAP_TCP_MULTI_LANE: u32 = 1 << 5;
 pub const CAP_TCP_DATA_LANE: u32 = 1 << 6;
+// Note: bits 7..=8 are reserved by TCP multi-lane slot encoding (`SLOT_SHIFT = 7`).
+pub const CAP_FORWARD_V2: u32 = 1 << 9;
 pub const CAP_MESH_PING: u32 = 1 << 3;
 pub const CAP_QUIC_DATAGRAM: u32 = 1 << 0;
 pub const CAP_TCP_FRAMED: u32 = 1 << 1;

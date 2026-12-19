@@ -25,6 +25,8 @@ use crate::tcp::normalize_socket_addr;
 
 const UDP_SOCK_BUF_BYTES: usize = 8 * 1024 * 1024;
 pub const QUIC_DGRAM_BUF_BYTES: usize = 512 * 1024;
+/// Minimum usable QUIC datagram payload accepted at handshake before PLPMTUD probes larger MTUs.
+const MIN_QUIC_HANDSHAKE_PAYLOAD: usize = 1000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct QuicPathStats {
@@ -296,11 +298,12 @@ impl QuicTransport {
             .max_datagram_size()
             .unwrap_or(0)
             .saturating_sub(DATA_HEADER_LEN);
-        if usable < usize::from(required_inner_mtu) {
+        let min_required = usize::from(required_inner_mtu).min(MIN_QUIC_HANDSHAKE_PAYLOAD);
+        if usable < min_required {
             conn.close(2u32.into(), b"mtu too small");
             return Err(TransportError::MtuTooSmall {
                 usable,
-                required: usize::from(required_inner_mtu),
+                required: min_required,
             });
         }
 
@@ -332,11 +335,12 @@ impl QuicTransport {
             .max_datagram_size()
             .unwrap_or(0)
             .saturating_sub(DATA_HEADER_LEN);
-        if usable < usize::from(required_inner_mtu) {
+        let min_required = usize::from(required_inner_mtu).min(MIN_QUIC_HANDSHAKE_PAYLOAD);
+        if usable < min_required {
             conn.close(2u32.into(), b"mtu too small");
             return Err(TransportError::MtuTooSmall {
                 usable,
-                required: usize::from(required_inner_mtu),
+                required: min_required,
             });
         }
 

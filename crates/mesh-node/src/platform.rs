@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use mesh_tun::{MeshTun, TunConfig};
 use std::{
     collections::BTreeSet,
@@ -65,7 +65,8 @@ pub trait RouteReconciler: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
-    fn reconcile(&self, tun: Option<&MeshTun>, desired: &BTreeSet<Ipv4Net>) -> Result<()>;
+    fn reconcile(&self, tun: Option<&MeshTun>, desired: &BTreeSet<IpNet>) -> Result<()>;
+    fn on_local_config_changed(&self, _ips: &[IpNet], _overlay_cidrs: &[IpNet], _mtu: u16) {}
 }
 pub struct SystemRoutes;
 impl RouteReconciler for SystemRoutes {
@@ -81,15 +82,15 @@ impl RouteReconciler for SystemRoutes {
         }
         Ok(())
     }
-    fn reconcile(&self, tun: Option<&MeshTun>, desired: &BTreeSet<Ipv4Net>) -> Result<()> {
+    fn reconcile(&self, tun: Option<&MeshTun>, desired: &BTreeSet<IpNet>) -> Result<()> {
         if let Some(tun) = tun {
             tun.reconcile_subnet_routes(desired)?;
         }
         Ok(())
     }
 }
-impl<F: Fn(&BTreeSet<Ipv4Net>) -> Result<()> + Send + Sync> RouteReconciler for F {
-    fn reconcile(&self, _: Option<&MeshTun>, desired: &BTreeSet<Ipv4Net>) -> Result<()> {
+impl<F: Fn(&BTreeSet<IpNet>) -> Result<()> + Send + Sync> RouteReconciler for F {
+    fn reconcile(&self, _: Option<&MeshTun>, desired: &BTreeSet<IpNet>) -> Result<()> {
         self(desired)
     }
 }

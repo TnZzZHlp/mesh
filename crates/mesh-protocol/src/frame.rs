@@ -256,8 +256,189 @@ pub fn advance_forward_frame(buf: &[u8], mtu: u16) -> Result<(Ipv4Addr, Bytes), 
     ))
 }
 
+pub type NodeTag = [u8; 8];
+pub const FORWARD_V2_AUTH_TAG_LEN: usize = 16;
+pub const FORWARD_V2_BASE_HEADER_LEN: usize = 12 + FORWARD_V2_AUTH_TAG_LEN; // kind(1) + hop_idx(1) + hop_count(1) + ttl(1) + src_tag(8) + auth_tag(16)
+pub const MAX_FORWARD_V2_HEADER_LEN: usize = FORWARD_V2_BASE_HEADER_LEN + MAX_FORWARD_HOPS * 8;
+
+/// Derive a symmetric 32-byte end-to-end authentication key between `local` and `peer_ed25519_pubkey`
+/// within `network_uuid` via X25519 ECDH converted from their Ed25519 identity keys.
+pub fn derive_forward_pair_key(
+    local: &ed25519_dalek::SigningKey,
+    peer_ed25519_pubkey: &[u8; 32],
+    network_uuid: &[u8; 16],
+) -> Result<[u8; 32], ProtocolError> {
+    use curve25519_dalek::scalar::Scalar;
+    use sha2::{Digest, Sha256};
+
+    let peer_vk = ed25519_dalek::VerifyingKey::from_bytes(peer_ed25519_pubkey)
+        .map_err(|e| ProtocolError::CryptoError(format!("invalid peer ed25519 pubkey: {e}")))?;
+    let peer_mont = peer_vk.to_montgomery();
+    let mut scalar_bytes = local.to_scalar_bytes();
+    scalar_bytes[0] &= 248;
+    scalar_bytes[31] &= 127;
+    scalar_bytes[31] |= 64;
+    let scalar = Scalar::from_bytes_mod_order(scalar_bytes);
+    let shared = (scalar * peer_mont).to_bytes();
+
+    let mut h = Sha256::new();
+    h.update(b"mesh-forward-v2-auth-v1");
+    h.update(network_uuid);
+    h.update(shared);
+    Ok(h.finalize().into())
+}
+
+fn hmac_sha256_16(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    for p in parts {
+        inner.update(p);
+    }
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let full = outer.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// Compute end-to-end 128-bit HMAC-SHA256 authentication tag for a ForwardV2 packet.
+pub fn compute_forward_v2_mac(
+    pair_key: &[u8; 32],
+    src_tag: &NodeTag,
+    dst_tag: &NodeTag,
+    payload: &[u8],
+) -> [u8; 16] {
+    hmac_sha256_16(pair_key, &[b"mesh-fwd2-mac", src_tag, dst_tag, payload])
+}
+
+/// Constant-time verification of a ForwardV2 end-to-end authentication tag.
+pub fn verify_forward_v2_mac(
+    pair_key: &[u8; 32],
+    src_tag: &NodeTag,
+    dst_tag: &NodeTag,
+    payload: &[u8],
+    tag: &[u8; 16],
+) -> bool {
+    let expected = compute_forward_v2_mac(pair_key, src_tag, dst_tag, payload);
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(tag.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// IP-agnostic multi-hop forwarding header keyed by 8-byte NodeId tags with end-to-end MAC.
+/// Works identically for IPv4-only, IPv6-only, and dual-stack peers, and survives peer IP changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForwardHeaderV2 {
+    pub kind: FrameKind,
+    pub hop_idx: u8,
+    pub hop_count: u8,
+    pub ttl: u8,
+    pub src_tag: NodeTag,
+    pub auth_tag: [u8; FORWARD_V2_AUTH_TAG_LEN],
+    pub hops: [NodeTag; MAX_FORWARD_HOPS],
+}
+
+impl ForwardHeaderV2 {
+    fn validate(&self, size: usize, mtu: u16) -> Result<(), ProtocolError> {
+        if self.kind != FrameKind::ForwardV2
+            || self.hop_idx >= self.hop_count
+            || self.hop_count as usize > MAX_FORWARD_HOPS
+            || self.ttl == 0
+            || size == 0
+        {
+            return Err(ProtocolError::InvalidForward);
+        }
+        if size > mtu as usize {
+            return Err(ProtocolError::FrameTooLarge {
+                size,
+                limit: mtu as usize,
+            });
+        }
+        Ok(())
+    }
+}
+
+pub fn encode_forward_v2_frame(
+    h: &ForwardHeaderV2,
+    payload: &[u8],
+    mtu: u16,
+) -> Result<Bytes, ProtocolError> {
+    h.validate(payload.len(), mtu)?;
+    let mut buf = BytesMut::with_capacity(
+        FORWARD_V2_BASE_HEADER_LEN + h.hop_count as usize * 8 + payload.len(),
+    );
+    buf.extend_from_slice(&[h.kind as u8, h.hop_idx, h.hop_count, h.ttl]);
+    buf.extend_from_slice(&h.src_tag);
+    buf.extend_from_slice(&h.auth_tag);
+    for tag in &h.hops[..h.hop_count as usize] {
+        buf.extend_from_slice(tag);
+    }
+    buf.extend_from_slice(payload);
+    Ok(buf.freeze())
+}
+
+pub fn decode_forward_v2_frame(
+    buf: &[u8],
+    mtu: u16,
+) -> Result<(ForwardHeaderV2, &[u8]), ProtocolError> {
+    if buf.len() < FORWARD_V2_BASE_HEADER_LEN {
+        return Err(ProtocolError::InvalidForward);
+    }
+    let end = FORWARD_V2_BASE_HEADER_LEN + buf[2] as usize * 8;
+    let payload = buf.get(end..).ok_or(ProtocolError::InvalidForward)?;
+    let mut src_tag = [0u8; 8];
+    src_tag.copy_from_slice(&buf[4..12]);
+    let mut auth_tag = [0u8; FORWARD_V2_AUTH_TAG_LEN];
+    auth_tag.copy_from_slice(&buf[12..28]);
+    let mut h = ForwardHeaderV2 {
+        kind: FrameKind::try_from(buf[0])?,
+        hop_idx: buf[1],
+        hop_count: buf[2],
+        ttl: buf[3],
+        src_tag,
+        auth_tag,
+        hops: [[0u8; 8]; MAX_FORWARD_HOPS],
+    };
+    h.validate(payload.len(), mtu)?;
+    for (slot, bytes) in h
+        .hops
+        .iter_mut()
+        .zip(buf[FORWARD_V2_BASE_HEADER_LEN..end].chunks_exact(8))
+    {
+        slot.copy_from_slice(bytes);
+    }
+    Ok((h, payload))
+}
+
+pub fn advance_forward_v2_frame(buf: &[u8], mtu: u16) -> Result<(NodeTag, Bytes), ProtocolError> {
+    let (mut h, payload) = decode_forward_v2_frame(buf, mtu)?;
+    if h.ttl <= 1 || h.hop_idx + 1 >= h.hop_count {
+        return Err(ProtocolError::InvalidForward);
+    }
+    h.hop_idx += 1;
+    h.ttl -= 1;
+    Ok((
+        h.hops[h.hop_idx as usize],
+        encode_forward_v2_frame(&h, payload, mtu)?,
+    ))
+}
+
 pub const PROTOCOL_VERSION: u8 = 1;
-pub const DEFAULT_INNER_MTU: u16 = 1120;
+pub const DEFAULT_INNER_MTU: u16 = 1280;
+pub const IPV6_MIN_MTU: u16 = 1280;
 pub const DATA_HEADER_LEN: usize = 24;
 pub const CONTROL_HEADER_LEN: usize = 4;
 pub const MAX_CONTROL_FRAME_LEN: usize = 16 * 1024; // 16 KiB
@@ -275,6 +456,7 @@ pub enum FrameKind {
     Control = 2,
     Forward = 3,
     Ping = 4,
+    ForwardV2 = 5,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -286,6 +468,7 @@ impl TryFrom<u8> for FrameKind {
             2 => Ok(Self::Control),
             3 => Ok(Self::Forward),
             4 => Ok(Self::Ping),
+            5 => Ok(Self::ForwardV2),
             other => Err(ProtocolError::InvalidFrameKind(other)),
         }
     }

@@ -117,9 +117,9 @@ async function confirmDelete() {
     <ModalDialog :open="modalOpen" :title="oldCidr ? '编辑子网路由' : '新增子网路由'" width="440px" @close="modalOpen = false">
       <form class="form-stack" @submit.prevent="submit">
         <label class="field">
-          <span>目标网段 (CIDR)</span>
-          <input v-model.trim="cidr" required placeholder="例如 192.168.10.0/24" :disabled="mesh.busy.value">
-          <small>不可与当前虚拟网段或已有路由重叠，禁止 0.0.0.0/0</small>
+          <span>目标网段 (IPv4 / IPv6 CIDR)</span>
+          <input v-model.trim="cidr" required placeholder="例如 192.168.10.0/24 或 fd00:10::/48" :disabled="mesh.busy.value">
+          <small>支持 IPv4 与 IPv6 子网路由；不可与虚拟网段池或已有路由重叠，禁止 0.0.0.0/0 与 ::/0</small>
         </label>
         <div class="field">
           <span>出口网关节点</span>

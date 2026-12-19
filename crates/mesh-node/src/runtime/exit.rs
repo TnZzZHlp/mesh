@@ -4,7 +4,6 @@ use crate::{BypassSourceStatus, ExitBypassConfig, RouteReconciler, bypass_rules:
 pub(crate) struct ExitPolicy {
     pub routes: Arc<dyn RouteReconciler>,
     pub rules: Arc<RwLock<Rules>>,
-    pub overlay: Ipv4Net,
     pub cleanup_pending: Arc<AtomicBool>,
 }
 impl ExitPolicy {
@@ -16,8 +15,17 @@ impl ExitPolicy {
         rules: &Rules,
     ) -> Result<()> {
         let active = rt.exit_node().is_some();
-        let mut protected = vec![self.overlay, "1.1.1.1/32".parse()?, "8.8.8.8/32".parse()?];
-        protected.extend(extract_subnet_set(self.overlay, snap));
+        let mut protected: Vec<Ipv4Net> = vec!["1.1.1.1/32".parse()?, "8.8.8.8/32".parse()?];
+        for net in snap.overlay_cidrs() {
+            if let ipnet::IpNet::V4(v4) = net {
+                protected.push(v4);
+            }
+        }
+        for net in extract_subnet_set(snap) {
+            if let ipnet::IpNet::V4(v4) = net {
+                protected.push(v4);
+            }
+        }
         let nets = if active {
             mesh_tun::compute_effective_bypass(&rules.raw, rules.config.bypass_private, &protected)
         } else {
@@ -48,7 +56,6 @@ impl NodeRuntimeHandle {
         let snap = self.diagnostics.snapshot.read().await;
         let configured = node.unwrap_or(*self.diagnostics.exit_node.read().await);
         let mut rt = build_routing_table(
-            self.exit_policy.overlay,
             &snap,
             resolve_exit_node(self.diagnostics.local_node_id, configured, &snap),
         )?;

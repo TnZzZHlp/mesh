@@ -1,10 +1,11 @@
 use crate::{InterceptOutcome, PacketInterceptor, TunInjector, diagnostics::Diagnostics};
 use anyhow::Result;
+use ipnet::IpNet;
 use mesh_dataplane::PeerSession;
-use mesh_protocol::{NodeId, parse_ipv4};
+use mesh_protocol::{NodeId, parse_ip, parse_ip_source};
 use mesh_tun::{MeshTun, RoutingTable};
 use std::{
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -12,6 +13,12 @@ use std::{
 };
 use tokio::sync::{RwLock, mpsc, watch};
 use tracing::warn;
+
+#[derive(Clone, Copy)]
+enum ForwardHeaderChoice {
+    V2(mesh_protocol::ForwardHeaderV2, [u8; 32]),
+    V1(mesh_protocol::ForwardHeader),
+}
 
 pub(crate) async fn inbound(
     mut tun_in: watch::Receiver<Option<Arc<MeshTun>>>,
@@ -26,7 +33,7 @@ pub(crate) async fn inbound(
             drops_in.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        match parse_ipv4(&pkt) {
+        match parse_ip(&pkt) {
             Ok(parsed) => {
                 let authorized = rt_in
                     .read()
@@ -92,18 +99,13 @@ pub(crate) async fn outbound(
     injector: &TunInjector,
 ) -> Result<()> {
     let local_node_id = diag.local_node_id;
-    let virtual_ip = diag.local_ip;
-    let inner_mtu = diag.mtu;
+    let inner_mtu = &diag.mtu;
     let topology_router = &diag.topology;
     let sessions = &diag.sessions;
     let policy_expired = &diag.policy_expired;
     let datagram_drops = &diag.datagram_drops;
-    let mut cached_route: Option<(
-        u64,
-        Ipv4Addr,
-        Arc<PeerSession>,
-        Option<mesh_protocol::ForwardHeader>,
-    )> = None;
+    let mut cached_route: Option<(u64, IpAddr, Arc<PeerSession>, Option<ForwardHeaderChoice>)> =
+        None;
     loop {
         let Some(tun) = tun_rx.borrow_and_update().clone() else {
             if tun_rx.changed().await.is_err() {
@@ -122,7 +124,7 @@ pub(crate) async fn outbound(
                 if interceptor.is_some() || policy_expired.load(Ordering::Relaxed) {return false;}
                 let Some((rev,dst,sess,None))=&cached_route else{return false};
                 if *rev!=policy_revision.load(Ordering::Acquire){return false;}
-                parse_ipv4(mesh_protocol::gso::ip_payload(raw)).is_ok_and(|ip|ip.dst_ip==*dst && sess.try_send_gso(buffer, n,&ip))
+                parse_ip(mesh_protocol::gso::ip_payload(raw)).is_ok_and(|ip|ip.dst_ip==*dst && sess.try_send_gso(buffer, n,&ip))
             }) => result?,
         };
         let packets = received.packets();
@@ -139,7 +141,7 @@ pub(crate) async fn outbound(
                 {
                     datagram_drops.fetch_add(1, Ordering::Relaxed);
                 }
-            } else if let Ok(parsed) = parse_ipv4(buf) {
+            } else if let Ok(parsed) = parse_ip(buf) {
                 let cur_rev = policy_revision.load(Ordering::Acquire);
                 let hit = match &cached_route {
                     Some((r, ip, ..)) if *r == cur_rev && *ip == parsed.dst_ip => true,
@@ -150,29 +152,72 @@ pub(crate) async fn outbound(
                     cached_route = if let Some((nh, via_exit)) = next_hop
                         && nh != local_node_id
                     {
-                        let (nh, header) = if via_exit {
+                        if via_exit {
                             // Exit-node traffic must use end-to-end mTLS PeerSession directly
                             // (including mTLS RelayTcp), never unauthenticated multi-hop forwarding.
-                            (nh, None)
+                            sessions
+                                .read()
+                                .await
+                                .get(&nh)
+                                .cloned()
+                                .map(|s| (cur_rev, parsed.dst_ip, s, None))
                         } else {
-                            match topology_router.read().await.resolve_forward(nh, virtual_ip) {
-                                mesh_dataplane::RouteDecision::Direct => (nh, None),
-                                mesh_dataplane::RouteDecision::Forward { next_hop, header } => {
-                                    (next_hop, Some(header))
+                            let local_v4 = diag
+                                .local_ips
+                                .read()
+                                .await
+                                .iter()
+                                .find_map(|n| match n {
+                                    IpNet::V4(v4) => Some(v4.addr()),
+                                    IpNet::V6(_) => None,
+                                })
+                                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                            match topology_router
+                                .read()
+                                .await
+                                .resolve_forward_v2(nh, local_v4)
+                            {
+                                mesh_dataplane::RouteDecisionV2::Direct => sessions
+                                    .read()
+                                    .await
+                                    .get(&nh)
+                                    .cloned()
+                                    .map(|s| (cur_rev, parsed.dst_ip, s, None)),
+                                mesh_dataplane::RouteDecisionV2::Forward {
+                                    next_hop,
+                                    header_v2,
+                                    header_v1,
+                                } => {
+                                    if let Some(sess) =
+                                        sessions.read().await.get(&next_hop).cloned()
+                                    {
+                                        let pair_key =
+                                            diag.pair_keys.read().await.get(&nh).copied();
+                                        let choice = if sess.peer_supports_forward_v2()
+                                            && let (Some(h2), Some(key)) = (header_v2, pair_key)
+                                        {
+                                            Some(ForwardHeaderChoice::V2(h2, key))
+                                        } else {
+                                            header_v1.map(ForwardHeaderChoice::V1)
+                                        };
+                                        if let Some(hdr) = choice {
+                                            Some((cur_rev, parsed.dst_ip, sess, Some(hdr)))
+                                        } else {
+                                            cached_route = None;
+                                            datagram_drops.fetch_add(1, Ordering::Relaxed);
+                                            continue;
+                                        }
+                                    } else {
+                                        None
+                                    }
                                 }
-                                mesh_dataplane::RouteDecision::Blocked => {
+                                mesh_dataplane::RouteDecisionV2::Blocked => {
                                     cached_route = None;
                                     datagram_drops.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                             }
-                        };
-                        sessions
-                            .read()
-                            .await
-                            .get(&nh)
-                            .cloned()
-                            .map(|s| (cur_rev, parsed.dst_ip, s, header))
+                        }
                     } else {
                         None
                     };
@@ -180,7 +225,24 @@ pub(crate) async fn outbound(
                 if let Some((_, _, sess, header)) = &cached_route {
                     let dropped = if let Some(h) = header {
                         let pending = batch.flush();
-                        let failed = match mesh_protocol::encode_forward_frame(h, buf, inner_mtu) {
+                        let cur_mtu = inner_mtu.load(Ordering::Acquire);
+                        let encoded = match h {
+                            ForwardHeaderChoice::V2(h2, key) => {
+                                let mut signed = *h2;
+                                let dst_tag = signed.hops[signed.hop_count as usize - 1];
+                                signed.auth_tag = mesh_protocol::compute_forward_v2_mac(
+                                    key,
+                                    &signed.src_tag,
+                                    &dst_tag,
+                                    buf,
+                                );
+                                mesh_protocol::encode_forward_v2_frame(&signed, buf, cur_mtu)
+                            }
+                            ForwardHeaderChoice::V1(h1) => {
+                                mesh_protocol::encode_forward_frame(h1, buf, cur_mtu)
+                            }
+                        };
+                        let failed = match encoded {
                             Ok(frame) => sess
                                 .send_raw_frame(frame, parsed.is_interactive_hint)
                                 .await
@@ -241,7 +303,7 @@ pub(crate) fn make_dynamic_fast_sink(
                 let count = packets.len();
                 packets.retain(|pkt| {
                     !expired.load(Ordering::Relaxed)
-                        && mesh_protocol::parse_ipv4_source(mesh_protocol::gso::ip_payload(pkt))
+                        && parse_ip_source(mesh_protocol::gso::ip_payload(pkt))
                             .is_ok_and(|ip| guard.is_source_authorized(&peer, ip))
                 });
                 if packets.len() < count {
@@ -259,7 +321,7 @@ pub(crate) fn make_dynamic_fast_sink(
             datagram_drops.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        let Ok(src_ip) = mesh_protocol::parse_ipv4_source(pkt) else {
+        let Ok(src_ip) = parse_ip_source(pkt) else {
             datagram_drops.fetch_add(1, Ordering::Relaxed);
             return true;
         };

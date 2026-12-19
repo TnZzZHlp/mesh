@@ -135,13 +135,8 @@ mod imp {
             apply_unicast_if_raw(raw, st.if_index.unwrap_or(0))?;
         }
         let id = NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed);
-        st.sockets.insert(
-            id,
-            RegisteredSocket {
-                raw,
-                supports_ipv4,
-            },
-        );
+        st.sockets
+            .insert(id, RegisteredSocket { raw, supports_ipv4 });
         Ok(UnderlaySocketGuard { id: Some(id) })
     }
 
@@ -153,7 +148,9 @@ mod imp {
             if !entry.supports_ipv4 {
                 continue;
             }
-            if let Err(err) = apply_unicast_if_raw(entry.raw, value) && first_err.is_none() {
+            if let Err(err) = apply_unicast_if_raw(entry.raw, value)
+                && first_err.is_none()
+            {
                 first_err = Some(err);
             }
         }
@@ -205,5 +202,5 @@ mod imp {
     }
 }
 
-pub use imp::{UnderlaySocketGuard, protect_underlay_socket, set_windows_underlay_if_index};
 pub(crate) use imp::register_underlay_socket_raw;
+pub use imp::{UnderlaySocketGuard, protect_underlay_socket, set_windows_underlay_if_index};

@@ -24,11 +24,33 @@ export interface PeerPathOverride {
   relays: string[]
 }
 
+export interface Ipv4Pool {
+  cidr: string
+  start?: string | null
+  end?: string | null
+}
+
+export interface Ipv6Pool {
+  cidr: string
+  start?: string | null
+  end?: string | null
+}
+
+export interface IpAssignmentConfig {
+  ipv4_auto_assign: boolean
+  ipv4_pools: Ipv4Pool[]
+  ipv6_rfc4193: boolean
+  ipv6_auto_assign: boolean
+  ipv6_pools: Ipv6Pool[]
+}
+
 export interface Overview {
   peer_path_overrides: PeerPathOverride[]
   network_id: string
   network_uuid: string
   network_cidr: string
+  ip_config: IpAssignmentConfig
+  rfc4193_prefix: string
   inner_mtu: number
   revision: number
   tls_kex: string
@@ -38,7 +60,7 @@ export interface Overview {
   passkeys: PasskeySummary[]
 }
 
-export interface NetworkSummary extends Pick<Overview, 'network_uuid' | 'network_id' | 'inner_mtu' | 'revision' | 'active_members' | 'pending_members'> {
+export interface NetworkSummary extends Pick<Overview, 'network_uuid' | 'network_id' | 'inner_mtu' | 'revision' | 'active_members' | 'pending_members' | 'ip_config'> {
   cidr: string
   created_at: number
 }
@@ -52,6 +74,7 @@ export interface Member {
   nickname: string | null
   status: string
   virtual_ip: string | null
+  managed_ips: string[]
   roles: MemberRole[]
   created_at: number
 }
@@ -80,6 +103,7 @@ export interface PeerTopologyEntry {
   nickname: string
   node_id: string
   virtual_ip: string
+  managed_ips?: string[]
   paths: PeerPath[]
 }
 

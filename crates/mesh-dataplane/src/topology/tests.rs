@@ -26,6 +26,7 @@ fn node(n: u8, links: Vec<LinkMetric>) -> NodeLinkReport {
         allow_relay: true,
         links,
         updated_at: 0,
+        supports_forward_v2: true,
     }
 }
 

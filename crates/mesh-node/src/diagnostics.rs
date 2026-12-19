@@ -1,5 +1,6 @@
 use crate::NodeRuntimeHandle;
 use chrono::Utc;
+use ipnet::IpNet;
 use mesh_dataplane::{PathDiagnostic, PeerSession};
 use mesh_protocol::{NetworkSnapshot, NodeId};
 use serde::Serialize;
@@ -8,7 +9,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering},
     },
 };
 use tokio::sync::RwLock;
@@ -17,8 +18,9 @@ pub(crate) struct Diagnostics {
     pub(crate) pings: crate::ping::PingWaiters,
     pub(crate) topology: Arc<RwLock<mesh_dataplane::TopologyRouter>>,
     pub(crate) local_node_id: NodeId,
-    pub(crate) local_ip: Ipv4Addr,
-    pub(crate) mtu: u16,
+    pub(crate) local_ips: Arc<RwLock<Vec<IpNet>>>,
+    pub(crate) pair_keys: Arc<RwLock<HashMap<NodeId, [u8; 32]>>>,
+    pub(crate) mtu: Arc<AtomicU16>,
     pub(crate) policy_issued_at: Arc<AtomicI64>,
     pub(crate) policy_expired: Arc<AtomicBool>,
     pub(crate) tun_attached: Arc<AtomicBool>,
@@ -35,6 +37,7 @@ struct DynamicPeerView {
     nickname: String,
     node_id: String,
     virtual_ip: String,
+    managed_ips: Vec<String>,
     paths: Vec<PathDiagnostic>,
 }
 
@@ -83,10 +86,21 @@ impl NodeRuntimeHandle {
             } else {
                 vec![]
             };
+            let fallback_pfx = snap.fallback_v4_prefix();
+            let managed_ips: Vec<String> = m
+                .effective_ips(fallback_pfx)
+                .into_iter()
+                .map(|n| n.to_string())
+                .collect();
             peers.push(DynamicPeerView {
                 nickname: m.nickname.clone().unwrap_or_else(|| m.node_id.short_hex()),
                 node_id: m.node_id.to_hex(),
-                virtual_ip: m.virtual_ip.to_string(),
+                virtual_ip: m
+                    .primary_ipv4()
+                    .map(|ip| ip.to_string())
+                    .or_else(|| m.primary_ipv6().map(|ip| ip.to_string()))
+                    .unwrap_or_default(),
+                managed_ips,
                 paths,
             });
         }
@@ -109,10 +123,20 @@ impl NodeRuntimeHandle {
                 if reachable { "active" } else { "unreachable" }
             }
         };
+        let local_ips = st.local_ips.read().await.clone();
+        let local_ip = local_ips
+            .iter()
+            .find_map(|n| match n {
+                IpNet::V4(v4) => Some(v4.addr()),
+                IpNet::V6(_) => None,
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let local_ips_str: Vec<String> = local_ips.iter().map(ToString::to_string).collect();
         serde_json::json!({
             "local_node_id": st.local_node_id.to_hex(),
-            "local_ip": st.local_ip.to_string(),
-            "mtu": st.mtu,
+            "local_ip": local_ip.to_string(),
+            "local_ips": local_ips_str,
+            "mtu": st.mtu.load(Ordering::Acquire),
             "revision": snap.revision,
             "policy_expired": policy_expired,
             "tun_attached": st.tun_attached.load(Ordering::Acquire),

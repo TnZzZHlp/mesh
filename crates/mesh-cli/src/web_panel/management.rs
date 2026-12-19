@@ -132,7 +132,14 @@ pub(super) async fn list_networks(State(st): State<WebState>, headers: HeaderMap
 
 #[derive(Deserialize)]
 pub(super) struct NewNetwork {
-    cidr: String,
+    #[serde(default)]
+    cidr: Option<String>,
+    #[serde(default)]
+    ipv6_rfc4193: Option<bool>,
+    #[serde(default)]
+    ipv6_cidr: Option<String>,
+    #[serde(default)]
+    ip_config: Option<mesh_protocol::IpAssignmentConfig>,
     inner_mtu: Option<u16>,
 }
 
@@ -144,22 +151,64 @@ impl NewNetwork {
         {
             return Err(invalid("MTU must be between 576 and 1500"));
         }
-        let cidr = self
-            .cidr
-            .trim()
-            .parse::<ipnet::Ipv4Net>()
-            .map_err(invalid)?;
-        if cidr.prefix_len() == 0 {
-            return Err(invalid("Overlay cannot cover all IPv4 addresses"));
-        }
+        let ip_config = if let Some(cfg) = self.ip_config {
+            cfg
+        } else {
+            let mut ipv4_pools = Vec::new();
+            if let Some(raw_v4) = self
+                .cidr
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cidr = raw_v4.parse::<ipnet::Ipv4Net>().map_err(invalid)?;
+                if cidr.prefix_len() == 0 {
+                    return Err(invalid("Overlay cannot cover all IPv4 addresses"));
+                }
+                ipv4_pools.push(mesh_protocol::Ipv4Pool {
+                    cidr: cidr.trunc().to_string(),
+                    start: None,
+                    end: None,
+                });
+            }
+            let mut ipv6_pools = Vec::new();
+            if let Some(raw_v6) = self
+                .ipv6_cidr
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cidr = raw_v6.parse::<ipnet::Ipv6Net>().map_err(invalid)?;
+                ipv6_pools.push(mesh_protocol::Ipv6Pool {
+                    cidr: cidr.trunc().to_string(),
+                    start: None,
+                    end: None,
+                });
+            }
+            let rfc4193 = self.ipv6_rfc4193.unwrap_or(false);
+            if ipv4_pools.is_empty() && ipv6_pools.is_empty() && !rfc4193 {
+                return Err(invalid("请至少配置一个 IPv4 网段、IPv6 网段或启用 RFC4193"));
+            }
+            mesh_protocol::IpAssignmentConfig {
+                ipv4_auto_assign: !ipv4_pools.is_empty(),
+                ipv4_pools,
+                ipv6_rfc4193: rfc4193,
+                ipv6_auto_assign: !ipv6_pools.is_empty(),
+                ipv6_pools,
+            }
+        };
         let mut endpoint = [0; 32];
         rand::rng().fill_bytes(&mut endpoint);
         let network = store
-            .create_network(&cidr.to_string(), self.inner_mtu, endpoint)
+            .create_network_with_config(ip_config, self.inner_mtu, endpoint)
             .map_err(invalid)?;
-        Ok(Json(
-            serde_json::json!({"network_uuid": network.network_uuid_hex, "network_id": network.network_id.encode(), "cidr": network.cidr, "inner_mtu": network.inner_mtu}),
-        ))
+        Ok(Json(serde_json::json!({
+            "network_uuid": network.network_uuid_hex,
+            "network_id": network.network_id.encode(),
+            "cidr": network.cidr,
+            "inner_mtu": network.inner_mtu,
+            "ip_config": network.ip_config
+        })))
     }
 }
 
@@ -173,9 +222,27 @@ pub(super) async fn create_network(
 }
 
 #[derive(Deserialize)]
+pub(super) struct NetworkIpConfigUpdate {
+    ip_config: mesh_protocol::IpAssignmentConfig,
+    inner_mtu: Option<u16>,
+}
+
+pub(super) async fn update_network_ip_config(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<NetworkQuery>,
+    Json(body): Json<NetworkIpConfigUpdate>,
+) -> Reply {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    revision(store.update_network_ip_config(&uuid, body.ip_config, body.inner_mtu))
+}
+
+#[derive(Deserialize)]
 pub(super) struct MemberUpdate {
     nickname: Option<String>,
     roles: Option<Vec<MemberRole>>,
+    managed_ips: Option<Vec<String>>,
 }
 
 fn revision(result: Result<u64, mesh_control::ControlError>) -> Reply {
@@ -197,7 +264,46 @@ pub(super) async fn update_member(
         &node.parse().map_err(invalid)?,
         body.nickname,
         body.roles,
+        body.managed_ips,
     ))
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct AutoAssignRequest {
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    current_ips: Option<Vec<String>>,
+}
+
+pub(super) async fn auto_assign_member_ips(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<NetworkQuery>,
+    AxumPath(node): AxumPath<String>,
+    body: Option<Json<AutoAssignRequest>>,
+) -> Reply {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    let node_id = node.parse().map_err(invalid)?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    if req.dry_run {
+        let added = store
+            .preview_auto_assign_member_ips(&uuid, &node_id, &req.current_ips.unwrap_or_default())
+            .map_err(invalid)?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "added_ips": added.iter().map(ToString::to_string).collect::<Vec<_>>()
+        })));
+    }
+    let (ips, rev) = store
+        .auto_assign_member_ips(&uuid, &node_id)
+        .map_err(invalid)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "managed_ips": ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "revision": rev
+    })))
 }
 
 #[derive(Deserialize)]
@@ -512,7 +618,10 @@ mod tests {
         let store = ControlStore::open_in_memory().unwrap();
         let create = |cidr: &str, inner_mtu| {
             NewNetwork {
-                cidr: cidr.into(),
+                cidr: Some(cidr.into()),
+                ipv6_rfc4193: None,
+                ipv6_cidr: None,
+                ip_config: None,
                 inner_mtu,
             }
             .create(&store)

@@ -4,12 +4,13 @@ use std::net::Ipv4Addr;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 #[cfg(target_os = "linux")]
 use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
-use ipnet::Ipv4Net;
-use mesh_protocol::DEFAULT_INNER_MTU;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use mesh_protocol::{DEFAULT_INNER_MTU, IPV6_MIN_MTU};
 use tracing::warn;
 use tun_rs::AsyncDevice;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -26,27 +27,65 @@ mod split;
 #[derive(Debug, Clone)]
 pub struct TunConfig {
     pub name: String,
-    pub virtual_ip: Ipv4Addr,
-    pub prefix_len: u8,
+    pub ips: Vec<IpNet>,
     pub mtu: u16,
     pub skip_conflict_check: bool,
 }
 
 impl TunConfig {
     pub fn new(name: impl Into<String>, virtual_ip: Ipv4Addr, prefix_len: u8) -> Self {
+        let ips = Ipv4Net::new(virtual_ip, prefix_len)
+            .map(|n| vec![IpNet::V4(n)])
+            .unwrap_or_default();
         Self {
             name: name.into(),
-            virtual_ip,
-            prefix_len,
+            ips,
             mtu: DEFAULT_INNER_MTU,
             skip_conflict_check: false,
         }
     }
 
+    pub fn with_ips(name: impl Into<String>, ips: Vec<IpNet>, mtu: u16) -> Self {
+        Self {
+            name: name.into(),
+            ips,
+            mtu,
+            skip_conflict_check: false,
+        }
+    }
+
+    pub fn primary_v4(&self) -> Option<Ipv4Net> {
+        self.ips.iter().find_map(|n| match n {
+            IpNet::V4(v4) => Some(*v4),
+            IpNet::V6(_) => None,
+        })
+    }
+
+    pub fn primary_v6(&self) -> Option<Ipv6Net> {
+        self.ips.iter().find_map(|n| match n {
+            IpNet::V6(v6) => Some(*v6),
+            IpNet::V4(_) => None,
+        })
+    }
+
+    pub fn has_v6(&self) -> bool {
+        self.ips.iter().any(|n| matches!(n, IpNet::V6(_)))
+    }
+
+    pub fn virtual_ip(&self) -> Ipv4Addr {
+        self.primary_v4()
+            .map(|n| n.addr())
+            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    }
+
+    pub fn prefix_len(&self) -> u8 {
+        self.primary_v4().map(|n| n.prefix_len()).unwrap_or(0)
+    }
+
     pub fn network_cidr(&self) -> Result<Ipv4Net, TunError> {
-        Ipv4Net::new(self.virtual_ip, self.prefix_len)
+        self.primary_v4()
             .map(|n| n.trunc())
-            .map_err(|e| TunError::Device(format!("invalid cidr: {e}")))
+            .ok_or_else(|| TunError::Device("no IPv4 address configured on TUN".into()))
     }
 }
 
@@ -143,10 +182,11 @@ pub struct MeshTun {
     #[cfg(target_os = "linux")]
     writer: AsyncMutex<Option<GroWriter>>,
     name: String,
-    local_ip: Ipv4Addr,
-    mtu: u16,
+    local_ips: Mutex<Vec<IpNet>>,
+    ips_dirty: AtomicBool,
+    mtu: Mutex<u16>,
+    skip_conflict_check: bool,
     owned_routes: Option<Mutex<OwnedRouteTracker>>,
-    prefix_len: u8,
 }
 
 impl MeshTun {
@@ -157,21 +197,37 @@ impl MeshTun {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn open(cfg: &TunConfig) -> Result<Self, TunError> {
-        let overlay_cidr = cfg.network_cidr()?;
         if !cfg.skip_conflict_check {
-            check_local_route_conflict(overlay_cidr, Some(&cfg.name))?;
+            for &ip_net in &cfg.ips {
+                check_local_route_conflict(ip_net.trunc(), Some(&cfg.name))?;
+            }
         }
 
+        let effective_mtu = if cfg.has_v6() {
+            cfg.mtu.max(IPV6_MIN_MTU)
+        } else {
+            cfg.mtu
+        };
+        let first_v4 = cfg.primary_v4();
+        let first_v6 = cfg.primary_v6();
+
         let builder = || {
-            let builder =
-                DeviceBuilder::new()
-                    .name(&cfg.name)
-                    .ipv4(cfg.virtual_ip, cfg.prefix_len, None);
+            let mut builder = DeviceBuilder::new().name(&cfg.name);
+            if let Some(v4) = first_v4 {
+                builder = builder.ipv4(v4.addr(), v4.prefix_len(), None);
+            }
+            if let Some(v6) = first_v6 {
+                builder = builder.ipv6(v6.addr(), v6.prefix_len());
+            }
             // On Windows, mtu() also sets IPv6 MTU, which cannot be below 1280.
             #[cfg(target_os = "windows")]
-            let builder = builder.mtu_v4(cfg.mtu);
+            let builder = if cfg.has_v6() {
+                builder.mtu(effective_mtu)
+            } else {
+                builder.mtu_v4(effective_mtu)
+            };
             #[cfg(not(target_os = "windows"))]
-            let builder = builder.mtu(cfg.mtu);
+            let builder = builder.mtu(effective_mtu);
             builder
         };
         #[cfg(target_os = "linux")]
@@ -207,23 +263,36 @@ impl MeshTun {
                 .args(["link", "set", "dev", &actual_name, "txqueuelen", "2000"])
                 .status();
         }
+        // Add any additional IPv4/IPv6 addresses beyond the primary ones configured on DeviceBuilder.
+        let mut applied_ips = Vec::with_capacity(cfg.ips.len());
+        for &ip_net in &cfg.ips {
+            let already_set =
+                Some(ip_net) == first_v4.map(IpNet::V4) || Some(ip_net) == first_v6.map(IpNet::V6);
+            if already_set {
+                applied_ips.push(ip_net);
+            } else {
+                add_tun_address(&dev, &actual_name, ip_net)?;
+                applied_ips.push(ip_net);
+            }
+        }
         tracing::info!(
             iface = %actual_name,
-            ip = %cfg.virtual_ip,
-            prefix = cfg.prefix_len,
-            mtu = cfg.mtu,
-            "opened L3 TUN interface"
+            ips = ?applied_ips,
+            mtu = effective_mtu,
+            "opened dual-stack L3 TUN interface"
         );
 
         Ok(Self {
             dev,
             offload_enabled,
-            reader: AsyncMutex::new(RecvBatch::new(cfg.mtu, offload_enabled)),
+            reader: AsyncMutex::new(RecvBatch::new(effective_mtu, offload_enabled)),
             #[cfg(target_os = "linux")]
             writer: AsyncMutex::new(None),
             name: actual_name,
-            local_ip: cfg.virtual_ip,
-            mtu: cfg.mtu,
+            local_ips: Mutex::new(applied_ips),
+            ips_dirty: AtomicBool::new(false),
+            mtu: Mutex::new(effective_mtu),
+            skip_conflict_check: cfg.skip_conflict_check,
             owned_routes: Some(Mutex::new(OwnedRouteTracker::default())),
             #[cfg(target_os = "linux")]
             exit_policy: Mutex::new(None),
@@ -233,7 +302,6 @@ impl MeshTun {
             if_index,
             #[cfg(target_os = "windows")]
             if_luid,
-            prefix_len: cfg.prefix_len,
         })
     }
 
@@ -244,12 +312,27 @@ impl MeshTun {
         prefix_len: u8,
         mtu: u16,
     ) -> Result<Self, TunError> {
+        let ips = if virtual_ip.is_unspecified() {
+            Vec::new()
+        } else {
+            vec![IpNet::V4(Ipv4Net::new(virtual_ip, prefix_len).map_err(
+                |e| TunError::Device(format!("invalid cidr: {e}")),
+            )?)]
+        };
+        unsafe { Self::from_raw_fd_ips(fd, ips, mtu) }
+    }
+
+    #[cfg(unix)]
+    pub unsafe fn from_raw_fd_ips(
+        fd: std::os::fd::RawFd,
+        ips: Vec<IpNet>,
+        mtu: u16,
+    ) -> Result<Self, TunError> {
         use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
         if fd < 0 {
             return Err(TunError::Device("invalid TUN fd".into()));
         }
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        TunConfig::new("external", virtual_ip, prefix_len).network_cidr()?;
         Ok(Self {
             dev: unsafe { AsyncDevice::from_fd(fd.into_raw_fd())? },
             offload_enabled: false,
@@ -257,17 +340,34 @@ impl MeshTun {
             #[cfg(target_os = "linux")]
             writer: AsyncMutex::new(None),
             name: "external".into(),
-            local_ip: virtual_ip,
-            prefix_len,
-            mtu,
+            local_ips: Mutex::new(ips),
+            ips_dirty: AtomicBool::new(false),
+            mtu: Mutex::new(mtu),
+            skip_conflict_check: true,
             owned_routes: None,
             #[cfg(target_os = "linux")]
             exit_policy: Mutex::new(None),
         })
     }
 
+    pub fn local_ips(&self) -> Vec<IpNet> {
+        self.local_ips.lock().unwrap().clone()
+    }
+
+    pub fn ips_dirty(&self) -> bool {
+        self.ips_dirty.load(Ordering::Acquire)
+    }
+
     pub fn prefix_len(&self) -> u8 {
-        self.prefix_len
+        self.local_ips
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|n| match n {
+                IpNet::V4(v4) => Some(v4.prefix_len()),
+                IpNet::V6(_) => None,
+            })
+            .unwrap_or(0)
     }
 
     pub fn name(&self) -> &str {
@@ -275,11 +375,180 @@ impl MeshTun {
     }
 
     pub fn local_ip(&self) -> Ipv4Addr {
-        self.local_ip
+        self.local_ips
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|n| match n {
+                IpNet::V4(v4) => Some(v4.addr()),
+                IpNet::V6(_) => None,
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    }
+
+    /// Hot-reload the local TUN interface IPv4/IPv6 addresses without recreating the TUN fd.
+    /// Handles prefix-only changes safely (remove old prefix before adding new prefix) and
+    /// checks local interface conflicts before adding new addresses.
+    pub fn reconcile_ips(&self, desired: &[IpNet]) -> Result<(), TunError> {
+        if self.owned_routes.is_none() {
+            // Platform-provided fd (Android/iOS): just record state; caller recreates VpnService.
+            *self.local_ips.lock().unwrap() = desired.to_vec();
+            return Ok(());
+        }
+        let mut current = self.local_ips.lock().unwrap();
+        if current.as_slice() == desired && !self.ips_dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let old_set: BTreeSet<IpNet> = current.iter().copied().collect();
+        let new_set: BTreeSet<IpNet> = desired.iter().copied().collect();
+
+        // 1. Validate local conflicts for all newly added prefixes first (fail before mutating).
+        if !self.skip_conflict_check {
+            for &net in new_set.difference(&old_set) {
+                check_local_route_conflict(net.trunc(), Some(&self.name))?;
+            }
+        }
+
+        // Mark dirty before any kernel mutation so rollback/partial failures can never be
+        // masked by the equality fast path; cleared only after full verification succeeds (M-01).
+        self.ips_dirty.store(true, Ordering::Release);
+
+        // 2. For prefix-only changes (same host IP, different prefix), remove old prefix first
+        //    so removing old cannot delete the newly added address. Roll back on failure.
+        let new_addrs: BTreeSet<std::net::IpAddr> = new_set.iter().map(IpNet::addr).collect();
+        let mut removed_early: Vec<IpNet> = Vec::new();
+        for &old in old_set.difference(&new_set) {
+            if new_addrs.contains(&old.addr()) {
+                if let Err(err) = remove_tun_address(&self.dev, &self.name, old) {
+                    for &prev in &removed_early {
+                        if !current.contains(&prev)
+                            && add_tun_address(&self.dev, &self.name, prev).is_ok()
+                        {
+                            current.push(prev);
+                        }
+                    }
+                    return Err(err);
+                }
+                current.retain(|x| *x != old);
+                removed_early.push(old);
+            }
+        }
+
+        // 3. Add all new addresses incrementally; on failure, first remove partially-added new
+        //    addresses (avoiding same-IP dual-prefix conflicts), then restore early-removed prefixes.
+        let mut added_new: Vec<IpNet> = Vec::new();
+        for &net in new_set.difference(&old_set) {
+            if let Err(err) = add_tun_address(&self.dev, &self.name, net) {
+                for &added in added_new.iter().rev() {
+                    if remove_tun_address(&self.dev, &self.name, added).is_ok() {
+                        current.retain(|x| *x != added);
+                    }
+                }
+                for &old in &removed_early {
+                    if !current.contains(&old)
+                        && add_tun_address(&self.dev, &self.name, old).is_ok()
+                    {
+                        current.push(old);
+                    }
+                }
+                return Err(err);
+            }
+            if !current.contains(&net) {
+                current.push(net);
+            }
+            added_new.push(net);
+        }
+
+        // 4. Remove remaining obsolete addresses.
+        let mut remove_err: Option<TunError> = None;
+        for &old in old_set.difference(&new_set) {
+            if removed_early.contains(&old) {
+                continue;
+            }
+            match remove_tun_address(&self.dev, &self.name, old) {
+                Ok(()) => current.retain(|x| *x != old),
+                Err(e) => {
+                    warn!(iface = %self.name, ip = %old, error = %e, "failed to remove old TUN IP");
+                    if remove_err.is_none() {
+                        remove_err = Some(e);
+                    }
+                }
+            }
+        }
+        // On Linux with promote_secondaries=0, deleting a primary IPv4 can drop both obsolete and
+        // desired secondary IPv4s in the same subnet. Always verify actual kernel addresses even
+        // after a remove_err: treat confirmed-absent obsolete addresses as removed, re-add any
+        // missing desired addresses, and keep ips_dirty=true until kernel state matches desired.
+        #[cfg(target_os = "linux")]
+        {
+            let ifaces = match if_addrs::get_if_addrs() {
+                Ok(ifaces) => ifaces,
+                Err(e) => {
+                    self.ips_dirty.store(true, Ordering::Release);
+                    return Err(TunError::Device(format!(
+                        "failed to verify kernel addresses on {}: {e}",
+                        self.name
+                    )));
+                }
+            };
+            let present: BTreeSet<std::net::IpAddr> = ifaces
+                .into_iter()
+                .filter(|i| i.name == self.name)
+                .map(|i| i.ip())
+                .collect();
+            // Drop any obsolete IP from `current` that is confirmed absent from the kernel.
+            current.retain(|x| new_set.contains(x) || present.contains(&x.addr()));
+            let obsolete_still_present = current.iter().any(|x| !new_set.contains(x));
+            let mut missing_err: Option<TunError> = None;
+            for &net in desired {
+                if !present.contains(&net.addr()) {
+                    if let Err(e) = add_tun_address(&self.dev, &self.name, net) {
+                        current.retain(|x| *x != net);
+                        if missing_err.is_none() {
+                            missing_err = Some(e);
+                        }
+                    } else if !current.contains(&net) {
+                        current.push(net);
+                    }
+                }
+            }
+            if obsolete_still_present {
+                self.ips_dirty.store(true, Ordering::Release);
+                return Err(remove_err.unwrap_or_else(|| {
+                    TunError::Device(format!("obsolete address still present on {}", self.name))
+                }));
+            }
+            if let Some(err) = missing_err {
+                self.ips_dirty.store(true, Ordering::Release);
+                return Err(err);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(err) = remove_err {
+            self.ips_dirty.store(true, Ordering::Release);
+            return Err(err);
+        }
+        *current = desired.to_vec();
+        self.ips_dirty.store(false, Ordering::Release);
+        tracing::info!(iface = %self.name, ips = ?desired, "hot-updated TUN addresses");
+        Ok(())
     }
 
     pub fn mtu(&self) -> u16 {
-        self.mtu
+        *self.mtu.lock().unwrap()
+    }
+
+    pub fn set_mtu(&self, mtu: u16) -> Result<(), TunError> {
+        let mut current = self.mtu.lock().unwrap();
+        if *current == mtu {
+            return Ok(());
+        }
+        if self.owned_routes.is_some() {
+            set_tun_mtu(&self.dev, &self.name, mtu)?;
+        }
+        *current = mtu;
+        tracing::info!(iface = %self.name, mtu, "hot-updated TUN MTU");
+        Ok(())
     }
 
     pub fn offload_enabled(&self) -> bool {
@@ -329,9 +598,10 @@ impl MeshTun {
                         &mut batch.buffers[end..],
                         &mut batch.sizes[end..],
                     )?;
+                    let cur_mtu = *self.mtu.lock().unwrap();
                     if batch.sizes[end..end + count]
                         .iter()
-                        .all(|&n| n <= usize::from(self.mtu))
+                        .all(|&n| n <= usize::from(cur_mtu))
                     {
                         end += count;
                     }
@@ -361,7 +631,8 @@ impl MeshTun {
             let mut remaining = packets;
             while !remaining.is_empty() {
                 if remaining[0].first() == Some(&1) {
-                    if !mesh_protocol::gso::valid(&remaining[0], self.mtu) {
+                    let cur_mtu = *self.mtu.lock().unwrap();
+                    if !mesh_protocol::gso::valid(&remaining[0], cur_mtu) {
                         return Err(io::Error::other("invalid TCP GSO packet"));
                     }
                     self.dev.send(&remaining[0]).await?;
@@ -462,24 +733,48 @@ impl MeshTun {
         self.dev.try_send(pkt)
     }
 
-    /// Reconcile OS routes for approved subnet CIDRs, checking local conflicts first
-    /// and only mutating routes owned by this tool.
-    pub fn reconcile_subnet_routes(&self, desired: &BTreeSet<Ipv4Net>) -> Result<(), TunError> {
+    /// Reconcile OS routes for approved subnet CIDRs (IPv4 & IPv6) and cross-subnet peer host routes,
+    /// checking local conflicts first and only mutating routes owned by this tool.
+    pub fn reconcile_subnet_routes(&self, desired: &BTreeSet<IpNet>) -> Result<(), TunError> {
         let Some(routes) = &self.owned_routes else {
             return Ok(());
         };
         let mut tracker = routes.lock().unwrap();
         let (to_add, to_remove) = tracker.diff(desired);
+        let mut first_err: Option<TunError> = None;
         for net in to_remove {
-            if let Err(e) = delete_os_route(&self.name, net) {
-                warn!(iface = %self.name, cidr = %net, error = %e, "failed to delete owned route");
+            match delete_os_route(&self.name, net) {
+                Ok(()) => tracker.mark_removed(net),
+                Err(e) => {
+                    warn!(iface = %self.name, cidr = %net, error = %e, "failed to delete owned route; keeping ownership for retry");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
-            tracker.mark_removed(net);
         }
         for net in to_add {
-            check_local_route_conflict(net, Some(&self.name))?;
-            install_os_route(&self.name, net)?;
-            tracker.mark_added(net);
+            if !self.skip_conflict_check {
+                if let Err(e) = check_local_route_conflict(net, Some(&self.name)) {
+                    warn!(iface = %self.name, cidr = %net, error = %e, "route conflicts with local interface; skipping");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            }
+            match install_os_route(&self.name, net) {
+                Ok(()) => tracker.mark_added(net),
+                Err(e) => {
+                    warn!(iface = %self.name, cidr = %net, error = %e, "failed to install owned route; continuing");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -490,12 +785,14 @@ impl MeshTun {
             return;
         };
         let mut tracker = routes.lock().unwrap();
-        let all: Vec<Ipv4Net> = tracker.owned_routes().iter().copied().collect();
+        let all: Vec<IpNet> = tracker.owned_routes().iter().copied().collect();
         for net in all {
-            if let Err(e) = delete_os_route(&self.name, net) {
-                warn!(iface = %self.name, cidr = %net, error = %e, "failed to clean up owned route");
+            match delete_os_route(&self.name, net) {
+                Ok(()) => tracker.mark_removed(net),
+                Err(e) => {
+                    warn!(iface = %self.name, cidr = %net, error = %e, "failed to clean up owned route");
+                }
             }
-            tracker.mark_removed(net);
         }
     }
 }
@@ -653,39 +950,147 @@ impl Drop for MeshTun {
 }
 
 #[cfg(target_os = "linux")]
-fn install_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
+fn add_tun_address(dev: &AsyncDevice, iface: &str, net: IpNet) -> Result<(), TunError> {
+    let direct = match net {
+        IpNet::V4(v4) => dev.add_address_v4(v4.addr(), v4.prefix_len()),
+        IpNet::V6(v6) => dev.add_address_v6(v6.addr(), v6.prefix_len()),
+    };
+    if direct.is_ok() {
+        return Ok(());
+    }
+    let family_flag = if matches!(net, IpNet::V6(_)) {
+        "-6"
+    } else {
+        "-4"
+    };
     let status = Command::new("ip")
-        .args(["route", "replace", &cidr.to_string(), "dev", iface])
+        .args([
+            family_flag,
+            "addr",
+            "replace",
+            &net.to_string(),
+            "dev",
+            iface,
+        ])
         .status()
-        .map_err(|e| TunError::RouteCommand(format!("spawn ip route replace: {e}")))?;
+        .map_err(|e| TunError::Device(format!("spawn ip addr replace: {e}")))?;
     if !status.success() {
-        return Err(TunError::RouteCommand(format!(
-            "ip route replace {cidr} dev {iface} exited with {status}"
+        return Err(TunError::Device(format!(
+            "ip {family_flag} addr replace {net} dev {iface} exited with {status}"
         )));
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn delete_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
+fn remove_tun_address(dev: &AsyncDevice, iface: &str, net: IpNet) -> Result<(), TunError> {
+    // Prefer `ip addr del <ip>/<prefix>` on Linux so prefix-only changes never delete the new prefix.
+    let family_flag = if matches!(net, IpNet::V6(_)) {
+        "-6"
+    } else {
+        "-4"
+    };
+    if let Ok(status) = Command::new("ip")
+        .args([family_flag, "addr", "del", &net.to_string(), "dev", iface])
+        .status()
+        && status.success()
+    {
+        return Ok(());
+    }
+    dev.remove_address(net.addr())
+        .map_err(|e| TunError::Device(format!("remove TUN address {net}: {e}")))
+}
+
+#[cfg(target_os = "linux")]
+fn set_tun_mtu(dev: &AsyncDevice, iface: &str, mtu: u16) -> Result<(), TunError> {
+    if dev.set_mtu(mtu).is_ok() {
+        return Ok(());
+    }
     let status = Command::new("ip")
-        .args(["route", "del", &cidr.to_string(), "dev", iface])
+        .args(["link", "set", "dev", iface, "mtu", &mtu.to_string()])
+        .status()
+        .map_err(|e| TunError::Device(format!("spawn ip link set mtu: {e}")))?;
+    if !status.success() {
+        return Err(TunError::Device(format!(
+            "ip link set dev {iface} mtu {mtu} exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_tun_mtu(dev: &AsyncDevice, _iface: &str, mtu: u16) -> Result<(), TunError> {
+    dev.set_mtu(mtu)
+        .map_err(|e| TunError::Device(format!("set TUN MTU {mtu}: {e}")))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn add_tun_address(dev: &AsyncDevice, _iface: &str, net: IpNet) -> Result<(), TunError> {
+    let res = match net {
+        IpNet::V4(v4) => dev.add_address_v4(v4.addr(), v4.prefix_len()),
+        IpNet::V6(v6) => dev.add_address_v6(v6.addr(), v6.prefix_len()),
+    };
+    res.map_err(|e| TunError::Device(format!("add TUN address {net}: {e}")))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remove_tun_address(dev: &AsyncDevice, _iface: &str, net: IpNet) -> Result<(), TunError> {
+    dev.remove_address(net.addr())
+        .map_err(|e| TunError::Device(format!("remove TUN address {net}: {e}")))
+}
+
+#[cfg(target_os = "linux")]
+fn install_os_route(iface: &str, cidr: IpNet) -> Result<(), TunError> {
+    let family_flag = if matches!(cidr, IpNet::V6(_)) {
+        "-6"
+    } else {
+        "-4"
+    };
+    // Use `add` instead of `replace` so we never silently clobber an existing system/VPN route.
+    let output = Command::new("ip")
+        .args([family_flag, "route", "add", &cidr.to_string(), "dev", iface])
+        .output()
+        .map_err(|e| TunError::RouteCommand(format!("spawn ip route add: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(TunError::RouteCommand(format!(
+            "ip {family_flag} route add {cidr} dev {iface} failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn delete_os_route(iface: &str, cidr: IpNet) -> Result<(), TunError> {
+    let family_flag = if matches!(cidr, IpNet::V6(_)) {
+        "-6"
+    } else {
+        "-4"
+    };
+    let status = Command::new("ip")
+        .args([family_flag, "route", "del", &cidr.to_string(), "dev", iface])
         .status()
         .map_err(|e| TunError::RouteCommand(format!("spawn ip route del: {e}")))?;
     if !status.success() {
         return Err(TunError::RouteCommand(format!(
-            "ip route del {cidr} dev {iface} exited with {status}"
+            "ip {family_flag} route del {cidr} dev {iface} exited with {status}"
         )));
     }
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn install_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
+fn install_os_route(iface: &str, cidr: IpNet) -> Result<(), TunError> {
+    let family = if matches!(cidr, IpNet::V6(_)) {
+        "ipv6"
+    } else {
+        "ipv4"
+    };
     let status = Command::new("netsh")
         .args([
             "interface",
-            "ipv4",
+            family,
             "add",
             "route",
             &cidr.to_string(),
@@ -696,18 +1101,23 @@ fn install_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
         .map_err(|e| TunError::RouteCommand(format!("spawn netsh add route: {e}")))?;
     if !status.success() {
         return Err(TunError::RouteCommand(format!(
-            "netsh add route {cidr} {iface} exited with {status}"
+            "netsh {family} add route {cidr} {iface} exited with {status}"
         )));
     }
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn delete_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
+fn delete_os_route(iface: &str, cidr: IpNet) -> Result<(), TunError> {
+    let family = if matches!(cidr, IpNet::V6(_)) {
+        "ipv6"
+    } else {
+        "ipv4"
+    };
     let status = Command::new("netsh")
         .args([
             "interface",
-            "ipv4",
+            family,
             "delete",
             "route",
             &cidr.to_string(),
@@ -718,20 +1128,20 @@ fn delete_os_route(iface: &str, cidr: Ipv4Net) -> Result<(), TunError> {
         .map_err(|e| TunError::RouteCommand(format!("spawn netsh delete route: {e}")))?;
     if !status.success() {
         return Err(TunError::RouteCommand(format!(
-            "netsh delete route {cidr} {iface} exited with {status}"
+            "netsh {family} delete route {cidr} {iface} exited with {status}"
         )));
     }
     Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn install_os_route(_iface: &str, _cidr: Ipv4Net) -> Result<(), TunError> {
+fn install_os_route(_iface: &str, _cidr: IpNet) -> Result<(), TunError> {
     Err(TunError::RouteCommand(
-        "OS route installation only implemented for Linux and Windows in v0.1".into(),
+        "OS route installation only implemented for Linux and Windows".into(),
     ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn delete_os_route(_iface: &str, _cidr: Ipv4Net) -> Result<(), TunError> {
+fn delete_os_route(_iface: &str, _cidr: IpNet) -> Result<(), TunError> {
     Ok(())
 }

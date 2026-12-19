@@ -46,10 +46,7 @@ pub(crate) trait RouteBackend {
 }
 
 pub(crate) fn tun_half_routes() -> [Ipv4Net; 2] {
-    [
-        "0.0.0.0/1".parse().unwrap(),
-        "128.0.0.0/1".parse().unwrap(),
-    ]
+    ["0.0.0.0/1".parse().unwrap(), "128.0.0.0/1".parse().unwrap()]
 }
 
 #[derive(Debug, Default)]
@@ -287,9 +284,7 @@ impl WindowsExitState {
 #[cfg(target_os = "windows")]
 mod win32 {
     use super::*;
-    use windows_sys::Win32::Foundation::{
-        ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR,
-    };
+    use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable,
         GetIpForwardEntry2, GetIpForwardTable2, GetIpInterfaceEntry, InitializeIpForwardEntry,
@@ -333,12 +328,7 @@ mod win32 {
         Ipv4Addr::from(unsafe { addr.S_un.S_addr }.to_ne_bytes())
     }
 
-    fn build_row(
-        luid: u64,
-        dest: Ipv4Net,
-        next_hop: Ipv4Addr,
-        metric: u32,
-    ) -> MIB_IPFORWARD_ROW2 {
+    fn build_row(luid: u64, dest: Ipv4Net, next_hop: Ipv4Addr, metric: u32) -> MIB_IPFORWARD_ROW2 {
         let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
         unsafe {
             InitializeIpForwardEntry(&mut row);
@@ -399,8 +389,7 @@ mod win32 {
                 if row.InterfaceIndex == 0 || row.InterfaceIndex == tun_if_index {
                     continue;
                 }
-                let dest =
-                    in_addr_to_ipv4(unsafe { row.DestinationPrefix.Prefix.Ipv4.sin_addr });
+                let dest = in_addr_to_ipv4(unsafe { row.DestinationPrefix.Prefix.Ipv4.sin_addr });
                 if dest != Ipv4Addr::UNSPECIFIED {
                     continue;
                 }
@@ -409,8 +398,7 @@ mod win32 {
                     continue;
                 }
                 let luid = unsafe { row.InterfaceLuid.Value };
-                let effective_metric =
-                    u64::from(interface_metric(luid)) + u64::from(row.Metric);
+                let effective_metric = u64::from(interface_metric(luid)) + u64::from(row.Metric);
                 let candidate = PhysicalGateway {
                     if_index: row.InterfaceIndex,
                     if_luid: luid,
@@ -575,7 +563,9 @@ mod tests {
             _metric: u32,
         ) -> Result<InstallOutcome, TunError> {
             if self.fail_install.contains(&dest) {
-                return Err(TunError::RouteCommand(format!("inject install fail {dest}")));
+                return Err(TunError::RouteCommand(format!(
+                    "inject install fail {dest}"
+                )));
             }
             if self.routes.insert((luid, dest, next_hop)) {
                 Ok(InstallOutcome::Created)

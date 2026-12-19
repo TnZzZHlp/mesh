@@ -47,6 +47,14 @@ impl Lanes {
         }
     }
 
+    pub(super) fn set_inner_mtu(&self, mtu: u16) {
+        for lane in self.slots.iter().flatten() {
+            if let PathSender::Tcp(sender) = &lane.sender {
+                sender.set_max_inner_mtu(mtu);
+            }
+        }
+    }
+
     pub(super) fn bulk_flow(&mut self, id: u32) {
         self.outgoing |= 1 << (id % 64);
     }
@@ -259,6 +267,7 @@ impl PeerSession {
                 .iter()
                 .position(|p| p.path_id == id && p.state != PathState::Down)
                 .ok_or_else(invalid)?;
+            let cur_mtu = st.inner_mtu;
             let io = &mut st.path_senders[i];
             let lanes = io.lanes.as_mut().ok_or_else(invalid)?;
             if lanes.slots[slot].is_some() || (lanes.dial.is_some() && lanes.fast.is_none()) {
@@ -269,6 +278,7 @@ impl PeerSession {
             fence.put_u8(slot as u8);
             fence.put_u64(token);
             io.sender.send_data(fence.freeze())?;
+            sender.set_max_inner_mtu(cur_mtu);
             lanes.slots[slot] = Some(Lane {
                 sender: PathSender::Tcp(sender),
                 token,

@@ -44,4 +44,7 @@ pub enum ProtocolError {
 
     #[error("invalid IPv4 packet: {0}")]
     InvalidIpv4(&'static str),
+
+    #[error("invalid IP packet: {0}")]
+    InvalidIp(&'static str),
 }

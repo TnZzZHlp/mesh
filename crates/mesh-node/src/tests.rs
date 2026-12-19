@@ -116,6 +116,7 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
                 virtual_ip: ip,
                 roles: vec![MemberRole::Member],
                 nickname: None,
+                managed_ips: vec![],
             },
             MemberRecord {
                 node_id: other.node_id(),
@@ -123,9 +124,11 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
                 virtual_ip: "10.203.0.12".parse()?,
                 roles: vec![MemberRole::Member],
                 nickname: Some("offline".into()),
+                managed_ips: vec![],
             },
         ],
         routes: vec![],
+        ip_config: None,
     };
     let cert = mesh_transport::NetworkCa::generate("offline")?.issue_member_cert(&member)?;
     let state = NodeNetworkState {

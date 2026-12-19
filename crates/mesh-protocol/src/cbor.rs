@@ -1,5 +1,5 @@
 use ciborium::Value;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::error::ProtocolError;
 

@@ -1,9 +1,9 @@
 import { computed, ref } from 'vue'
 import { createSampler, summarize } from '@/services/topology'
 import { setLocalPathOverride, clearLocalPathOverride, localPathOverrides } from '@/services/api'
-import { ApiError, createNetwork, deletePasskey, networkApi, networks, peers, topologyRoutes } from '@/services/api'
+import { ApiError, createNetwork, deletePasskey, networkApi, networks, peers, topologyRoutes, type CreateNetworkPayload } from '@/services/api'
 import { authenticate } from '@/services/webauthn'
-import type { Member, PeerPathOverride, NetworkSummary, Overview, Topology, TopologyRoute } from '@/types/mesh'
+import type { IpAssignmentConfig, Member, PeerPathOverride, NetworkSummary, Overview, Topology, TopologyRoute } from '@/types/mesh'
 import { useToast } from '@/composables/useToast'
 
 const STORAGE_KEY = 'mesh.network'
@@ -67,7 +67,7 @@ export function useMesh(onAuthLost: () => void) {
         const [snap, memRes] = await Promise.all([api.value.overview(), api.value.members()])
         overview.value = snap
         members.value = memRes.members.map(m =>
-          m.status === 'approved' && !m.virtual_ip ? { ...m, status: 'revoked' } : m
+          m.status === 'approved' && !m.virtual_ip && !(m.managed_ips?.length) ? { ...m, status: 'revoked' } : m
         )
       }
       initialized.value = true
@@ -145,11 +145,15 @@ export function useMesh(onAuthLost: () => void) {
     run()
   }
 
-  async function handleCreateNetwork(cidr: string, innerMtu?: number) {
+  async function handleCreateNetwork(payload: CreateNetworkPayload) {
     return run(async () => {
-      const created = await createNetwork(cidr, innerMtu)
+      const created = await createNetwork(payload)
       setSelected(created.network_uuid)
-    }, `网络 ${cidr} 已创建`)
+    }, `网络 ${payload.cidr || payload.ipv6_cidr || 'IPv6 RFC4193'} 已创建`)
+  }
+
+  async function handleUpdateIpConfig(ipConfig: IpAssignmentConfig, innerMtu?: number) {
+    return run(() => api.value.updateIpConfig(ipConfig, innerMtu), '网络 IP 分配配置已保存')
   }
 
   async function handleAddPasskey(label: string) {
@@ -199,6 +203,7 @@ export function useMesh(onAuthLost: () => void) {
     stopPolling,
     switchNetwork,
     handleCreateNetwork,
+    handleUpdateIpConfig,
     handleAddPasskey,
     handleDeletePasskey,
     init,

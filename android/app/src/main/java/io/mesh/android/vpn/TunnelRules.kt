@@ -25,7 +25,9 @@ fun routes(overlay: String, subnets: List<String>, dns: String?, exitNode: Boole
         add(Route("0.0.0.0", 0))
     } else {
         for (cidr in subnets + overlay) {
-            val (address, prefix) = cidr.split('/', limit = 2)
+            val trimmed = cidr.trim()
+            if (trimmed.isEmpty() || !trimmed.contains('/')) continue
+            val (address, prefix) = trimmed.split('/', limit = 2)
             add(Route(address, prefix.toInt()))
         }
         if (dns != null) add(Route(dns, 32))

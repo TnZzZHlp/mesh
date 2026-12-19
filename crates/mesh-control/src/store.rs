@@ -1,17 +1,18 @@
 use mesh_protocol::{LinkMetric, NodeLinkReport, PeerPathOverride, validate_relay_path};
-use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 type LinkReports = HashMap<(String, NodeId), (NodeLinkReport, i64)>;
 
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use mesh_protocol::{
-    BootstrapManifest, DEFAULT_INNER_MTU, DeviceIdentity, EndpointCandidate, MemberRecord,
-    MemberRole, NetworkId, NetworkSnapshot, NodeId, RootKeyFingerprint, RouteRecord,
-    SignedBootstrapManifest, SignedSnapshot, SignerDelegation, verify_with_domain,
+    BootstrapManifest, DEFAULT_INNER_MTU, DeviceIdentity, EndpointCandidate, IPV6_MIN_MTU,
+    IpAssignmentConfig, MemberRecord, MemberRole, NetworkId, NetworkSnapshot, NodeId,
+    RootKeyFingerprint, RouteRecord, SignedBootstrapManifest, SignedSnapshot, SignerDelegation,
+    verify_with_domain,
 };
 use mesh_transport::{MemberCertBundle, NetworkCa, build_control_server_config, cert_spki_sha256};
 use rand::Rng;
@@ -19,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ControlError;
+use crate::ipam;
 
 fn parse_roles_json(roles_json: &str) -> Vec<MemberRole> {
     let raw: Vec<String> = serde_json::from_str(roles_json).unwrap_or_default();
@@ -42,6 +44,7 @@ fn parse_roles_json(roles_json: &str) -> Vec<MemberRole> {
 pub const DEFAULT_POLICY_TTL_SECS: i64 = 3600;
 pub const DEFAULT_REVOCATION_COOLDOWN_SECS: i64 = 3600;
 pub const MAX_CANDIDATES_PER_NODE: usize = 16;
+pub const MAX_MANAGED_IPS_PER_MEMBER: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkSummary {
@@ -53,6 +56,7 @@ pub struct NetworkSummary {
     pub active_members: u64,
     pub pending_members: u64,
     pub created_at: i64,
+    pub ip_config: IpAssignmentConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +66,7 @@ pub struct CreatedNetwork {
     pub cidr: String,
     pub inner_mtu: u16,
     pub ca_cert_pem: String,
+    pub ip_config: IpAssignmentConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +112,29 @@ impl ControlStore {
         links: Vec<LinkMetric>,
         ttl_secs: u32,
     ) -> Result<(), ControlError> {
+        self.report_links_with_caps(
+            network_uuid_hex,
+            node_id,
+            allow_relay,
+            relay_up_mbps,
+            relay_down_mbps,
+            false,
+            links,
+            ttl_secs,
+        )
+    }
+
+    pub fn report_links_with_caps(
+        &self,
+        network_uuid_hex: &str,
+        node_id: NodeId,
+        allow_relay: bool,
+        relay_up_mbps: Option<f32>,
+        relay_down_mbps: Option<f32>,
+        supports_forward_v2: bool,
+        links: Vec<LinkMetric>,
+        ttl_secs: u32,
+    ) -> Result<(), ControlError> {
         let ip: String = self.conn.lock().unwrap().query_row(
             "SELECT virtual_ip FROM members WHERE network_uuid = ?1 AND node_id = ?2 AND status = 'active'",
             params![network_uuid_hex,node_id.to_hex()], |r| r.get(0)
@@ -138,6 +166,7 @@ impl ControlStore {
             relay_down_mbps: relay_down_mbps.filter(|v| v.is_finite() && *v > 0.0),
             links,
             updated_at: now,
+            supports_forward_v2,
         };
         let mut reports = self.link_reports.lock().unwrap();
         reports.retain(|_, (_, expires)| *expires > now);
@@ -183,7 +212,7 @@ impl ControlStore {
     }
 
     fn init_schema(&self) -> Result<(), ControlError> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -200,7 +229,8 @@ impl ControlStore {
                 ca_cert_pem TEXT NOT NULL,
                 ca_key_pem TEXT NOT NULL,
                 bootstrap_endpoint_hex TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                ip_config_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS control_advertisements (
@@ -235,8 +265,26 @@ impl ControlStore {
                 status TEXT NOT NULL,
                 revoked_at INTEGER,
                 cooldown_until INTEGER,
-                PRIMARY KEY(network_uuid, node_id),
-                UNIQUE(network_uuid, virtual_ip)
+                PRIMARY KEY(network_uuid, node_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS member_ips (
+                network_uuid TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                ip TEXT NOT NULL,
+                prefix_len INTEGER NOT NULL,
+                family TEXT NOT NULL,
+                auto_assigned INTEGER NOT NULL DEFAULT 0,
+                ord INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(network_uuid, node_id, ip),
+                UNIQUE(network_uuid, ip)
+            );
+
+            CREATE TABLE IF NOT EXISTS ip_cooldowns (
+                network_uuid TEXT NOT NULL,
+                ip TEXT NOT NULL,
+                cooldown_until INTEGER NOT NULL,
+                PRIMARY KEY(network_uuid, ip)
             );
 
             CREATE TABLE IF NOT EXISTS peer_path_overrides (
@@ -273,25 +321,264 @@ impl ControlStore {
             );
             ",
         )?;
+        Self::migrate_schema(&mut conn)?;
         Ok(())
     }
 
-    /// Create a new network with distinct root key, snapshot signing key, and operational CA.
-    pub fn create_network(
+    fn migrate_schema(conn: &mut Connection) -> Result<(), ControlError> {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let res = (|| -> Result<(), ControlError> {
+            let tx = conn.transaction()?;
+
+            // 1. Add ip_config_json column to existing networks tables if missing.
+            let has_ip_config: bool = {
+                let mut stmt = tx.prepare("PRAGMA table_info(networks)")?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<_, _>>()?;
+                cols.iter().any(|c| c == "ip_config_json")
+            };
+            if !has_ip_config {
+                tx.execute("ALTER TABLE networks ADD COLUMN ip_config_json TEXT", [])?;
+            }
+
+            // 2. Add ord column to existing member_ips tables if missing.
+            let has_ord: bool = {
+                let mut stmt = tx.prepare("PRAGMA table_info(member_ips)")?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<_, _>>()?;
+                cols.iter().any(|c| c == "ord")
+            };
+            if !has_ord {
+                tx.execute(
+                    "ALTER TABLE member_ips ADD COLUMN ord INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+
+            // 3. Drop legacy UNIQUE(network_uuid, virtual_ip) on members if present.
+            let members_sql: Option<String> = tx
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='members'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if members_sql
+                .as_deref()
+                .is_some_and(|s| s.contains("UNIQUE(network_uuid, virtual_ip)"))
+            {
+                tx.execute_batch(
+                    "
+                    CREATE TABLE members_new (
+                        network_uuid TEXT NOT NULL,
+                        node_id TEXT NOT NULL,
+                        ed25519_pubkey_hex TEXT NOT NULL,
+                        virtual_ip TEXT NOT NULL,
+                        roles_json TEXT NOT NULL,
+                        nickname TEXT,
+                        status TEXT NOT NULL,
+                        revoked_at INTEGER,
+                        cooldown_until INTEGER,
+                        PRIMARY KEY(network_uuid, node_id)
+                    );
+                    INSERT INTO members_new
+                        SELECT network_uuid, node_id, ed25519_pubkey_hex, virtual_ip, roles_json, nickname, status, revoked_at, cooldown_until
+                        FROM members;
+                    DROP TABLE members;
+                    ALTER TABLE members_new RENAME TO members;
+                    ",
+                )?;
+            }
+
+            // 4. Backfill ip_config_json and member_ips / ip_cooldowns atomically.
+            let nets: Vec<(String, String, Option<String>)> = {
+                let mut net_stmt =
+                    tx.prepare("SELECT network_uuid, cidr, ip_config_json FROM networks")?;
+                let rows = net_stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?;
+                rows
+            };
+            for (uuid, cidr, ip_cfg_opt) in nets {
+                if ip_cfg_opt.is_none() {
+                    let cfg = IpAssignmentConfig::from_legacy_cidr(&cidr);
+                    let json = serde_json::to_string(&cfg)
+                        .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+                    tx.execute(
+                        "UPDATE networks SET ip_config_json = ?1 WHERE network_uuid = ?2",
+                        params![json, uuid],
+                    )?;
+                }
+                let prefix_len = if cidr.trim().is_empty() {
+                    24
+                } else {
+                    cidr.parse::<Ipv4Net>()
+                        .map_err(|e| {
+                            ControlError::BadRequest(format!(
+                                "migration failed: invalid legacy CIDR '{cidr}': {e}"
+                            ))
+                        })?
+                        .prefix_len()
+                };
+                let rows: Vec<(String, String, String, Option<i64>)> = {
+                    let mut m_stmt = tx.prepare(
+                        "SELECT m.node_id, m.virtual_ip, m.status, m.cooldown_until
+                         FROM members m
+                         WHERE m.network_uuid = ?1
+                           AND NOT EXISTS (
+                               SELECT 1 FROM member_ips mi
+                               WHERE mi.network_uuid = m.network_uuid AND mi.node_id = m.node_id
+                           )",
+                    )?;
+                    let r = m_stmt
+                        .query_map(params![uuid], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })?
+                        .collect::<Result<_, _>>()?;
+                    r
+                };
+                for (nid, vip, status, cooldown_until) in rows {
+                    let ip: Ipv4Addr = vip.parse().map_err(|e| {
+                        ControlError::BadRequest(format!(
+                            "migration failed: invalid legacy virtual_ip '{vip}' for {nid}: {e}"
+                        ))
+                    })?;
+                    if !ip.is_unspecified() {
+                        if status == "active" {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO member_ips (network_uuid, node_id, ip, prefix_len, family, auto_assigned, ord)
+                                 VALUES (?1, ?2, ?3, ?4, 'v4', 1, 0)",
+                                params![uuid, nid, ip.to_string(), i64::from(prefix_len)],
+                            )?;
+                        } else if let Some(until) = cooldown_until {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO ip_cooldowns (network_uuid, ip, cooldown_until)
+                                 VALUES (?1, ?2, ?3)",
+                                params![uuid, ip.to_string(), until],
+                            )?;
+                        }
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        let fk_res = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        res?;
+        fk_res?;
+        Ok(())
+    }
+
+    fn decode_uuid(network_uuid_hex: &str) -> Result<[u8; 16], ControlError> {
+        hex::decode(network_uuid_hex)
+            .map_err(|e| ControlError::BadRequest(e.to_string()))?
+            .try_into()
+            .map_err(|_| ControlError::BadRequest("invalid network uuid".into()))
+    }
+
+    fn load_ip_config(
+        conn: &Connection,
+        network_uuid_hex: &str,
+    ) -> Result<(IpAssignmentConfig, u16), ControlError> {
+        let (cidr, mtu, json_opt): (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT cidr, inner_mtu, ip_config_json FROM networks WHERE network_uuid = ?1",
+                params![network_uuid_hex],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
+        let cfg = match json_opt {
+            Some(j) if !j.trim().is_empty() => serde_json::from_str(&j)
+                .map_err(|e| ControlError::BadRequest(format!("corrupt ip_config_json: {e}")))?,
+            _ => IpAssignmentConfig::from_legacy_cidr(&cidr),
+        };
+        Ok((cfg, mtu as u16))
+    }
+
+    fn load_member_ips(
+        conn: &Connection,
+        network_uuid_hex: &str,
+        node_id_hex: &str,
+    ) -> Result<Vec<IpNet>, ControlError> {
+        let mut stmt = conn.prepare(
+            "SELECT ip, prefix_len FROM member_ips
+             WHERE network_uuid = ?1 AND node_id = ?2
+             ORDER BY ord ASC, family ASC, ip ASC",
+        )?;
+        let rows = stmt.query_map(params![network_uuid_hex, node_id_hex], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (ip_s, pfx) = row?;
+            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+                if let Ok(net) = IpNet::new(ip, pfx as u8) {
+                    out.push(net);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn check_member_ips_against_routes(
+        tx: &rusqlite::Transaction<'_>,
+        network_uuid_hex: &str,
+        ips: &[IpNet],
+    ) -> Result<(), ControlError> {
+        let mut stmt = tx.prepare("SELECT cidr FROM routes WHERE network_uuid = ?1")?;
+        let routes: Vec<IpNet> = stmt
+            .query_map(params![network_uuid_hex], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok().and_then(|s| s.parse::<IpNet>().ok()))
+            .collect();
+        for &ip in ips {
+            for &route in &routes {
+                if ipam::nets_overlap(ip.trunc(), route.trunc()) {
+                    return Err(ControlError::Conflict(format!(
+                        "member IP {ip} overlaps existing subnet route {route}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_unavailable_ips(
+        tx: &rusqlite::Transaction<'_>,
+        network_uuid_hex: &str,
+        now: i64,
+    ) -> Result<HashSet<IpAddr>, ControlError> {
+        let mut set = HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT ip FROM member_ips WHERE network_uuid = ?1")?;
+            for row in stmt.query_map(params![network_uuid_hex], |r| r.get::<_, String>(0))? {
+                if let Ok(ip) = row?.parse::<IpAddr>() {
+                    set.insert(ip);
+                }
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT ip FROM ip_cooldowns WHERE network_uuid = ?1 AND cooldown_until > ?2",
+            )?;
+            for row in stmt.query_map(params![network_uuid_hex, now], |r| r.get::<_, String>(0))? {
+                if let Ok(ip) = row?.parse::<IpAddr>() {
+                    set.insert(ip);
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// Create a new network with full IPv4/IPv6 pool configuration.
+    pub fn create_network_with_config(
         &self,
-        cidr: &str,
+        ip_config: IpAssignmentConfig,
         inner_mtu: Option<u16>,
         bootstrap_endpoint_id: [u8; 32],
     ) -> Result<CreatedNetwork, ControlError> {
-        let parsed_cidr: Ipv4Net = cidr
-            .parse()
-            .map_err(|e| ControlError::BadRequest(format!("invalid CIDR '{cidr}': {e}")))?;
-        if parsed_cidr.prefix_len() > 29 {
-            return Err(ControlError::BadRequest(
-                "CIDR prefix must be <= /29 to hold usable hosts".into(),
-            ));
-        }
-
         let mut root_secret = [0u8; 32];
         let mut snap_secret = [0u8; 32];
         rand::rng().fill_bytes(&mut root_secret);
@@ -301,17 +588,23 @@ impl ControlStore {
         let root_fp = RootKeyFingerprint::from_verifying_key(&root_key.verifying_key());
         let net_id = NetworkId::new_random(root_fp, bootstrap_endpoint_id);
         let uuid_hex = hex::encode(net_id.network_uuid);
-        let ca = NetworkCa::generate(&uuid_hex[..8])?;
         let mtu = inner_mtu.unwrap_or(DEFAULT_INNER_MTU);
+        let normalized_cfg =
+            ipam::validate_and_normalize_ip_config(&ip_config, &net_id.network_uuid, mtu, &[])?;
+        let primary_cidr = normalized_cfg.primary_ipv4_cidr().unwrap_or("").to_string();
+        let cfg_json = serde_json::to_string(&normalized_cfg)
+            .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+
+        let ca = NetworkCa::generate(&uuid_hex[..8])?;
         let now = Utc::now().timestamp();
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO networks (network_uuid, cidr, inner_mtu, policy_ttl_secs, revision, root_key_hex, snapshot_key_hex, ca_cert_pem, ca_key_pem, bootstrap_endpoint_hex, created_at)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO networks (network_uuid, cidr, inner_mtu, policy_ttl_secs, revision, root_key_hex, snapshot_key_hex, ca_cert_pem, ca_key_pem, bootstrap_endpoint_hex, created_at, ip_config_json)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 uuid_hex,
-                parsed_cidr.trunc().to_string(),
+                primary_cidr,
                 i64::from(mtu),
                 DEFAULT_POLICY_TTL_SECS,
                 hex::encode(root_secret),
@@ -320,16 +613,104 @@ impl ControlStore {
                 ca.key_pem(),
                 hex::encode(bootstrap_endpoint_id),
                 now,
+                cfg_json,
             ],
         )?;
 
         Ok(CreatedNetwork {
             network_id: net_id,
             network_uuid_hex: uuid_hex,
-            cidr: parsed_cidr.trunc().to_string(),
+            cidr: primary_cidr,
             inner_mtu: mtu,
             ca_cert_pem: ca.cert_pem().to_string(),
+            ip_config: normalized_cfg,
         })
+    }
+
+    /// Create a new network with an IPv4 CIDR (convenience wrapper).
+    pub fn create_network(
+        &self,
+        cidr: &str,
+        inner_mtu: Option<u16>,
+        bootstrap_endpoint_id: [u8; 32],
+    ) -> Result<CreatedNetwork, ControlError> {
+        let parsed_cidr: Ipv4Net = cidr
+            .parse()
+            .map_err(|e| ControlError::BadRequest(format!("invalid CIDR '{cidr}': {e}")))?;
+        let cfg = IpAssignmentConfig::from_legacy_cidr(&parsed_cidr.trunc().to_string());
+        self.create_network_with_config(cfg, inner_mtu, bootstrap_endpoint_id)
+    }
+
+    /// Dynamically update a network's IPv4/IPv6 pool configuration and optional Inner MTU.
+    /// Existing member IPs are preserved (ZeroTier behavior).
+    pub fn update_network_ip_config(
+        &self,
+        network_uuid_hex: &str,
+        ip_config: IpAssignmentConfig,
+        inner_mtu: Option<u16>,
+    ) -> Result<u64, ControlError> {
+        let uuid_bytes = Self::decode_uuid(network_uuid_hex)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let current_mtu: i64 = tx
+            .query_row(
+                "SELECT inner_mtu FROM networks WHERE network_uuid = ?1",
+                params![network_uuid_hex],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
+        let new_mtu = inner_mtu.unwrap_or(current_mtu as u16);
+
+        let existing_routes: Vec<IpNet> = {
+            let mut stmt = tx.prepare("SELECT cidr FROM routes WHERE network_uuid = ?1")?;
+            let mut out = Vec::new();
+            for row in stmt.query_map(params![network_uuid_hex], |r| r.get::<_, String>(0))? {
+                if let Ok(net) = row?.parse::<IpNet>() {
+                    out.push(net.trunc());
+                }
+            }
+            out
+        };
+
+        // If any active member has IPv6 or any existing subnet route is IPv6, forbid lowering MTU below 1280.
+        if new_mtu < IPV6_MIN_MTU {
+            let has_v6_member: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM member_ips WHERE network_uuid = ?1 AND family = 'v6')",
+                params![network_uuid_hex],
+                |r| r.get(0),
+            )?;
+            let has_v6_route = existing_routes.iter().any(|r| matches!(r, IpNet::V6(_)));
+            if has_v6_member || has_v6_route {
+                return Err(ControlError::BadRequest(format!(
+                    "cannot lower inner_mtu below {IPV6_MIN_MTU} while active members or subnet routes use IPv6"
+                )));
+            }
+        }
+
+        let normalized = ipam::validate_and_normalize_ip_config(
+            &ip_config,
+            &uuid_bytes,
+            new_mtu,
+            &existing_routes,
+        )?;
+        let primary_cidr = normalized.primary_ipv4_cidr().unwrap_or("").to_string();
+        let cfg_json = serde_json::to_string(&normalized)
+            .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+
+        tx.execute(
+            "UPDATE networks SET cidr = ?1, inner_mtu = ?2, ip_config_json = ?3 WHERE network_uuid = ?4",
+            params![primary_cidr, i64::from(new_mtu), cfg_json, network_uuid_hex],
+        )?;
+        Self::commit_revision(tx, network_uuid_hex)
+    }
+
+    pub fn get_network_ip_config(
+        &self,
+        network_uuid_hex: &str,
+    ) -> Result<(IpAssignmentConfig, u16), ControlError> {
+        Self::load_ip_config(&self.conn.lock().unwrap(), network_uuid_hex)
     }
 
     /// Issue a short-lived single-use challenge for join proof-of-possession.
@@ -436,28 +817,21 @@ impl ControlStore {
         })
     }
 
-    /// Approve a pending member in a single SQLite transaction:
-    /// allocates a unique virtual IP (skipping .0, .1, .255 and cooldown IPs),
-    /// updates member record, and increments policy revision.
-    pub fn approve_member(
+    /// Approve a pending member in a single SQLite transaction.
+    /// When `fixed_ips` is `None` or empty, auto-allocates from enabled IPv4/IPv6 pools and RFC4193.
+    pub fn approve_member_with_ips(
         &self,
         network_uuid_hex: &str,
         node_id: &NodeId,
         roles: Vec<MemberRole>,
-        fixed_ip: Option<Ipv4Addr>,
-    ) -> Result<(Ipv4Addr, u64), ControlError> {
+        fixed_ips: Option<Vec<String>>,
+    ) -> Result<(Vec<IpNet>, u64), ControlError> {
         let now = Utc::now().timestamp();
+        let uuid_bytes = Self::decode_uuid(network_uuid_hex)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
-        let (cidr_str, current_rev): (String, i64) = tx
-            .query_row(
-                "SELECT cidr, revision FROM networks WHERE network_uuid = ?1",
-                params![network_uuid_hex],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
+        let (cfg, inner_mtu) = Self::load_ip_config(&tx, network_uuid_hex)?;
 
         let (pubkey_hex, nickname): (String, Option<String>) = tx
             .query_row(
@@ -468,63 +842,100 @@ impl ControlStore {
             .optional()?
             .ok_or_else(|| ControlError::MemberNotFound(node_id.to_hex()))?;
 
-        // Check if member already has an existing lease to reuse
-        let existing_ip: Option<String> = tx
-            .query_row(
-                "SELECT virtual_ip FROM members WHERE network_uuid = ?1 AND node_id = ?2",
-                params![network_uuid_hex, node_id.to_hex()],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let existing_ips = Self::load_member_ips(&tx, network_uuid_hex, &node_id.to_hex())?;
+        let mut unavailable = Self::load_unavailable_ips(&tx, network_uuid_hex, now)?;
+        for existing in &existing_ips {
+            unavailable.remove(&existing.addr());
+        }
 
-        let assigned_ip = if let Some(ip_str) = existing_ip {
-            ip_str
-                .parse::<Ipv4Addr>()
-                .map_err(|e| ControlError::BadRequest(e.to_string()))?
-        } else {
-            let net: Ipv4Net = cidr_str.parse().unwrap();
-            let used_ips: std::collections::HashSet<Ipv4Addr> = {
-                let mut stmt = tx.prepare(
-                    "SELECT virtual_ip FROM members WHERE network_uuid = ?1 AND (status = 'active' OR cooldown_until > ?2)",
-                )?;
-                let rows =
-                    stmt.query_map(params![network_uuid_hex, now], |r| r.get::<_, String>(0))?;
-                let mut set = std::collections::HashSet::new();
-                for r in rows {
-                    if let Ok(ip) = r?.parse::<Ipv4Addr>() {
-                        set.insert(ip);
-                    }
-                }
-                set
-            };
+        let explicit_list: Vec<String> = fixed_ips
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
 
-            if let Some(req_ip) = fixed_ip {
-                if !net.contains(&req_ip) || req_ip == net.network() || req_ip == net.broadcast() {
+        let (assigned_ips, is_auto) = if !explicit_list.is_empty() {
+            let mut parsed = Vec::with_capacity(explicit_list.len());
+            let mut seen = HashSet::new();
+            for raw in &explicit_list {
+                let net = ipam::parse_managed_ip(raw, &uuid_bytes, &cfg)?;
+                if matches!(net, IpNet::V6(_)) && inner_mtu < IPV6_MIN_MTU {
                     return Err(ControlError::BadRequest(format!(
-                        "fixed IP {req_ip} outside usable pool of {net}"
+                        "IPv6 address {} requires network inner_mtu >= {IPV6_MIN_MTU} (currently {inner_mtu})",
+                        net.addr()
                     )));
                 }
-                if used_ips.contains(&req_ip) {
+                if !seen.insert(net.addr()) {
+                    return Err(ControlError::BadRequest(format!(
+                        "duplicate IP {} in request",
+                        net.addr()
+                    )));
+                }
+                if unavailable.contains(&net.addr()) {
                     return Err(ControlError::Conflict(format!(
-                        "IP {req_ip} is already allocated or in revocation cooldown"
+                        "IP {} is already allocated or in revocation cooldown",
+                        net.addr()
                     )));
                 }
-                req_ip
-            } else {
-                // Allocate from .2 .. broadcast-1 (skipping .0 network, .1 reserved, .255 broadcast)
-                let start = u32::from(net.network()) + 2;
-                let end = u32::from(net.broadcast());
-                let mut found = None;
-                for addr_u32 in start..end {
-                    let cand = Ipv4Addr::from(addr_u32);
-                    if !used_ips.contains(&cand) {
-                        found = Some(cand);
-                        break;
-                    }
-                }
-                found.ok_or_else(|| ControlError::IpPoolExhausted(network_uuid_hex.to_string()))?
+                parsed.push(net);
             }
+            if parsed.is_empty() {
+                return Err(ControlError::BadRequest(
+                    "active member must have at least one managed IP".into(),
+                ));
+            }
+            if parsed.len() > MAX_MANAGED_IPS_PER_MEMBER {
+                return Err(ControlError::BadRequest(format!(
+                    "at most {MAX_MANAGED_IPS_PER_MEMBER} managed IPs per member"
+                )));
+            }
+            Self::check_member_ips_against_routes(&tx, network_uuid_hex, &parsed)?;
+            (parsed, false)
+        } else if !existing_ips.is_empty() {
+            (existing_ips.clone(), true)
+        } else {
+            let alloc =
+                ipam::auto_allocate_for_member(&uuid_bytes, node_id, &cfg, &unavailable, &[])?;
+            if alloc.is_empty() {
+                return Err(ControlError::BadRequest(
+                    "no IPs allocated: enable auto-assign in network IP config or provide fixed_ips".into(),
+                ));
+            }
+            if alloc.len() > MAX_MANAGED_IPS_PER_MEMBER {
+                return Err(ControlError::BadRequest(format!(
+                    "at most {MAX_MANAGED_IPS_PER_MEMBER} managed IPs per member"
+                )));
+            }
+            (alloc, true)
         };
+
+        // Put any removed previously-owned IPs into cooldown (re-approval with different fixed_ips).
+        let new_addr_set: HashSet<IpAddr> = assigned_ips.iter().map(IpNet::addr).collect();
+        let policy_ttl: i64 = tx.query_row(
+            "SELECT policy_ttl_secs FROM networks WHERE network_uuid = ?1",
+            params![network_uuid_hex],
+            |r| r.get(0),
+        )?;
+        let cooldown_until = now + policy_ttl.max(DEFAULT_REVOCATION_COOLDOWN_SECS);
+        for old in &existing_ips {
+            if !new_addr_set.contains(&old.addr()) {
+                tx.execute(
+                    "INSERT INTO ip_cooldowns (network_uuid, ip, cooldown_until)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(network_uuid, ip) DO UPDATE SET cooldown_until = excluded.cooldown_until",
+                    params![network_uuid_hex, old.addr().to_string(), cooldown_until],
+                )?;
+            }
+        }
+
+        let primary_v4 = assigned_ips
+            .iter()
+            .find_map(|n| match n {
+                IpNet::V4(v4) => Some(v4.addr()),
+                IpNet::V6(_) => None,
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
 
         let roles_json =
             serde_json::to_string(&roles).map_err(|e| ControlError::BadRequest(e.to_string()))?;
@@ -533,6 +944,7 @@ impl ControlStore {
             "INSERT INTO members (network_uuid, node_id, ed25519_pubkey_hex, virtual_ip, roles_json, nickname, status, revoked_at, cooldown_until)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', NULL, NULL)
              ON CONFLICT(network_uuid, node_id) DO UPDATE SET
+                virtual_ip = excluded.virtual_ip,
                 roles_json = excluded.roles_json,
                 status = 'active',
                 revoked_at = NULL,
@@ -541,28 +953,71 @@ impl ControlStore {
                 network_uuid_hex,
                 node_id.to_hex(),
                 pubkey_hex,
-                assigned_ip.to_string(),
+                primary_v4.to_string(),
                 roles_json,
                 nickname
             ],
         )?;
 
         tx.execute(
+            "DELETE FROM member_ips WHERE network_uuid = ?1 AND node_id = ?2",
+            params![network_uuid_hex, node_id.to_hex()],
+        )?;
+        for (ord, net) in assigned_ips.iter().enumerate() {
+            let family = match net {
+                IpNet::V4(_) => "v4",
+                IpNet::V6(_) => "v6",
+            };
+            tx.execute(
+                "DELETE FROM ip_cooldowns WHERE network_uuid = ?1 AND ip = ?2",
+                params![network_uuid_hex, net.addr().to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO member_ips (network_uuid, node_id, ip, prefix_len, family, auto_assigned, ord)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    network_uuid_hex,
+                    node_id.to_hex(),
+                    net.addr().to_string(),
+                    i64::from(net.prefix_len()),
+                    family,
+                    if is_auto { 1 } else { 0 },
+                    ord as i64
+                ],
+            )?;
+        }
+
+        tx.execute(
             "UPDATE join_requests SET status = 'approved' WHERE network_uuid = ?1 AND node_id = ?2",
             params![network_uuid_hex, node_id.to_hex()],
         )?;
 
-        let new_rev = (current_rev as u64) + 1;
-        tx.execute(
-            "UPDATE networks SET revision = ?1 WHERE network_uuid = ?2",
-            params![new_rev as i64, network_uuid_hex],
-        )?;
-
-        tx.commit()?;
-        Ok((assigned_ip, new_rev))
+        let new_rev = Self::commit_revision(tx, network_uuid_hex)?;
+        Ok((assigned_ips, new_rev))
     }
 
-    /// Revoke a member: marks status='revoked', sets IP cooldown window, removes its routes,
+    /// Approve a pending member (convenience wrapper returning primary IPv4 or `0.0.0.0`).
+    pub fn approve_member(
+        &self,
+        network_uuid_hex: &str,
+        node_id: &NodeId,
+        roles: Vec<MemberRole>,
+        fixed_ip: Option<Ipv4Addr>,
+    ) -> Result<(Ipv4Addr, u64), ControlError> {
+        let fixed_ips = fixed_ip.map(|ip| vec![ip.to_string()]);
+        let (ips, rev) =
+            self.approve_member_with_ips(network_uuid_hex, node_id, roles, fixed_ips)?;
+        let v4 = ips
+            .iter()
+            .find_map(|n| match n {
+                IpNet::V4(v4) => Some(v4.addr()),
+                IpNet::V6(_) => None,
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        Ok((v4, rev))
+    }
+
+    /// Revoke a member: marks status='revoked', moves its IPs to cooldown window, removes its routes,
     /// and increments policy revision.
     pub fn revoke_member(
         &self,
@@ -591,6 +1046,20 @@ impl ControlStore {
         if updated == 0 {
             return Err(ControlError::MemberNotFound(node_id.to_hex()));
         }
+
+        let old_ips = Self::load_member_ips(&tx, network_uuid_hex, &node_id.to_hex())?;
+        for net in old_ips {
+            tx.execute(
+                "INSERT INTO ip_cooldowns (network_uuid, ip, cooldown_until)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(network_uuid, ip) DO UPDATE SET cooldown_until = excluded.cooldown_until",
+                params![network_uuid_hex, net.addr().to_string(), cooldown_until],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM member_ips WHERE network_uuid = ?1 AND node_id = ?2",
+            params![network_uuid_hex, node_id.to_hex()],
+        )?;
 
         tx.execute(
             "DELETE FROM routes WHERE network_uuid = ?1 AND gateway_node_id = ?2",
@@ -733,8 +1202,9 @@ impl ControlStore {
         node_id: &NodeId,
         nickname: Option<String>,
         roles: Option<Vec<MemberRole>>,
+        managed_ips: Option<Vec<String>>,
     ) -> Result<u64, ControlError> {
-        if roles.is_none() && nickname.is_none() {
+        if roles.is_none() && nickname.is_none() && managed_ips.is_none() {
             return Err(ControlError::BadRequest(
                 "no member changes supplied".into(),
             ));
@@ -760,26 +1230,276 @@ impl ControlStore {
                 Some(trimmed.to_string())
             }
         });
+        let uuid_bytes = Self::decode_uuid(uuid)?;
+        let now = Utc::now().timestamp();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let node = node_id.to_hex();
-        if tx.execute(
-            "UPDATE members
-             SET nickname = CASE WHEN ?3 THEN ?4 ELSE nickname END,
-                 roles_json = COALESCE(?5, roles_json)
-             WHERE network_uuid = ?1 AND node_id = ?2 AND status = 'active'",
-            params![uuid, node, update_nick, nick_val, roles],
-        )? == 0
-        {
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE network_uuid = ?1 AND node_id = ?2 AND status = 'active')",
+            params![uuid, node],
+            |r| r.get(0),
+        )?;
+        if !exists {
             return Err(ControlError::MemberNotFound(node));
         }
-        if update_nick {
+
+        if let Some(raw_ips) = managed_ips {
+            let (cfg, inner_mtu) = Self::load_ip_config(&tx, uuid)?;
+            let old_ips = Self::load_member_ips(&tx, uuid, &node)?;
+            let old_addr_set: HashSet<IpAddr> = old_ips.iter().map(IpNet::addr).collect();
+            let mut parsed = Vec::with_capacity(raw_ips.len());
+            let mut seen = HashSet::new();
+            for raw in raw_ips {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let net = ipam::parse_managed_ip(trimmed, &uuid_bytes, &cfg)?;
+                if matches!(net, IpNet::V6(_)) && inner_mtu < IPV6_MIN_MTU {
+                    return Err(ControlError::BadRequest(format!(
+                        "IPv6 address {} requires network inner_mtu >= {IPV6_MIN_MTU} (currently {inner_mtu})",
+                        net.addr()
+                    )));
+                }
+                if !seen.insert(net.addr()) {
+                    return Err(ControlError::BadRequest(format!(
+                        "duplicate IP {} in managed_ips",
+                        net.addr()
+                    )));
+                }
+                // Check conflict with any other active member in this network.
+                let other_owner: Option<String> = tx
+                    .query_row(
+                        "SELECT node_id FROM member_ips WHERE network_uuid = ?1 AND ip = ?2 AND node_id != ?3",
+                        params![uuid, net.addr().to_string(), node],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if other_owner.is_some() {
+                    return Err(ControlError::Conflict(format!(
+                        "IP {} is already assigned to another member",
+                        net.addr()
+                    )));
+                }
+                // Check revocation cooldown consistency for newly added IPs.
+                if !old_addr_set.contains(&net.addr()) {
+                    let in_cooldown: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM ip_cooldowns WHERE network_uuid = ?1 AND ip = ?2 AND cooldown_until > ?3)",
+                        params![uuid, net.addr().to_string(), now],
+                        |r| r.get(0),
+                    )?;
+                    if in_cooldown {
+                        return Err(ControlError::Conflict(format!(
+                            "IP {} is currently in revocation cooldown",
+                            net.addr()
+                        )));
+                    }
+                }
+                parsed.push(net);
+            }
+            if parsed.is_empty() {
+                return Err(ControlError::BadRequest(
+                    "active member must have at least one managed IP".into(),
+                ));
+            }
+            if parsed.len() > MAX_MANAGED_IPS_PER_MEMBER {
+                return Err(ControlError::BadRequest(format!(
+                    "at most {MAX_MANAGED_IPS_PER_MEMBER} managed IPs per member"
+                )));
+            }
+            Self::check_member_ips_against_routes(&tx, uuid, &parsed)?;
+
+            let new_addr_set: HashSet<IpAddr> = parsed.iter().map(IpNet::addr).collect();
+            let policy_ttl: i64 = tx.query_row(
+                "SELECT policy_ttl_secs FROM networks WHERE network_uuid = ?1",
+                params![uuid],
+                |r| r.get(0),
+            )?;
+            let cooldown_until = now + policy_ttl.max(DEFAULT_REVOCATION_COOLDOWN_SECS);
+            for old in old_ips {
+                if !new_addr_set.contains(&old.addr()) {
+                    tx.execute(
+                        "INSERT INTO ip_cooldowns (network_uuid, ip, cooldown_until)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(network_uuid, ip) DO UPDATE SET cooldown_until = excluded.cooldown_until",
+                        params![uuid, old.addr().to_string(), cooldown_until],
+                    )?;
+                }
+            }
+
             tx.execute(
-                "UPDATE join_requests SET nickname = ?3 WHERE network_uuid = ?1 AND node_id = ?2",
-                params![uuid, node, nick_val],
+                "DELETE FROM member_ips WHERE network_uuid = ?1 AND node_id = ?2",
+                params![uuid, node],
+            )?;
+            for (ord, net) in parsed.iter().enumerate() {
+                let family = match net {
+                    IpNet::V4(_) => "v4",
+                    IpNet::V6(_) => "v6",
+                };
+                tx.execute(
+                    "DELETE FROM ip_cooldowns WHERE network_uuid = ?1 AND ip = ?2",
+                    params![uuid, net.addr().to_string()],
+                )?;
+                tx.execute(
+                    "INSERT INTO member_ips (network_uuid, node_id, ip, prefix_len, family, auto_assigned, ord)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                    params![
+                        uuid,
+                        node,
+                        net.addr().to_string(),
+                        i64::from(net.prefix_len()),
+                        family,
+                        ord as i64
+                    ],
+                )?;
+            }
+            let primary_v4 = parsed
+                .iter()
+                .find_map(|n| match n {
+                    IpNet::V4(v4) => Some(v4.addr()),
+                    IpNet::V6(_) => None,
+                })
+                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+            tx.execute(
+                "UPDATE members SET virtual_ip = ?3 WHERE network_uuid = ?1 AND node_id = ?2",
+                params![uuid, node, primary_v4.to_string()],
             )?;
         }
+
+        if update_nick || roles.is_some() {
+            tx.execute(
+                "UPDATE members
+                 SET nickname = CASE WHEN ?3 THEN ?4 ELSE nickname END,
+                     roles_json = COALESCE(?5, roles_json)
+                 WHERE network_uuid = ?1 AND node_id = ?2 AND status = 'active'",
+                params![uuid, node, update_nick, nick_val, roles],
+            )?;
+            if update_nick {
+                tx.execute(
+                    "UPDATE join_requests SET nickname = ?3 WHERE network_uuid = ?1 AND node_id = ?2",
+                    params![uuid, node, nick_val],
+                )?;
+            }
+        }
         Self::commit_revision(tx, uuid)
+    }
+
+    /// Auto-assign any missing enabled IP families (IPv4 pool, IPv6 RFC4193, IPv6 pool)
+    /// to an active member without removing its existing IPs.
+    pub fn auto_assign_member_ips(
+        &self,
+        uuid: &str,
+        node_id: &NodeId,
+    ) -> Result<(Vec<IpNet>, u64), ControlError> {
+        let uuid_bytes = Self::decode_uuid(uuid)?;
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let node = node_id.to_hex();
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE network_uuid = ?1 AND node_id = ?2 AND status = 'active')",
+            params![uuid, node],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(ControlError::MemberNotFound(node));
+        }
+
+        let (cfg, _) = Self::load_ip_config(&tx, uuid)?;
+        let mut current = Self::load_member_ips(&tx, uuid, &node)?;
+        let unavailable = Self::load_unavailable_ips(&tx, uuid, now)?;
+        let added =
+            ipam::auto_allocate_for_member(&uuid_bytes, node_id, &cfg, &unavailable, &current)?;
+        if current.len() + added.len() > MAX_MANAGED_IPS_PER_MEMBER {
+            return Err(ControlError::BadRequest(format!(
+                "at most {MAX_MANAGED_IPS_PER_MEMBER} managed IPs per member"
+            )));
+        }
+        let base_ord = current.len();
+        for (i, net) in added.iter().enumerate() {
+            let family = match net {
+                IpNet::V4(_) => "v4",
+                IpNet::V6(_) => "v6",
+            };
+            tx.execute(
+                "INSERT INTO member_ips (network_uuid, node_id, ip, prefix_len, family, auto_assigned, ord)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                params![
+                    uuid,
+                    node,
+                    net.addr().to_string(),
+                    i64::from(net.prefix_len()),
+                    family,
+                    (base_ord + i) as i64
+                ],
+            )?;
+            current.push(*net);
+        }
+        let primary_v4 = current
+            .iter()
+            .find_map(|n| match n {
+                IpNet::V4(v4) => Some(v4.addr()),
+                IpNet::V6(_) => None,
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        tx.execute(
+            "UPDATE members SET virtual_ip = ?3 WHERE network_uuid = ?1 AND node_id = ?2",
+            params![uuid, node, primary_v4.to_string()],
+        )?;
+        let rev = Self::commit_revision(tx, uuid)?;
+        Ok((current, rev))
+    }
+
+    /// Preview auto-allocated IPs for an active member without mutating the database,
+    /// respecting unsaved `current_raw_ips` in the edit form.
+    pub fn preview_auto_assign_member_ips(
+        &self,
+        uuid: &str,
+        node_id: &NodeId,
+        current_raw_ips: &[String],
+    ) -> Result<Vec<IpNet>, ControlError> {
+        let uuid_bytes = Self::decode_uuid(uuid)?;
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let node = node_id.to_hex();
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE network_uuid = ?1 AND node_id = ?2 AND status = 'active')",
+            params![uuid, node],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(ControlError::MemberNotFound(node));
+        }
+
+        let (cfg, _) = Self::load_ip_config(&tx, uuid)?;
+        let mut current = Vec::new();
+        for raw in current_raw_ips {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                current.push(ipam::parse_managed_ip(trimmed, &uuid_bytes, &cfg)?);
+            }
+        }
+        let persisted_own = Self::load_member_ips(&tx, uuid, &node)?;
+        let mut unavailable = Self::load_unavailable_ips(&tx, uuid, now)?;
+        for own in &persisted_own {
+            unavailable.remove(&own.addr());
+        }
+        for existing in &current {
+            unavailable.insert(existing.addr());
+        }
+        let added =
+            ipam::auto_allocate_for_member(&uuid_bytes, node_id, &cfg, &unavailable, &current)?;
+        if current.len() + added.len() > MAX_MANAGED_IPS_PER_MEMBER {
+            return Err(ControlError::BadRequest(format!(
+                "at most {MAX_MANAGED_IPS_PER_MEMBER} managed IPs per member"
+            )));
+        }
+        Ok(added)
     }
 
     fn remove_route(
@@ -787,7 +1507,8 @@ impl ControlStore {
         uuid: &str,
         cidr: &str,
     ) -> Result<(), ControlError> {
-        let net: Ipv4Net = cidr
+        let net: IpNet = cidr
+            .trim()
             .parse()
             .map_err(|e| ControlError::BadRequest(format!("invalid CIDR: {e}")))?;
         if tx.execute(
@@ -843,31 +1564,56 @@ impl ControlStore {
         gateway_node_id: &NodeId,
         snat_enabled: bool,
     ) -> Result<u64, ControlError> {
+        let uuid_bytes = Self::decode_uuid(network_uuid_hex)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let net: Ipv4Net = cidr
+        let net: IpNet = cidr
+            .trim()
             .parse()
             .map_err(|e| ControlError::BadRequest(format!("invalid CIDR: {e}")))?;
         if net.prefix_len() == 0 {
             return Err(ControlError::BadRequest(
-                "0.0.0.0/0 is forbidden in v0.1".into(),
+                "default route (0.0.0.0/0 or ::/0) is forbidden as a subnet route".into(),
             ));
         }
-        let overlay_cidr_str: String = tx
-            .query_row(
-                "SELECT cidr FROM networks WHERE network_uuid = ?1",
-                [network_uuid_hex],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
-        let overlay_net: Ipv4Net = overlay_cidr_str
-            .parse()
-            .map_err(|e| ControlError::BadRequest(format!("invalid overlay: {e}")))?;
-        if overlay_net.contains(&net.network()) || net.contains(&overlay_net.network()) {
-            return Err(ControlError::Conflict(
-                "subnet route overlaps overlay CIDR".into(),
-            ));
+        let net = net.trunc();
+        if ipam::is_protected_net(net) {
+            return Err(ControlError::BadRequest(format!(
+                "subnet route {net} overlaps protected local/multicast range"
+            )));
+        }
+
+        let (cfg, inner_mtu) = Self::load_ip_config(&tx, network_uuid_hex)?;
+        if matches!(net, IpNet::V6(_)) && inner_mtu < IPV6_MIN_MTU {
+            return Err(ControlError::BadRequest(format!(
+                "IPv6 subnet route requires network inner_mtu >= {IPV6_MIN_MTU} (currently {inner_mtu})"
+            )));
+        }
+        for overlay_net in ipam::overlay_nets_from_config(&cfg, &uuid_bytes) {
+            if ipam::nets_overlap(overlay_net, net) {
+                return Err(ControlError::Conflict(format!(
+                    "subnet route {net} overlaps overlay pool {overlay_net}"
+                )));
+            }
+        }
+        // Also forbid overlapping any retained/static active member prefix.
+        {
+            let mut m_stmt =
+                tx.prepare("SELECT ip, prefix_len FROM member_ips WHERE network_uuid = ?1")?;
+            for row in m_stmt.query_map(params![network_uuid_hex], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })? {
+                let (ip_s, pfx) = row?;
+                if let Ok(ip) = ip_s.parse::<IpAddr>()
+                    && let Ok(member_net) = IpNet::new(ip, pfx as u8)
+                    && ipam::nets_overlap(member_net.trunc(), net)
+                {
+                    return Err(ControlError::Conflict(format!(
+                        "subnet route {net} overlaps active member prefix {}",
+                        member_net.trunc()
+                    )));
+                }
+            }
         }
 
         // Verify gateway is an active member
@@ -890,10 +1636,10 @@ impl ControlStore {
         {
             let mut stmt = tx.prepare("SELECT cidr FROM routes WHERE network_uuid = ?1")?;
             for row in stmt.query_map([network_uuid_hex], |r| r.get::<_, String>(0))? {
-                let other: Ipv4Net = row?
+                let other: IpNet = row?
                     .parse()
                     .map_err(|e| ControlError::BadRequest(format!("invalid stored route: {e}")))?;
-                if other.contains(&net.network()) || net.contains(&other.network()) {
+                if ipam::nets_overlap(other, net) {
                     return Err(ControlError::Conflict(
                         "subnet overlaps existing route".into(),
                     ));
@@ -905,7 +1651,7 @@ impl ControlStore {
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 network_uuid_hex,
-                net.trunc().to_string(),
+                net.to_string(),
                 gateway_node_id.to_hex(),
                 if snat_enabled { 1 } else { 0 }
             ],
@@ -987,6 +1733,8 @@ impl ControlStore {
         let snap_key = SigningKey::from_bytes(&snap_secret);
         let root_fp = RootKeyFingerprint::from_verifying_key(&root_key.verifying_key());
 
+        let (ip_config, _) = Self::load_ip_config(&conn, network_uuid_hex)?;
+
         let mut members = Vec::new();
         {
             let mut stmt = conn.prepare(
@@ -1006,7 +1754,17 @@ impl ControlStore {
                 let (nid_s, pk_s, ip_s, roles_s, nick) = row?;
                 let node_id: NodeId = nid_s.parse()?;
                 let pk: [u8; 32] = hex::decode(pk_s).unwrap().try_into().unwrap();
-                let virtual_ip: Ipv4Addr = ip_s.parse().unwrap();
+                let managed_nets = Self::load_member_ips(&conn, network_uuid_hex, &nid_s)?;
+                let managed_ips: Vec<String> =
+                    managed_nets.iter().map(ToString::to_string).collect();
+                let virtual_ip: Ipv4Addr = managed_nets
+                    .iter()
+                    .find_map(|n| match n {
+                        IpNet::V4(v4) => Some(v4.addr()),
+                        IpNet::V6(_) => None,
+                    })
+                    .or_else(|| ip_s.parse().ok())
+                    .unwrap_or(Ipv4Addr::UNSPECIFIED);
                 let roles = parse_roles_json(&roles_s);
                 members.push(MemberRecord {
                     node_id,
@@ -1014,6 +1772,7 @@ impl ControlStore {
                     virtual_ip,
                     roles,
                     nickname: nick,
+                    managed_ips,
                 });
             }
         }
@@ -1081,6 +1840,7 @@ impl ControlStore {
             network_cidr: cidr,
             members,
             routes,
+            ip_config: Some(ip_config),
         };
 
         let delegation = SignerDelegation::create(
@@ -1403,7 +2163,7 @@ impl ControlStore {
     pub fn list_networks(&self) -> Result<Vec<NetworkSummary>, ControlError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT network_uuid, cidr, inner_mtu, revision, created_at, root_key_hex, bootstrap_endpoint_hex,
+            "SELECT network_uuid, cidr, inner_mtu, revision, created_at, root_key_hex, bootstrap_endpoint_hex, ip_config_json,
                 (SELECT COUNT(*) FROM members WHERE network_uuid = n.network_uuid AND status = 'active'),
                 (SELECT COUNT(*) FROM join_requests WHERE network_uuid = n.network_uuid AND status = 'pending')
              FROM networks n ORDER BY created_at, rowid")?;
@@ -1411,16 +2171,23 @@ impl ControlStore {
         let mut networks = Vec::new();
         while let Some(row) = rows.next()? {
             let network_uuid: String = row.get(0)?;
+            let cidr: String = row.get(1)?;
+            let ip_cfg_json: Option<String> = row.get(7)?;
+            let ip_config = ip_cfg_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<IpAssignmentConfig>(j).ok())
+                .unwrap_or_else(|| IpAssignmentConfig::from_legacy_cidr(&cidr));
             let id = Self::network_id(&network_uuid, row.get(5)?, row.get(6)?)?;
             networks.push(NetworkSummary {
                 network_uuid,
                 network_id: id.encode(),
-                cidr: row.get(1)?,
+                cidr,
                 inner_mtu: row.get(2)?,
                 revision: row.get(3)?,
                 created_at: row.get(4)?,
-                active_members: row.get(7)?,
-                pending_members: row.get(8)?,
+                active_members: row.get(8)?,
+                pending_members: row.get(9)?,
+                ip_config,
             });
         }
         Ok(networks)

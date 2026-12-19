@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 ciborium.workspace = true
+curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+ipnet.workspace = true
 pkcs8.workspace = true
 rand.workspace = true
 serde.workspace = true

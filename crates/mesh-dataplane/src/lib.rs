@@ -3,34 +3,42 @@ pub mod reorder;
 pub mod scheduler;
 pub mod session;
 pub mod topology;
-pub use topology::{
-    ComputedPath, ManualOverride, ManualPathSource, RouteDecision, RouteMode, TopologyRouter,
-};
 pub use session::{ForwardRxHandler, PathProbeResult};
-
-pub use path::{
-    AddressFamily, PathDiagnostic, PathIdentity, PathState, PathStats, TransportKind,
+pub use topology::{
+    ComputedPath, ManualOverride, ManualPathSource, RouteDecision, RouteDecisionV2, RouteMode,
+    TopologyRouter,
 };
+
+pub use path::{AddressFamily, PathDiagnostic, PathIdentity, PathState, PathStats, TransportKind};
 pub use reorder::ReorderBuffer;
 pub use scheduler::{
-    estimate_arrival, EedScheduler, ScheduleDecision, SchedulerConfig, SchedulingMode,
+    EedScheduler, ScheduleDecision, SchedulerConfig, SchedulingMode, estimate_arrival,
 };
-pub use session::{default_scheduler_config, FastRxBatchSink, FastRxSink, IpBatch, PathSender, PeerSession};
+pub use session::{
+    FastRxBatchSink, FastRxSink, IpBatch, PathSender, PeerSession, default_scheduler_config,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use mesh_protocol::{DeviceIdentity, RootKeyFingerprint, DEFAULT_INNER_MTU};
+    use mesh_protocol::{DEFAULT_INNER_MTU, DeviceIdentity, RootKeyFingerprint};
     use mesh_transport::{
-        build_client_config, build_server_config, connect_tcp_peer, NetworkCa, QuicTransport,
-        TcpPeerListener, ALPN_MESH_DATA,
+        ALPN_MESH_DATA, NetworkCa, QuicTransport, TcpPeerListener, build_client_config,
+        build_server_config, connect_tcp_peer,
     };
     use std::net::SocketAddr;
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
 
-    fn make_path(id: u64, kind: TransportKind, addr: &str, rtt_ms: u64, mbps: f64, now: Instant) -> PathStats {
+    fn make_path(
+        id: u64,
+        kind: TransportKind,
+        addr: &str,
+        rtt_ms: u64,
+        mbps: f64,
+        now: Instant,
+    ) -> PathStats {
         let sa: SocketAddr = addr.parse().unwrap();
         let mut p = PathStats::new(
             id,
@@ -99,11 +107,14 @@ mod tests {
             lost_packets: 500,
             datagram_send_buffer_space: mesh_transport::QUIC_DGRAM_BUF_BYTES,
         };
-        path.observe_quic(prev, mesh_transport::QuicPathStats {
-            sent_packets: 11_000,
-            lost_packets: 510,
-            ..prev
-        });
+        path.observe_quic(
+            prev,
+            mesh_transport::QuicPathStats {
+                sent_packets: 11_000,
+                lost_packets: 510,
+                ..prev
+            },
+        );
         assert_eq!(path.effective_rate_bps, 25_000_000.0);
         path.tx_bytes = 2_000_000;
         path.tx_packets = 2_000;
@@ -124,8 +135,13 @@ mod tests {
 
         let mut paths = vec![p_v4, p_v6];
         let mut sched = EedScheduler::new(SchedulerConfig::default());
-        let dec = sched.select_path(&mut paths, 1144, 1, false, false, now).unwrap();
-        assert_eq!(dec.path_id, 2, "uncongested IPv6 TCP must beat queued IPv4 QUIC");
+        let dec = sched
+            .select_path(&mut paths, 1144, 1, false, false, now)
+            .unwrap();
+        assert_eq!(
+            dec.path_id, 2,
+            "uncongested IPv6 TCP must beat queued IPv4 QUIC"
+        );
 
         // Now swap IPv4 and IPv6 attributes completely: IPv4 TCP must beat queued IPv6 QUIC!
         let mut p_v6_q = make_path(1, TransportKind::Quic, "[2001:db8::1]:4433", 20, 10.0, now);
@@ -136,7 +152,10 @@ mod tests {
         let dec2 = sched2
             .select_path(&mut paths_swapped, 1144, 1, false, false, now)
             .unwrap();
-        assert_eq!(dec2.path_id, 2, "swapping IPv4/IPv6 must produce symmetric result");
+        assert_eq!(
+            dec2.path_id, 2,
+            "swapping IPv4/IPv6 must produce symmetric result"
+        );
     }
 
     #[test]
@@ -159,7 +178,10 @@ mod tests {
                 c2 += 1;
             }
         }
-        assert!(c1 > 20 && c2 > 40, "expected ~40/60 split across both paths, got {c1}/{c2}");
+        assert!(
+            c1 > 20 && c2 > 40,
+            "expected ~40/60 split across both paths, got {c1}/{c2}"
+        );
     }
 
     #[test]
@@ -200,18 +222,36 @@ mod tests {
         paths[0].loss_rate = 0.1;
         let mut sched = EedScheduler::new(SchedulerConfig::default());
         for _ in 0..128 {
-            assert_eq!(sched.select_path(&mut paths, 1144, 42, false, true, now).unwrap().path_id, 1);
+            assert_eq!(
+                sched
+                    .select_path(&mut paths, 1144, 42, false, true, now)
+                    .unwrap()
+                    .path_id,
+                1
+            );
         }
         paths[0].observe_queue(512 * 1024, true, now);
-        assert_eq!(sched.select_path(&mut paths, 1144, 42, false, true, now).unwrap().path_id, 2);
+        assert_eq!(
+            sched
+                .select_path(&mut paths, 1144, 42, false, true, now)
+                .unwrap()
+                .path_id,
+            2
+        );
         for (i, p) in paths.iter_mut().enumerate() {
-            p.identity.local_addr = Some(format!("192.0.2.{}:1234", i+1).parse().unwrap());
+            p.identity.local_addr = Some(format!("192.0.2.{}:1234", i + 1).parse().unwrap());
             p.reserved_until = now;
             p.writable_at = now;
         }
-        let count = (0..128).filter(|_| {
-            sched.select_path(&mut paths, 1144, 42, false, true, now).unwrap().path_id == 1
-        }).count();
+        let count = (0..128)
+            .filter(|_| {
+                sched
+                    .select_path(&mut paths, 1144, 42, false, true, now)
+                    .unwrap()
+                    .path_id
+                    == 1
+            })
+            .count();
         assert!((32..70).contains(&count));
     }
 
@@ -225,7 +265,10 @@ mod tests {
         let later = now + Duration::from_millis(60);
         assert!(rb.flush_expired(later).is_empty());
         assert!(rb.push(1, 2, Bytes::from_static(b"p2"), later).is_empty());
-        assert_eq!(rb.flush_expired(now + Duration::from_millis(75)), vec![Bytes::from_static(b"p2")]);
+        assert_eq!(
+            rb.flush_expired(now + Duration::from_millis(75)),
+            vec![Bytes::from_static(b"p2")]
+        );
     }
 
     #[test]
@@ -237,8 +280,16 @@ mod tests {
         // Arrive seq 2 (gap at 1) -> buffered
         assert_eq!(rb.push(1, 2, Bytes::from_static(b"p2"), now).len(), 0);
         // Arrive seq 1 -> releases 1 and 2 in order!
-        let out = rb.push(1, 1, Bytes::from_static(b"p1"), now + Duration::from_millis(2));
-        assert_eq!(out, vec![Bytes::from_static(b"p1"), Bytes::from_static(b"p2")]);
+        let out = rb.push(
+            1,
+            1,
+            Bytes::from_static(b"p1"),
+            now + Duration::from_millis(2),
+        );
+        assert_eq!(
+            out,
+            vec![Bytes::from_static(b"p1"), Bytes::from_static(b"p2")]
+        );
 
         // Gap at seq 3; seq 4 arrives, then 20ms passes -> gap skipped, seq 4 delivered
         assert_eq!(rb.push(1, 4, Bytes::from_static(b"p4"), now).len(), 0);
@@ -246,7 +297,12 @@ mod tests {
         assert_eq!(flushed, vec![Bytes::from_static(b"p4")]);
         assert_eq!(rb.gap_skips, 1);
 
-        let late = rb.push(1, 3, Bytes::from_static(b"p3"), now + Duration::from_millis(25));
+        let late = rb.push(
+            1,
+            3,
+            Bytes::from_static(b"p3"),
+            now + Duration::from_millis(25),
+        );
         assert_eq!(late, vec![Bytes::from_static(b"p3")]);
         assert_eq!(rb.late_deliveries, 1);
     }
@@ -326,7 +382,7 @@ mod tests {
                         family: AddressFamily::from_addr(remote),
                         local_addr: None,
                         remote_addr: remote,
-                            },
+                    },
                 )
                 .await
                 .unwrap();
@@ -344,7 +400,7 @@ mod tests {
                     family: AddressFamily::V4,
                     local_addr: None,
                     remote_addr: b_quic_addr,
-                    },
+                },
             )
             .await
             .unwrap();
@@ -370,7 +426,7 @@ mod tests {
                         family: AddressFamily::from_addr(remote),
                         local_addr: None,
                         remote_addr: remote,
-                            },
+                    },
                 )
                 .await
                 .unwrap();
@@ -391,7 +447,7 @@ mod tests {
                     family: AddressFamily::V4,
                     local_addr: None,
                     remote_addr: b_tcp_addr,
-                    },
+                },
             )
             .await
             .unwrap();
@@ -520,7 +576,11 @@ mod tests {
                 .unwrap();
             assert!(pid > 0);
             let diags = sess_a.diagnostics().await;
-            assert_eq!(diags.len(), 1, "expected old Down path to be replaced on reconnect");
+            assert_eq!(
+                diags.len(),
+                1,
+                "expected old Down path to be replaced on reconnect"
+            );
             assert_eq!(diags[0].state, PathState::Healthy);
             sess_a.mark_path_down(pid).await;
         }
@@ -535,7 +595,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let fake_remote: std::net::SocketAddr = format!("198.51.100.{i}:19434").parse().unwrap();
+            let fake_remote: std::net::SocketAddr =
+                format!("198.51.100.{i}:19434").parse().unwrap();
             let pid = sess_a
                 .attach_tcp_path(
                     conn,
@@ -553,7 +614,11 @@ mod tests {
         }
 
         let diags = sess_a.diagnostics().await;
-        assert_eq!(diags.len(), 4, "retained Down paths must be capped at MAX_RETAINED_DOWN_PATHS");
+        assert_eq!(
+            diags.len(),
+            4,
+            "retained Down paths must be capped at MAX_RETAINED_DOWN_PATHS"
+        );
         assert!(diags.iter().all(|d| d.state == PathState::Down));
 
         accept_task.abort();

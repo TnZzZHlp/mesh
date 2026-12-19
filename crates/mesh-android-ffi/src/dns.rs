@@ -44,16 +44,22 @@ fn records(members: &[MemberRecord]) -> HashMap<String, Ipv4Addr> {
     sorted.sort_by_key(|m| m.node_id);
     let mut names = HashMap::new();
     for m in &sorted {
+        let Some(v4) = m.primary_ipv4() else {
+            continue;
+        };
         let id = m.node_id.to_hex();
         for len in 12..=63 {
             if !names.contains_key(&id[..len]) {
-                names.insert(id[..len].to_owned(), m.virtual_ip);
+                names.insert(id[..len].to_owned(), v4);
                 break;
             }
         }
     }
     let mut counters = HashMap::new();
     for m in sorted {
+        let Some(v4) = m.primary_ipv4() else {
+            continue;
+        };
         let base = sanitize(m.nickname.as_deref().unwrap_or_default());
         if base.is_empty() {
             continue;
@@ -69,7 +75,7 @@ fn records(members: &[MemberRecord]) -> HashMap<String, Ipv4Addr> {
                 suffix
             );
         }
-        names.insert(label, m.virtual_ip);
+        names.insert(label, v4);
     }
     names
 }

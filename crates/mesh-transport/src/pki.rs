@@ -7,10 +7,10 @@ use rcgen::{
     DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData,
     SanType,
 };
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::Resumption;
-use rustls::crypto::aws_lc_rs;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
@@ -71,11 +71,10 @@ impl NetworkCa {
 
     pub fn from_pem(ca_cert_pem: &str, ca_key_pem: &str) -> Result<Self, TransportError> {
         let mut reader = std::io::BufReader::new(ca_cert_pem.as_bytes());
-        let certs: Vec<CertificateDer<'static>> = rustls_pki_types::pem::PemObject::pem_reader_iter(
-            &mut reader,
-        )
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| TransportError::Cert(format!("parse ca cert pem: {e}")))?;
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pki_types::pem::PemObject::pem_reader_iter(&mut reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| TransportError::Cert(format!("parse ca cert pem: {e}")))?;
         let ca_cert_der = certs
             .into_iter()
             .next()
@@ -268,7 +267,9 @@ impl std::fmt::Debug for MemberCertBundle {
 
 /// Create a PKCS#10 CSR PEM locally from the device's Ed25519 identity.
 /// The private key stays strictly on the device.
-pub fn create_member_csr_pem(identity: &DeviceIdentity) -> Result<(String, Vec<u8>), TransportError> {
+pub fn create_member_csr_pem(
+    identity: &DeviceIdentity,
+) -> Result<(String, Vec<u8>), TransportError> {
     let key_pem = identity
         .to_pkcs8_pem()
         .map_err(|e| TransportError::Cert(e.to_string()))?;
@@ -430,8 +431,9 @@ impl ServerCertVerifier for PinnedSpkiVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let actual = cert_spki_sha256(end_entity.as_ref())
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let actual = cert_spki_sha256(end_entity.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
         if actual != self.expected_spki_sha256 {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::NotValidForName,

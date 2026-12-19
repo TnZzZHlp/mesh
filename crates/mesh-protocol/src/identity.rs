@@ -34,6 +34,11 @@ impl NodeId {
         &self.0
     }
 
+    /// 8-byte compact tag derived from NodeId prefix for ForwardV2 wire headers.
+    pub fn tag(&self) -> [u8; 8] {
+        self.0[..8].try_into().unwrap()
+    }
+
     /// Short 12-hex-char prefix for human display only. Never use for auth/routing/approval.
     pub fn short_hex(&self) -> String {
         hex::encode(&self.0[..6])

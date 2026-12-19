@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -8,8 +8,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use mesh_protocol::{
     CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM, CAP_TCP_FRAMED, ControlMessage, DATA_HEADER_LEN,
     DataHeader, DeliveryReport, FLAG_INTERACTIVE, FLAG_REORDER_ELIGIBLE, FlowKey, IPPROTO_TCP,
-    NodeId, PROTOCOL_VERSION, ParsedIpv4, PeerHello, ProbePing, ProbePong, RootKeyFingerprint,
-    decode_data_frame, parse_ipv4,
+    NodeId, PROTOCOL_VERSION, ParsedIp, PeerHello, ProbePing, ProbePong, RootKeyFingerprint,
+    decode_data_frame, parse_ip,
 };
 use mesh_transport::{
     QUIC_DGRAM_BUF_BYTES, QuicPeerConn, TcpPeerConn, TcpPeerSender, TransportError,
@@ -284,6 +284,7 @@ pub struct PeerSession {
     probe_interval: watch::Sender<Duration>,
     paths_closed: watch::Sender<()>,
     next_path_id: AtomicU64,
+    inner_mtu: AtomicU16,
     recent_packets: [AtomicU64; 1024],
     local_gso: std::sync::atomic::AtomicBool,
     peer_capabilities: std::sync::atomic::AtomicU32,
@@ -300,7 +301,7 @@ pub struct PeerSession {
 pub struct IpBatch<'a> {
     direct: bool,
     peer: Option<Arc<PeerSession>>,
-    packets: Vec<(&'a [u8], ParsedIpv4)>,
+    packets: Vec<(&'a [u8], ParsedIp)>,
 }
 
 impl<'a> IpBatch<'a> {
@@ -316,7 +317,7 @@ impl<'a> IpBatch<'a> {
         }
     }
 
-    pub fn push(&mut self, peer: &Arc<PeerSession>, pkt: &'a [u8], parsed: ParsedIpv4) -> usize {
+    pub fn push(&mut self, peer: &Arc<PeerSession>, pkt: &'a [u8], parsed: ParsedIp) -> usize {
         if self.direct {
             return usize::from(
                 peer.send_scheduled(|st| PeerSession::prepare_ip(st, pkt, &parsed))
@@ -362,6 +363,7 @@ impl PeerSession {
             paths_closed: watch::Sender::new(()),
             peer_node_id,
             next_path_id: AtomicU64::new(1),
+            inner_mtu: AtomicU16::new(inner_mtu),
             recent_packets: [const { AtomicU64::new(0) }; 1024],
             local_gso: Default::default(),
             peer_capabilities: Default::default(),
@@ -463,10 +465,11 @@ impl PeerSession {
         }
 
         let max_payload = conn.max_inner_payload();
-        if max_payload < usize::from(inner_mtu) {
+        let min_required = usize::from(inner_mtu).min(1000);
+        if max_payload < min_required {
             return Err(TransportError::MtuTooSmall {
                 usable: max_payload,
-                required: usize::from(inner_mtu),
+                required: min_required,
             });
         }
 
@@ -586,6 +589,7 @@ impl PeerSession {
         let path_id;
         let rx = Arc::new(PathRxCounters::default());
         let (sender, receiver) = conn.split();
+        let tx_mtu;
         {
             let mut st = self.tx.lock().unwrap();
             if st.has_active_path(&identity, network_change) {
@@ -597,9 +601,14 @@ impl PeerSession {
                     "paths reset during handshake".into(),
                 ));
             }
+            tx_mtu = st.inner_mtu;
+            sender.set_max_inner_mtu(tx_mtu);
             path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
             let now = Instant::now();
-            let mut stats = PathStats::new(path_id, identity.clone(), usize::from(inner_mtu), now);
+            // TCP framing carries full-MTU ForwardV2 frames (up to MAX_FORWARD_V2_HEADER_LEN overhead).
+            let tcp_cap = usize::from(tx_mtu)
+                + mesh_protocol::MAX_FORWARD_V2_HEADER_LEN.saturating_sub(DATA_HEADER_LEN);
+            let mut stats = PathStats::new(path_id, identity.clone(), tcp_cap, now);
             stats.tcp_gso = tcp_gso;
             stats.state = PathState::Healthy;
             st.remove_down_matching(
@@ -631,17 +640,42 @@ impl PeerSession {
         Ok(path_id)
     }
 
-    /// Route an outbound IPv4 packet through the zero-allocation EED scheduler onto the best healthy path.
+    pub fn set_inner_mtu(&self, inner_mtu: u16) {
+        let mut st = self.tx.lock().unwrap();
+        if st.inner_mtu == inner_mtu {
+            return;
+        }
+        st.inner_mtu = inner_mtu;
+        let tcp_cap = usize::from(inner_mtu)
+            + mesh_protocol::MAX_FORWARD_V2_HEADER_LEN.saturating_sub(DATA_HEADER_LEN);
+        let TxState {
+            path_stats,
+            path_senders,
+            ..
+        } = &mut *st;
+        for (stats, io) in path_stats.iter_mut().zip(path_senders.iter()) {
+            if let PathSender::Tcp(sender) = &io.sender {
+                stats.max_inner_payload = tcp_cap;
+                sender.set_max_inner_mtu(inner_mtu);
+            }
+            if let Some(lanes) = &io.lanes {
+                lanes.set_inner_mtu(inner_mtu);
+            }
+        }
+        self.inner_mtu.store(inner_mtu, Ordering::Release);
+    }
+
+    /// Route an outbound IPv4/IPv6 packet through the zero-allocation EED scheduler onto the best healthy path.
     #[inline]
     pub async fn send_ip_packet(&self, ip_pkt: &[u8]) -> Result<u64, TransportError> {
-        let parsed = parse_ipv4(ip_pkt)?;
+        let parsed = parse_ip(ip_pkt)?;
         self.send_ip_packet_parsed(ip_pkt, &parsed).await
     }
 
     pub async fn send_ip_packet_parsed(
         &self,
         ip_pkt: &[u8],
-        parsed: &ParsedIpv4,
+        parsed: &ParsedIp,
     ) -> Result<u64, TransportError> {
         self.send_scheduled(|st| Self::prepare_ip(st, ip_pkt, parsed))
     }
@@ -649,7 +683,7 @@ impl PeerSession {
     fn prepare_ip<'a>(
         st: &mut TxState,
         ip_pkt: &'a [u8],
-        parsed: &ParsedIpv4,
+        parsed: &ParsedIp,
     ) -> Result<Prepared<'a>, TransportError> {
         if ip_pkt.len() > usize::from(st.inner_mtu) {
             return Err(mesh_protocol::ProtocolError::FrameTooLarge {
@@ -667,7 +701,7 @@ impl PeerSession {
         ))
     }
 
-    fn next_ip_header(st: &mut TxState, parsed: &ParsedIpv4) -> DataHeader {
+    fn next_ip_header(st: &mut TxState, parsed: &ParsedIp) -> DataHeader {
         let (flow_id, flow_seq, flags) = if parsed.is_fragment || parsed.flow_key.is_none() {
             let seq = st.fragment_flow_seq;
             st.fragment_flow_seq += 1;
@@ -827,6 +861,10 @@ impl PeerSession {
                     .unwrap_or(Duration::MAX);
                 let queued = match sender {
                     PathSender::Quic(q) => {
+                        let current_max = q.max_inner_payload();
+                        if current_max > 0 {
+                            path.max_inner_payload = current_max;
+                        }
                         if !path.queue_saturated(now)
                             && (elapsed < Duration::from_micros(400)
                                 || (path.tx_bytes == path.queue_sample_bytes
@@ -1130,6 +1168,7 @@ impl PeerSession {
             capabilities: CAP_QUIC_DATAGRAM
                 | CAP_TCP_FRAMED
                 | CAP_PER_PACKET_SCHED
+                | mesh_protocol::CAP_FORWARD_V2
                 | mesh_protocol::CAP_MESH_PING,
             max_recv_payload: inner_mtu,
         }
@@ -1255,7 +1294,7 @@ impl PeerSession {
         path_id: u64,
         mut generation: watch::Receiver<()>,
         mut receiver: mesh_transport::TcpPeerReceiver,
-        inner_mtu: u16,
+        _inner_mtu: u16,
         rx: Arc<PathRxCounters>,
         tcp_gso: bool,
     ) {
@@ -1270,11 +1309,12 @@ impl PeerSession {
                     maybe_data = receiver.data_rx.recv_batch() => {
                         match maybe_data {
                             Some(frames) => {
+                                let cur_mtu = sess.inner_mtu.load(Ordering::Acquire);
                                 let barrier = frames.iter().any(|f| lanes::marker(f).is_some());
                                 if barrier {
-                                    sess.receive_barriers(path_id, frames, inner_mtu, &mut state, &rx).await;
+                                    sess.receive_barriers(path_id, frames, cur_mtu, &mut state, &rx).await;
                                 } else {
-                                    sess.handle_inbound_batch(path_id, frames, inner_mtu, &mut state, &rx).await;
+                                    sess.handle_inbound_batch(path_id, frames, cur_mtu, &mut state, &rx).await;
                                 }
                             },
                             None => {
@@ -1451,10 +1491,11 @@ impl PeerSession {
         &self,
         path_id: u64,
         frames: impl IntoIterator<Item = Bytes>,
-        inner_mtu: u16,
+        _initial_mtu: u16,
         state: &mut RxLoop,
         rx: &PathRxCounters,
     ) {
+        let inner_mtu = self.inner_mtu.load(Ordering::Acquire);
         if state.updates.has_changed().unwrap_or(false) {
             state.handlers = state.updates.borrow_and_update().clone();
         }
@@ -1464,6 +1505,7 @@ impl PeerSession {
         for mut frame in frames {
             let len = frame.len() as u64;
             if frame.first() == Some(&(mesh_protocol::FrameKind::Forward as u8))
+                || frame.first() == Some(&(mesh_protocol::FrameKind::ForwardV2 as u8))
                 || frame.first() == Some(&(mesh_protocol::FrameKind::Ping as u8))
             {
                 if let Some(forward) = &state.handlers.forward {

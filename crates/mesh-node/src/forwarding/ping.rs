@@ -121,8 +121,9 @@ impl PingWaiters {
 
 impl Forwarder {
     pub(crate) async fn receive_ping(&self, peer: NodeId, mut frame: PingFrame) -> Result<()> {
+        let local_vip = *self.local.read().await;
         let i = frame.hop_idx as usize;
-        ensure!(frame.hops[i] == self.local, "wrong hop");
+        ensure!(frame.hops[i] == local_vip, "wrong hop");
         let previous = if i == 0 {
             frame.src_vip
         } else {
@@ -183,7 +184,7 @@ impl Forwarder {
             };
             frame = PingFrame {
                 is_reply: true,
-                src_vip: self.local,
+                src_vip: local_vip,
                 dst_vip: frame.src_vip,
                 hop_idx: 0,
                 hop_count: hops.len() as u8,
@@ -209,6 +210,11 @@ impl Forwarder {
             .get(&next)
             .cloned()
             .context("missing next session")?;
-        send(&session, frame, self.mtu).await
+        send(
+            &session,
+            frame,
+            self.mtu.load(std::sync::atomic::Ordering::Acquire),
+        )
+        .await
     }
 }

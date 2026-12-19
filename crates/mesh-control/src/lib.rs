@@ -1,5 +1,6 @@
 mod dial;
 pub mod error;
+pub mod ipam;
 pub mod rpc;
 pub mod store;
 
@@ -54,7 +55,12 @@ mod tests {
         let reports = store.get_topology(uuid).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].node_id, id.node_id());
-        assert_eq!(reports[0].virtual_ip, Ipv4Addr::new(10, 1, 0, 2));
+        assert!(
+            "10.1.0.0/24"
+                .parse::<ipnet::Ipv4Net>()
+                .unwrap()
+                .contains(&reports[0].virtual_ip)
+        );
         assert!(!reports[0].allow_relay);
         assert!(reports[0].links.is_empty());
         assert_eq!(reports[0].relay_up_mbps, None);
@@ -82,6 +88,7 @@ mod tests {
                     &first.network_uuid_hex,
                     &id.node_id(),
                     Some("wrong".into()),
+                    None,
                     None
                 )
                 .is_err()
@@ -89,7 +96,13 @@ mod tests {
         let roles = vec![MemberRole::Admin, MemberRole::Admin];
         assert_eq!(
             store
-                .update_member(uuid, &id.node_id(), Some("router".into()), Some(roles))
+                .update_member(
+                    uuid,
+                    &id.node_id(),
+                    Some("router".into()),
+                    Some(roles),
+                    None
+                )
                 .unwrap(),
             3
         );
@@ -114,7 +127,7 @@ mod tests {
         store.revoke_member(uuid, &id.node_id()).unwrap();
         assert!(
             store
-                .update_member(uuid, &id.node_id(), None, Some(vec![]))
+                .update_member(uuid, &id.node_id(), None, Some(vec![]), None)
                 .is_err()
         );
     }
@@ -201,7 +214,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(ip_a, Ipv4Addr::new(10, 203, 0, 2));
+        let net_v4: ipnet::Ipv4Net = "10.203.0.0/24".parse().unwrap();
+        assert!(net_v4.contains(&ip_a) && ip_a != net_v4.network() && ip_a != net_v4.broadcast());
         assert_eq!(rev1, 2);
 
         let cert_a = store.issue_member_cert(&net.network_uuid_hex, &a).unwrap();
@@ -242,7 +256,113 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(ip_b, Ipv4Addr::new(10, 203, 0, 3));
+        assert!(net_v4.contains(&ip_b) && ip_b != ip_a);
+    }
+
+    #[test]
+    fn dynamic_pools_ipv6_rfc4193_and_member_ip_management() {
+        use mesh_protocol::{IpAssignmentConfig, Ipv4Pool, Ipv6Pool, rfc4193_address};
+        let store = ControlStore::open_in_memory().unwrap();
+        let cfg = IpAssignmentConfig {
+            ipv4_auto_assign: true,
+            ipv4_pools: vec![Ipv4Pool {
+                cidr: "10.50.0.0/24".into(),
+                start: Some(Ipv4Addr::new(10, 50, 0, 10)),
+                end: Some(Ipv4Addr::new(10, 50, 0, 20)),
+            }],
+            ipv6_rfc4193: true,
+            ipv6_auto_assign: true,
+            ipv6_pools: vec![Ipv6Pool {
+                cidr: "fd00:50::/64".into(),
+                start: None,
+                end: None,
+            }],
+        };
+        let net = store
+            .create_network_with_config(cfg.clone(), Some(1280), [5u8; 32])
+            .unwrap();
+        let uuid = &net.network_uuid_hex;
+
+        let a = DeviceIdentity::from_secret_bytes([21u8; 32]);
+        let b = DeviceIdentity::from_secret_bytes([22u8; 32]);
+        let ch_a = store.issue_challenge(uuid).unwrap();
+        let sig_a = a.sign_domain(JOIN_REQUEST_DOMAIN, format!("{uuid}:{ch_a}").as_bytes());
+        store
+            .submit_join_request(uuid, a.public_key_bytes(), &ch_a, sig_a, Some("A".into()))
+            .unwrap();
+        let (ips_a, _) = store
+            .approve_member_with_ips(uuid, &a.node_id(), vec![MemberRole::Member], None)
+            .unwrap();
+        // Expect 1 IPv4 in [10..=20], 1 RFC4193 /88, and 1 IPv6 from fd00:50::/64
+        assert_eq!(ips_a.len(), 3);
+        let expected_rfc =
+            ipnet::IpNet::V6(rfc4193_address(&net.network_id.network_uuid, &a.node_id()));
+        assert!(ips_a.contains(&expected_rfc));
+
+        // Update network pool to a brand new IPv4 CIDR; existing member A keeps its old IPs!
+        let new_cfg = IpAssignmentConfig {
+            ipv4_auto_assign: true,
+            ipv4_pools: vec![Ipv4Pool {
+                cidr: "10.60.0.0/24".into(),
+                start: None,
+                end: None,
+            }],
+            ipv6_rfc4193: true,
+            ipv6_auto_assign: false,
+            ipv6_pools: vec![],
+        };
+        store
+            .update_network_ip_config(uuid, new_cfg, Some(1280))
+            .unwrap();
+
+        let ch_b = store.issue_challenge(uuid).unwrap();
+        let sig_b = b.sign_domain(JOIN_REQUEST_DOMAIN, format!("{uuid}:{ch_b}").as_bytes());
+        store
+            .submit_join_request(uuid, b.public_key_bytes(), &ch_b, sig_b, Some("B".into()))
+            .unwrap();
+        let (ips_b, _) = store
+            .approve_member_with_ips(uuid, &b.node_id(), vec![MemberRole::Member], None)
+            .unwrap();
+        assert_eq!(ips_b.len(), 2);
+        assert!(ips_b.iter().any(|n| matches!(n, ipnet::IpNet::V4(v4) if "10.60.0.0/24".parse::<ipnet::Ipv4Net>().unwrap().contains(&v4.addr()))));
+
+        // Manually edit member B's IPs to include a custom static IPv4 + IPv6
+        store
+            .update_member(
+                uuid,
+                &b.node_id(),
+                None,
+                None,
+                Some(vec!["10.60.0.99/24".into(), "fd00:99::99/64".into()]),
+            )
+            .unwrap();
+        // Conflict with B's IP must be rejected when editing A
+        assert!(
+            store
+                .update_member(
+                    uuid,
+                    &a.node_id(),
+                    None,
+                    None,
+                    Some(vec!["10.60.0.99/24".into()]),
+                )
+                .is_err()
+        );
+        // IPv6 subnet route works
+        store
+            .approve_route(uuid, "fd00:dead::/48", &a.node_id(), false)
+            .unwrap();
+        let snap = store
+            .build_signed_snapshot(uuid)
+            .unwrap()
+            .verify(&net.network_id.key(), chrono::Utc::now().timestamp(), None)
+            .unwrap();
+        assert!(snap.routes.iter().any(|r| r.cidr == "fd00:dead::/48"));
+        let mb = snap.member_by_node_id(&b.node_id()).unwrap();
+        assert_eq!(mb.managed_ips, vec!["10.60.0.99/24", "fd00:99::99/64"]);
+        // A's original IPs were preserved across pool change
+        let ma = snap.member_by_node_id(&a.node_id()).unwrap();
+        assert_eq!(ma.managed_ips.len(), 3);
     }
 
     #[tokio::test]

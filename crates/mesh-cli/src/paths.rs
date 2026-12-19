@@ -57,7 +57,10 @@ pub fn default_data_dir() -> PathBuf {
         if let Ok(home) = std::env::var("HOME")
             && !home.trim().is_empty()
         {
-            return PathBuf::from(home).join(".local").join("share").join("mesh");
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("mesh");
         }
         PathBuf::from("/var/lib/mesh")
     }

@@ -31,7 +31,7 @@ const navItems: NavItem[] = [
 const networkOptions = computed(() =>
   props.mesh.choices.value.map(n => ({
     value: n.network_uuid,
-    label: `${n.cidr} · ${n.network_uuid.slice(0, 8)}`,
+    label: `${n.cidr || (n.ip_config?.ipv6_rfc4193 || n.ip_config?.ipv6_pools?.length ? '仅 IPv6' : '未配置')} · ${n.network_uuid.slice(0, 8)}`,
     sub: `${n.active_members} 成员`,
   }))
 )

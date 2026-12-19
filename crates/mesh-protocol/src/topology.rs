@@ -27,6 +27,8 @@ pub struct NodeLinkReport {
     pub relay_up_mbps: Option<f32>,
     #[serde(default)]
     pub relay_down_mbps: Option<f32>,
+    #[serde(default)]
+    pub supports_forward_v2: bool,
 }
 
 #[test]

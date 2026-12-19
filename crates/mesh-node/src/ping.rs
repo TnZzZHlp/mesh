@@ -4,7 +4,12 @@ use anyhow::{Context, Result, ensure};
 use mesh_dataplane::{PeerSession, TopologyRouter};
 use mesh_protocol::{HopTrace, NodeId};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::Ipv4Addr, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr},
+    sync::atomic::Ordering,
+    time::Duration,
+};
 
 pub use mesh_dataplane::PathProbeResult as PingPathInfo;
 
@@ -22,6 +27,8 @@ pub struct PingRequest {
 pub struct PingPeer {
     pub nickname: String,
     pub virtual_ip: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_ips: Vec<String>,
     pub node_id: String,
 }
 
@@ -30,8 +37,26 @@ impl PingPeer {
         Self {
             nickname: nickname.unwrap_or_else(|| id.short_hex()),
             virtual_ip,
+            managed_ips: Vec::new(),
             node_id: id.to_hex(),
         }
+    }
+
+    pub fn with_managed_ips(mut self, ips: Vec<String>) -> Self {
+        self.managed_ips = ips;
+        self
+    }
+
+    fn matches_ip(&self, ip: IpAddr) -> bool {
+        if !self.managed_ips.is_empty() {
+            return self.managed_ips.iter().any(|raw| {
+                raw.parse::<ipnet::IpNet>()
+                    .map(|n| n.addr() == ip)
+                    .or_else(|_| raw.parse::<IpAddr>().map(|a| a == ip))
+                    .unwrap_or(false)
+            });
+        }
+        matches!(ip, IpAddr::V4(v4) if !self.virtual_ip.is_unspecified() && self.virtual_ip == v4)
     }
 }
 
@@ -40,12 +65,15 @@ pub fn resolve(
     peers: impl IntoIterator<Item = (NodeId, PingPeer)>,
 ) -> Result<(NodeId, PingPeer)> {
     ensure!(!target.is_empty(), "empty target");
-    let vip = target.parse::<Ipv4Addr>().ok();
+    let target_ip = target.parse::<IpAddr>().ok();
     let mut exact = None;
     let mut prefix = None;
     let mut ambiguous = false;
     for (id, p) in peers {
-        if p.nickname == target || Some(p.virtual_ip) == vip || p.node_id == target {
+        if p.nickname == target
+            || target_ip.is_some_and(|ip| p.matches_ip(ip))
+            || p.node_id == target
+        {
             ensure!(exact.is_none(), "ambiguous target");
             exact = Some((id, p));
         } else if p.node_id.starts_with(target) {
@@ -181,28 +209,34 @@ impl NodeRuntimeHandle {
             !st.policy_expired.load(Ordering::Relaxed),
             "network policy expired"
         );
-        let peers: Peers = st
-            .snapshot
-            .read()
-            .await
+        let snap = st.snapshot.read().await.clone();
+        let fallback_pfx = snap.fallback_v4_prefix();
+        let all_peers: Vec<(NodeId, PingPeer)> = snap
             .members
             .iter()
             .map(|m| {
+                let ips = m
+                    .effective_ips(fallback_pfx)
+                    .into_iter()
+                    .map(|n| n.to_string())
+                    .collect();
                 (
-                    m.virtual_ip,
-                    (
-                        m.node_id,
-                        PingPeer::new(m.node_id, m.virtual_ip, m.nickname.clone()),
-                    ),
+                    m.node_id,
+                    PingPeer::new(m.node_id, m.virtual_ip, m.nickname.clone())
+                        .with_managed_ips(ips),
                 )
             })
             .collect();
+        let peers: Peers = all_peers
+            .iter()
+            .filter(|(_, p)| !p.virtual_ip.is_unspecified())
+            .map(|(id, p)| (p.virtual_ip, (*id, p.clone())))
+            .collect();
         let (id, target) = resolve(
             &req.target,
-            peers
-                .values()
-                .filter(|(id, _)| *id != st.local_node_id)
-                .cloned(),
+            all_peers
+                .into_iter()
+                .filter(|(id, _)| *id != st.local_node_id),
         )?;
         let direct = st.sessions.read().await.get(&id).cloned();
         let router = st.topology.read().await;
@@ -220,7 +254,23 @@ impl NodeRuntimeHandle {
         }
         if let Some(route) = route.filter(|r| !r.is_direct) {
             let next = route.next_hop_node_id;
-            let traces = topology_trace(&peers, &router, st.local_ip, &route.hops_vip)?;
+            let local_v4 = st
+                .local_ips
+                .read()
+                .await
+                .iter()
+                .find_map(|n| match n {
+                    ipnet::IpNet::V4(v4) => Some(v4.addr()),
+                    ipnet::IpNet::V6(_) => None,
+                })
+                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+            ensure!(
+                !local_v4.is_unspecified()
+                    && !target.virtual_ip.is_unspecified()
+                    && route.hops_vip.iter().all(|ip| !ip.is_unspecified()),
+                "multi-hop mesh ping requires IPv4 VIPs on all hops (direct ping is supported for IPv6-only peers)"
+            );
+            let traces = topology_trace(&peers, &router, local_v4, &route.hops_vip)?;
             ensure!(
                 route.hops_vip.last() == Some(&target.virtual_ip)
                     && route
@@ -238,7 +288,16 @@ impl NodeRuntimeHandle {
                 .get(&next)
                 .cloned()
                 .context("unreachable: missing relay")?;
-            return relay(&req, target, &peers, &session, &st.pings, st.mtu, traces).await;
+            return relay(
+                &req,
+                target,
+                &peers,
+                &session,
+                &st.pings,
+                st.mtu.load(Ordering::Acquire),
+                traces,
+            )
+            .await;
         }
         drop(router);
         if let Some(session) = direct

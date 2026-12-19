@@ -2,37 +2,38 @@ mod advertisement;
 mod dynamic_daemon;
 mod exit;
 use exit::ExitArgs;
+mod onboarding;
 mod path_policy;
 mod paths;
 mod ping;
 mod static_daemon;
-mod onboarding;
 mod web_panel;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use advertisement::Advertisement;
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
-use advertisement::Advertisement;
 use mesh_bootstrap::{BootstrapFeed, serve_live_iroh, serve_live_tcp};
-use mesh_control::{serve_control_rpc, ControlStore};
-use mesh_protocol::{DeviceIdentity, MemberRole, NodeId, DEFAULT_INNER_MTU};
-use mesh_transport::{hybrid_pq_crypto_provider, NetworkCa};
+use mesh_control::{ControlStore, serve_control_rpc};
+use mesh_protocol::{DEFAULT_INNER_MTU, DeviceIdentity, MemberRole, NodeId};
+use mesh_transport::{NetworkCa, hybrid_pq_crypto_provider};
 use mesh_tun::check_local_route_conflict;
 use tracing::info;
 
-use crate::dynamic_daemon::{join_network, run_dynamic_daemon, DynamicDaemonArgs, NodeNetworkState};
-use crate::paths::{
-    default_data_dir, default_db_path, default_identity_path, default_state_path,
-    ensure_identity,
+use crate::dynamic_daemon::{
+    DynamicDaemonArgs, NodeNetworkState, join_network, run_dynamic_daemon,
 };
-use crate::static_daemon::{run_static_daemon, StaticDaemonConfig};
-use crate::web_panel::{run_web_panel, WebPanelArgs};
+use crate::paths::{
+    default_data_dir, default_db_path, default_identity_path, default_state_path, ensure_identity,
+};
+use crate::static_daemon::{StaticDaemonConfig, run_static_daemon};
+use crate::web_panel::{WebPanelArgs, run_web_panel};
 
 #[derive(Parser)]
 #[command(
@@ -47,13 +48,27 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct PathArgs {
-    #[arg(long, help = "Declared relay upload bandwidth cap in Mbps for topology routing")]
+    #[arg(
+        long,
+        help = "Declared relay upload bandwidth cap in Mbps for topology routing"
+    )]
     relay_up_mbps: Option<f32>,
-    #[arg(long, help = "Declared relay download bandwidth cap in Mbps for topology routing")]
+    #[arg(
+        long,
+        help = "Declared relay download bandwidth cap in Mbps for topology routing"
+    )]
     relay_down_mbps: Option<f32>,
-    #[arg(long, help = "Public/LAN IP to advertise to joining peers (auto-detected if omitted)")]
+    #[arg(
+        long,
+        help = "Public/LAN IP to advertise to joining peers (auto-detected if omitted)"
+    )]
     advertise_ip: Option<IpAddr>,
-    #[arg(long, value_name = "CIDR", value_delimiter = ',', help = "Exclude local and remote peer path addresses; repeat or separate IPv4/IPv6 CIDRs with commas")]
+    #[arg(
+        long,
+        value_name = "CIDR",
+        value_delimiter = ',',
+        help = "Exclude local and remote peer path addresses; repeat or separate IPv4/IPv6 CIDRs with commas"
+    )]
     exclude_cidr: Vec<ipnet::IpNet>,
 }
 
@@ -75,7 +90,10 @@ enum Commands {
         cidr: String,
         #[command(flatten)]
         paths: PathArgs,
-        #[arg(long, help = "Controller IP or DNS name with port; repeat for multiple endpoints")]
+        #[arg(
+            long,
+            help = "Controller IP or DNS name with port; repeat for multiple endpoints"
+        )]
         advertise_url: Vec<String>,
         #[arg(long, help = "Disable cloud metadata and STUN discovery")]
         no_public_discovery: bool,
@@ -132,8 +150,8 @@ enum Commands {
     /// Shortcut: approve a joining Node ID on this host's default network
     Approve {
         node_id: NodeId,
-        #[arg(long)]
-        fixed_ip: Option<Ipv4Addr>,
+        #[arg(long = "ip", alias = "fixed-ip")]
+        fixed_ips: Vec<String>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -183,7 +201,10 @@ enum Commands {
         listen: SocketAddr,
         #[arg(long, default_value = "0.0.0.0:19444")]
         bootstrap_listen: SocketAddr,
-        #[arg(long, help = "Controller IP or DNS name with port; repeat for multiple endpoints")]
+        #[arg(
+            long,
+            help = "Controller IP or DNS name with port; repeat for multiple endpoints"
+        )]
         advertise_url: Vec<String>,
         #[arg(long, help = "Disable cloud metadata and STUN discovery")]
         no_public_discovery: bool,
@@ -252,6 +273,10 @@ enum NetworkCmd {
         #[arg(long, default_value = "10.203.0.0/24")]
         cidr: String,
         #[arg(long)]
+        ipv6_rfc4193: bool,
+        #[arg(long)]
+        ipv6_cidr: Option<String>,
+        #[arg(long)]
         mtu: Option<u16>,
     },
     /// Bootstrap and submit a signed join request to a network
@@ -291,8 +316,18 @@ enum MemberCmd {
         network_uuid: Option<String>,
         #[arg(long)]
         node_id: NodeId,
+        #[arg(long = "ip", alias = "fixed-ip")]
+        fixed_ips: Vec<String>,
+    },
+    SetIps {
         #[arg(long)]
-        fixed_ip: Option<Ipv4Addr>,
+        db: Option<PathBuf>,
+        #[arg(long)]
+        network_uuid: Option<String>,
+        #[arg(long)]
+        node_id: NodeId,
+        #[arg(long = "ip")]
+        ips: Vec<String>,
     },
     Revoke {
         #[arg(long)]
@@ -408,7 +443,9 @@ fn resolve_default_network_uuid(store: &ControlStore, explicit: Option<String>) 
             .list_network_uuids()?
             .into_iter()
             .next()
-            .ok_or_else(|| anyhow!("no network in database; run `mesh host` or `mesh network create` first")),
+            .ok_or_else(|| {
+                anyhow!("no network in database; run `mesh host` or `mesh network create` first")
+            }),
     }
 }
 
@@ -476,10 +513,17 @@ async fn main() -> Result<()> {
                 discover: !no_public_discovery,
             };
             let urls = publication.resolve().await?;
-            let adv_bs_addr = SocketAddr::new(mesh_node::parse_control_addr(&urls[0])?.ip(), bootstrap_port);
+            let adv_bs_addr = SocketAddr::new(
+                mesh_node::parse_control_addr(&urls[0])?.ip(),
+                bootstrap_port,
+            );
 
             let (srv_tls, spki) = store.build_controller_tls(&uuid_hex)?;
-            let feed = BootstrapFeed::new(&store.build_bootstrap_manifest(&uuid_hex, urls.clone(), spki)?)?;
+            let feed = BootstrapFeed::new(&store.build_bootstrap_manifest(
+                &uuid_hex,
+                urls.clone(),
+                spki,
+            )?)?;
             let iroh_secret = store.iroh_bootstrap_secret(&uuid_hex)?;
 
             // Start Iroh first-time bootstrap responder and embed its EndpointId into NetworkId
@@ -601,7 +645,10 @@ async fn main() -> Result<()> {
                 identity.node_id()
             );
             loop {
-                match client.issue_or_renew_credentials(&uuid_hex, &identity).await {
+                match client
+                    .issue_or_renew_credentials(&uuid_hex, &identity)
+                    .await
+                {
                     Ok((bundle, ip)) => {
                         let mut st = NodeNetworkState::load(&state_path)?;
                         st.remember_controller(&client);
@@ -638,11 +685,16 @@ async fn main() -> Result<()> {
             .await?;
         }
         Commands::Pending { data_dir } => {
-            let db = data_dir.map(|d| d.join("control.db")).unwrap_or_else(default_db_path);
+            let db = data_dir
+                .map(|d| d.join("control.db"))
+                .unwrap_or_else(default_db_path);
             let store = ControlStore::open(&db)?;
             let uuid = resolve_default_network_uuid(&store, None)?;
             let reqs = store.list_join_requests(&uuid)?;
-            println!("{:<14} {:<10} {:<16} {}", "NODE_SHORT", "STATUS", "NICKNAME", "NODE_ID");
+            println!(
+                "{:<14} {:<10} {:<16} {}",
+                "NODE_SHORT", "STATUS", "NICKNAME", "NODE_ID"
+            );
             for r in reqs {
                 println!(
                     "{:<14} {:<10} {:<16} {}",
@@ -655,18 +707,28 @@ async fn main() -> Result<()> {
         }
         Commands::Approve {
             node_id,
-            fixed_ip,
+            fixed_ips,
             data_dir,
         } => {
-            let db = data_dir.map(|d| d.join("control.db")).unwrap_or_else(default_db_path);
+            let db = data_dir
+                .map(|d| d.join("control.db"))
+                .unwrap_or_else(default_db_path);
             let store = ControlStore::open(&db)?;
             let uuid = resolve_default_network_uuid(&store, None)?;
-            let (ip, rev) =
-                store.approve_member(&uuid, &node_id, vec![MemberRole::Member], fixed_ip)?;
-            println!("Approved {node_id} -> {ip} (revision {rev})");
+            let fixed = (!fixed_ips.is_empty()).then_some(fixed_ips);
+            let (ips, rev) =
+                store.approve_member_with_ips(&uuid, &node_id, vec![MemberRole::Member], fixed)?;
+            let joined = ips
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("Approved {node_id} -> [{joined}] (revision {rev})");
         }
         Commands::Revoke { node_id, data_dir } => {
-            let db = data_dir.map(|d| d.join("control.db")).unwrap_or_else(default_db_path);
+            let db = data_dir
+                .map(|d| d.join("control.db"))
+                .unwrap_or_else(default_db_path);
             let store = ControlStore::open(&db)?;
             let uuid = resolve_default_network_uuid(&store, None)?;
             let rev = store.revoke_member(&uuid, &node_id)?;
@@ -689,7 +751,13 @@ async fn main() -> Result<()> {
         },
         Commands::Network { action } => match action {
             NetworkCmd::Qr(args) => onboarding::print_qr(args)?,
-            NetworkCmd::Create { db, cidr, mtu } => {
+            NetworkCmd::Create {
+                db,
+                cidr,
+                ipv6_rfc4193,
+                ipv6_cidr,
+                mtu,
+            } => {
                 let db_path = db.unwrap_or_else(default_db_path);
                 if let Some(parent) = db_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -697,10 +765,21 @@ async fn main() -> Result<()> {
                     std::fs::create_dir_all(parent)?;
                 }
                 let store = ControlStore::open(&db_path)?;
-                let created = store.create_network(&cidr, mtu, [0u8; 32])?;
+                let mut cfg = mesh_protocol::IpAssignmentConfig::from_legacy_cidr(&cidr);
+                cfg.ipv6_rfc4193 = ipv6_rfc4193;
+                if let Some(v6) = ipv6_cidr {
+                    cfg.ipv6_auto_assign = true;
+                    cfg.ipv6_pools.push(mesh_protocol::Ipv6Pool {
+                        cidr: v6,
+                        start: None,
+                        end: None,
+                    });
+                }
+                let created = store.create_network_with_config(cfg, mtu, [0u8; 32])?;
                 println!("Network ID:   {}", created.network_id);
                 println!("Network UUID: {}", created.network_uuid_hex);
                 println!("CIDR:         {}", created.cidr);
+                println!("IPv6 RFC4193: {}", created.ip_config.ipv6_rfc4193);
                 println!("Inner MTU:    {}", created.inner_mtu);
                 println!("Database:     {}", db_path.display());
             }
@@ -740,7 +819,10 @@ async fn main() -> Result<()> {
                 let store = ControlStore::open(db.unwrap_or_else(default_db_path))?;
                 let uuid = resolve_default_network_uuid(&store, network_uuid)?;
                 let reqs = store.list_join_requests(&uuid)?;
-                println!("{:<14} {:<10} {:<16} {}", "NODE_SHORT", "STATUS", "NICKNAME", "NODE_ID");
+                println!(
+                    "{:<14} {:<10} {:<16} {}",
+                    "NODE_SHORT", "STATUS", "NICKNAME", "NODE_ID"
+                );
                 for r in reqs {
                     println!(
                         "{:<14} {:<10} {:<16} {}",
@@ -755,13 +837,34 @@ async fn main() -> Result<()> {
                 db,
                 network_uuid,
                 node_id,
-                fixed_ip,
+                fixed_ips,
             } => {
                 let store = ControlStore::open(db.unwrap_or_else(default_db_path))?;
                 let uuid = resolve_default_network_uuid(&store, network_uuid)?;
-                let (ip, rev) =
-                    store.approve_member(&uuid, &node_id, vec![MemberRole::Member], fixed_ip)?;
-                println!("Approved {node_id} -> {ip} (revision {rev})");
+                let fixed = (!fixed_ips.is_empty()).then_some(fixed_ips);
+                let (ips, rev) = store.approve_member_with_ips(
+                    &uuid,
+                    &node_id,
+                    vec![MemberRole::Member],
+                    fixed,
+                )?;
+                let joined = ips
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("Approved {node_id} -> [{joined}] (revision {rev})");
+            }
+            MemberCmd::SetIps {
+                db,
+                network_uuid,
+                node_id,
+                ips,
+            } => {
+                let store = ControlStore::open(db.unwrap_or_else(default_db_path))?;
+                let uuid = resolve_default_network_uuid(&store, network_uuid)?;
+                let rev = store.update_member(&uuid, &node_id, None, None, Some(ips))?;
+                println!("Updated IPs for {node_id} (revision {rev})");
             }
             MemberCmd::Revoke {
                 db,
@@ -784,7 +887,10 @@ async fn main() -> Result<()> {
                     v["mtu"].as_u64().unwrap_or(0)
                 );
                 if let Some(peers) = v["peers"].as_array() {
-                    println!("{:<12} {:<16} {:<8} {}", "NICK", "VIRTUAL_IP", "PATHS", "NODE_ID");
+                    println!(
+                        "{:<12} {:<16} {:<8} {}",
+                        "NICK", "VIRTUAL_IP", "PATHS", "NODE_ID"
+                    );
                     for p in peers {
                         let count = p["paths"].as_array().map(|a| a.len()).unwrap_or(0);
                         println!(
@@ -864,7 +970,16 @@ async fn main() -> Result<()> {
                     .sum();
                 println!(
                     "{:<4} {:<9} {:<4} {:<10} {:<22} {:<8} {:<8} {:<10} {:<10} {}",
-                    "ID", "PROTO", "FAM", "STATE", "REMOTE", "RTT_MS", "MBPS", "TX_BYTES", "RX_BYTES", "SHARE"
+                    "ID",
+                    "PROTO",
+                    "FAM",
+                    "STATE",
+                    "REMOTE",
+                    "RTT_MS",
+                    "MBPS",
+                    "TX_BYTES",
+                    "RX_BYTES",
+                    "SHARE"
                 );
                 for x in paths {
                     let tx = x["tx_bytes"].as_u64().unwrap_or(0);
@@ -925,7 +1040,8 @@ async fn main() -> Result<()> {
                 discover: !no_public_discovery,
             };
             let urls = publication.resolve().await?;
-            let feed = BootstrapFeed::new(&store.build_bootstrap_manifest(&uuid, urls.clone(), spki)?)?;
+            let feed =
+                BootstrapFeed::new(&store.build_bootstrap_manifest(&uuid, urls.clone(), spki)?)?;
             let iroh_secret = store.iroh_bootstrap_secret(&uuid)?;
             let iroh_handle = match serve_live_iroh(iroh_secret, feed.clone()).await {
                 Ok((ep_id, h)) => {
@@ -1062,8 +1178,16 @@ async fn main() -> Result<()> {
             std::fs::write(&path_a, serde_json::to_string_pretty(&cfg_a)?)?;
             std::fs::write(&path_b, serde_json::to_string_pretty(&cfg_b)?)?;
             println!("Generated static M0 pair in {}:", out_dir.display());
-            println!("  Node A ({}) -> {}", id_a.node_id().short_hex(), path_a.display());
-            println!("  Node B ({}) -> {}", id_b.node_id().short_hex(), path_b.display());
+            println!(
+                "  Node A ({}) -> {}",
+                id_a.node_id().short_hex(),
+                path_a.display()
+            );
+            println!(
+                "  Node B ({}) -> {}",
+                id_b.node_id().short_hex(),
+                path_b.display()
+            );
         }
         Commands::Web {
             listen,
@@ -1093,11 +1217,16 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|g| format!("{:?}", g.name()))
                 .collect();
-            println!("TLS KEX groups: {:?} (hybrid PQ strictly enforced)", kx_names);
+            println!(
+                "TLS KEX groups: {:?} (hybrid PQ strictly enforced)",
+                kx_names
+            );
             println!("Default inner MTU: {} bytes", DEFAULT_INNER_MTU);
             let parsed: ipnet::Ipv4Net = cidr.parse()?;
             match check_local_route_conflict(parsed, None) {
-                Ok(()) => println!("Route conflict check ({cidr}): OK (no overlap with local interfaces)"),
+                Ok(()) => {
+                    println!("Route conflict check ({cidr}): OK (no overlap with local interfaces)")
+                }
                 Err(e) => println!("Route conflict check ({cidr}): CONFLICT -> {e}"),
             }
         }

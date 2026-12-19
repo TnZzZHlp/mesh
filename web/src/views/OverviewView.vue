@@ -47,8 +47,9 @@ async function copyJoinCmd() {
     <!-- KPI Grid -->
     <div class="kpi-grid">
       <div class="kpi-card">
-        <span class="kpi-label">虚拟网段 (CIDR)</span>
-        <strong class="kpi-val mono">{{ mesh.overview.value.network_cidr }}</strong>
+        <span class="kpi-label">虚拟网段 (v4 / v6)</span>
+        <strong class="kpi-val mono">{{ mesh.overview.value.network_cidr || (mesh.overview.value.ip_config?.ipv6_rfc4193 || mesh.overview.value.ip_config?.ipv6_pools?.length ? '仅 IPv6' : '未配置网段') }}</strong>
+        <span v-if="mesh.overview.value.ip_config?.ipv6_rfc4193" class="sub mono">RFC4193 已启用</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">活跃成员</span>

@@ -220,11 +220,14 @@ class MeshVpnService : VpnService() {
             }
         }
         private var needsReconnect = false
+        private var pendingVpnReconcile = false
         private var lastNotification: String? = null
         private lateinit var config: TunnelConfig
         private lateinit var handle: MeshAndroidHandle
         private var monitor: SystemMonitor? = null
         private var subnets = emptyList<String>()
+        private var desiredSubnets = emptyList<String>()
+        private var appliedSubnets = emptyList<String>()
         private var trustedSsids: List<String> = emptyList()
         private var currentSsid: String? = null
         private var overrideSsid: String? = null
@@ -238,14 +241,19 @@ class MeshVpnService : VpnService() {
             trustedSsids = repository.trustedSsids
             currentSsid = readCurrentWifiSsid(applicationContext)
             bypass = loadRules(profile)
+            val shouldPause = isTrustedSsid(currentSsid, trustedSsids)
+            // Bootstrap the overlay before installing the default route, as for a live exit switch.
+            val stageExit = !shouldPause && !profile.exitNodeId.isNullOrBlank()
+            val initial = if (stageExit) profile.copy(exitNodeId = null) else profile
             config = prepareTunnel(AndroidConfig(
                 session.identity.absolutePath, session.network.absolutePath,
                 profile.allowRelay, profile.dnsEnabled, profile.dnsUpstreams, profile.excludedCidrs,
-                profile.exitNodeId, bypass
+                initial.exitNodeId, bypass
             ))
             subnets = config.approvedSubnets
-            val shouldPause = isTrustedSsid(currentSsid, trustedSsids)
-            val initialFd = if (shouldPause) null else establishFd(profile, config, subnets, bypass)
+            desiredSubnets = subnets
+            appliedSubnets = subnets
+            val initialFd = if (shouldPause) null else establishFd(initial, config, subnets, bypass)
             handle = startTunnel(initialFd, config, this)
             vpnPaused = shouldPause
             pausedSsid = if (shouldPause) currentSsid else null
@@ -253,6 +261,16 @@ class MeshVpnService : VpnService() {
             val system = SystemMonitor(applicationContext, handle, ::enqueue, ::onSsidChanged)
             monitor = system
             system.start()
+            if (stageExit) {
+                val live = handle.currentTunnelConfig()
+                config = live
+                subnets = live.approvedSubnets
+                desiredSubnets = subnets
+                appliedSubnets = subnets
+                handle.setDnsConfig(profile.dnsEnabled, profile.dnsUpstreams)
+                handle.setExitNode(profile.exitNodeId)
+                handle.replaceTunFd(establishFd(profile, config, subnets, bypass))
+            }
             refresh()
         }
 
@@ -314,8 +332,13 @@ class MeshVpnService : VpnService() {
                 check(prepare(this@MeshVpnService) == null) {
                     "VPN 权限已被其他应用接管，请重新连接并授权"
                 }
-                val newFd = establishFd(profile, config, subnets, bypass)
+                val live = handle.currentTunnelConfig()
+                val newFd = establishFd(profile, live, desiredSubnets, bypass)
                 handle.replaceTunFd(newFd)
+                config = live
+                subnets = desiredSubnets
+                appliedSubnets = desiredSubnets
+                pendingVpnReconcile = false
                 vpnPaused = false
                 pausedSsid = null
                 refresh()
@@ -442,6 +465,9 @@ class MeshVpnService : VpnService() {
         private fun refresh() {
             worker.removeCallbacks(tick)
             try {
+                if (pendingVpnReconcile || desiredSubnets.toSet() != appliedSubnets.toSet()) {
+                    reconcileVpn(refreshAfter = false)
+                }
                 session.checkpoint()
                 refreshRules()
                 val state = TunnelState(
@@ -461,27 +487,57 @@ class MeshVpnService : VpnService() {
         }
 
         override fun onRoutesChanged(subnets: List<String>) = enqueue {
-            if (subnets.toSet() != this.subnets.toSet()) {
-                val exitActive = !profile.exitNodeId.isNullOrBlank()
-                val dns = config.dnsIp.takeIf { profile.dnsEnabled }
-                val oldRoutes = buildRoutePlan(config.overlayCidr, this.subnets, dns, exitActive, bypass)
-                val newRoutes = buildRoutePlan(config.overlayCidr, subnets, dns, exitActive, bypass)
-                if (oldRoutes != newRoutes && !vpnPaused) {
-                    handle.replaceTunFd(establishFd(profile, config, subnets, bypass))
-                }
-                this.subnets = subnets
-                refresh()
+            if (subnets.toSet() != desiredSubnets.toSet()) {
+                desiredSubnets = subnets
+                reconcileVpn(refreshAfter = true)
             }
         }
 
         override fun onStateChanged(state: String, message: String) = enqueue {
             when (state) {
+                "revoked" -> {
+                    runCatching { session.invalidateCachedSnapshot() }
+                    error(message)
+                }
                 "error" -> error(message)
                 "stopped" -> {
                     disconnect()
                     stopSelfResult(startId)
                 }
+                "reconfigure" -> {
+                    pendingVpnReconcile = true
+                    reconcileVpn(refreshAfter = true)
+                    session.checkpoint()
+                }
                 else -> session.checkpoint()
+            }
+        }
+
+        private fun reconcileVpn(refreshAfter: Boolean) {
+            runCatching {
+                val nextConfig = handle.currentTunnelConfig()
+                val targetSubnets = desiredSubnets
+                val exitActive = !profile.exitNodeId.isNullOrBlank()
+                val oldDns = config.dnsIp.takeIf { profile.dnsEnabled }
+                val newDns = nextConfig.dnsIp.takeIf { profile.dnsEnabled }
+                val oldRoutes = buildRoutePlan(config.overlayCidr, appliedSubnets, oldDns, exitActive, bypass)
+                val newRoutes = buildRoutePlan(nextConfig.overlayCidr, targetSubnets, newDns, exitActive, bypass)
+                val configChanged =
+                    nextConfig.managedIps != config.managedIps ||
+                    nextConfig.mtu != config.mtu ||
+                    nextConfig.overlayCidrs != config.overlayCidrs ||
+                    nextConfig.overlayCidr != config.overlayCidr
+                if ((pendingVpnReconcile || configChanged || oldRoutes != newRoutes) && !vpnPaused) {
+                    handle.replaceTunFd(establishFd(profile, nextConfig, targetSubnets, bypass))
+                }
+                config = nextConfig
+                subnets = targetSubnets
+                appliedSubnets = targetSubnets
+                pendingVpnReconcile = false
+                if (refreshAfter) refresh()
+            }.onFailure { err ->
+                pendingVpnReconcile = true
+                android.util.Log.w("MeshVpnService", "VPN reconcile failed (will retry): ${err.message}")
             }
         }
 

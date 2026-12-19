@@ -4,6 +4,7 @@ pub mod error;
 pub mod frame;
 pub mod gso;
 pub mod identity;
+pub mod ip;
 pub mod ipv4;
 pub mod network_id;
 pub mod packet_map;
@@ -12,29 +13,36 @@ mod topology;
 pub use topology::{LinkMetric, NodeLinkReport};
 
 pub use control::{
-    CAP_MESH_PING, CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM, CAP_TCP_DATA_LANE, CAP_TCP_FRAMED,
-    CAP_TCP_MULTI_LANE, ControlMessage, DeliveryReport, PeerHello, ProbePing, ProbePong,
+    CAP_FORWARD_V2, CAP_MESH_PING, CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM, CAP_TCP_DATA_LANE,
+    CAP_TCP_FRAMED, CAP_TCP_MULTI_LANE, ControlMessage, DeliveryReport, PeerHello, ProbePing,
+    ProbePong,
 };
 pub use error::ProtocolError;
 pub use frame::{
     CONTROL_HEADER_LEN, DATA_HEADER_LEN, DEFAULT_INNER_MTU, DataHeader, FLAG_INTERACTIVE,
-    FLAG_REORDER_ELIGIBLE, FORWARD_BASE_HEADER_LEN, ForwardHeader, FrameKind, HopTrace,
-    MAX_CONTROL_FRAME_LEN, MAX_FORWARD_HEADER_LEN, MAX_FORWARD_HOPS, PROTOCOL_VERSION, PingFrame,
-    advance_forward_frame, decode_control_frame, decode_data_frame, decode_forward_frame,
-    decode_ping_frame, encode_control_frame, encode_data_datagram, encode_forward_frame,
-    encode_ping_frame, validate_tcp_frame_len, wrap_tcp_frame,
+    FLAG_REORDER_ELIGIBLE, FORWARD_BASE_HEADER_LEN, FORWARD_V2_AUTH_TAG_LEN,
+    FORWARD_V2_BASE_HEADER_LEN, ForwardHeader, ForwardHeaderV2, FrameKind, HopTrace, IPV6_MIN_MTU,
+    MAX_CONTROL_FRAME_LEN, MAX_FORWARD_HEADER_LEN, MAX_FORWARD_HOPS, MAX_FORWARD_V2_HEADER_LEN,
+    NodeTag, PROTOCOL_VERSION, PingFrame, advance_forward_frame, advance_forward_v2_frame,
+    compute_forward_v2_mac, decode_control_frame, decode_data_frame, decode_forward_frame,
+    decode_forward_v2_frame, decode_ping_frame, derive_forward_pair_key, encode_control_frame,
+    encode_data_datagram, encode_forward_frame, encode_forward_v2_frame, encode_ping_frame,
+    validate_tcp_frame_len, verify_forward_v2_mac, wrap_tcp_frame,
 };
 pub use identity::{
     DeviceIdentity, NodeId, RootKeyFingerprint, sign_with_domain, verify_with_domain,
 };
-pub use ipv4::{
-    FlowKey, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, ParsedIpv4, parse_ipv4, parse_ipv4_source,
+pub use ip::{
+    FlowKey, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP, IpVersion, ParsedIp, parse_ip,
+    parse_ip_source,
 };
+pub use ipv4::{ParsedIpv4, parse_ipv4, parse_ipv4_source};
 pub use network_id::{NETWORK_ID_VERSION, NetworkId, NetworkKey};
 pub use snapshot::{
-    BootstrapManifest, CandidateTransport, EndpointCandidate, MemberRecord, MemberRole,
-    NetworkSnapshot, PeerPathOverride, RouteRecord, SignedBootstrapManifest, SignedSnapshot,
-    SignerDelegation, SnapshotVerifierState, validate_relay_path,
+    BootstrapManifest, CandidateTransport, EndpointCandidate, IpAssignmentConfig, Ipv4Pool,
+    Ipv6Pool, MemberRecord, MemberRole, NetworkSnapshot, PeerPathOverride, RouteRecord,
+    SignedBootstrapManifest, SignedSnapshot, SignerDelegation, SnapshotVerifierState,
+    rfc4193_address, rfc4193_prefix, validate_relay_path,
 };
 
 #[cfg(test)]
@@ -274,9 +282,11 @@ mod tests {
                 virtual_ip: Ipv4Addr::new(10, 203, 0, 11),
                 roles: vec![MemberRole::Member],
                 nickname: Some("A".into()),
+                managed_ips: vec![],
             }],
             routes: vec![],
             peer_path_overrides: vec![],
+            ip_config: None,
         };
 
         let bytes = crate::cbor::to_deterministic_cbor(&snap1).unwrap();
@@ -340,5 +350,127 @@ mod tests {
             signed1.verify(&net_id.key(), now + 4000, None),
             Err(ProtocolError::Expired { .. })
         ));
+    }
+
+    #[test]
+    fn ipv6_parsing_extension_headers_and_fragments() {
+        use std::net::{IpAddr, Ipv6Addr};
+        // Minimal IPv6 TCP packet (40B header + 4B ports)
+        let mut pkt = vec![0u8; 44];
+        pkt[0] = 0x60; // version 6
+        pkt[4..6].copy_from_slice(&4u16.to_be_bytes()); // payload len
+        pkt[6] = IPPROTO_TCP;
+        let src = Ipv6Addr::new(0xfd12, 0x3456, 0, 0, 0, 0, 0, 1);
+        let dst = Ipv6Addr::new(0xfd12, 0x3456, 0, 0, 0, 0, 0, 2);
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..42].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&22u16.to_be_bytes());
+
+        let parsed = parse_ip(&pkt).unwrap();
+        assert_eq!(parsed.version, IpVersion::V6);
+        assert_eq!(parsed.src_ip, IpAddr::V6(src));
+        assert_eq!(parsed.dst_ip, IpAddr::V6(dst));
+        assert_eq!(parsed.proto, IPPROTO_TCP);
+        assert!(!parsed.is_fragment);
+        assert!(parsed.is_interactive_hint);
+        let fk = parsed.flow_key.unwrap();
+        assert_eq!((fk.src_port, fk.dst_port), (50000, 22));
+        assert_eq!(parse_ip_source(&pkt).unwrap(), IpAddr::V6(src));
+
+        // IPv6 with Hop-by-Hop (0) -> Fragment (44, MF=1) -> UDP
+        let mut frag = vec![0u8; 40 + 8 + 8 + 8];
+        frag[0] = 0x60;
+        frag[4..6].copy_from_slice(&24u16.to_be_bytes());
+        frag[6] = 0; // Hop-by-Hop
+        frag[8..24].copy_from_slice(&src.octets());
+        frag[24..40].copy_from_slice(&dst.octets());
+        frag[40] = 44; // next = Fragment
+        frag[41] = 0; // 8 bytes
+        frag[48] = IPPROTO_UDP; // next = UDP
+        frag[50..52].copy_from_slice(&1u16.to_be_bytes()); // MF=1
+        let parsed_frag = parse_ip(&frag).unwrap();
+        assert!(parsed_frag.is_fragment);
+        assert!(parsed_frag.flow_key.is_none());
+    }
+
+    #[test]
+    fn forward_v2_wire_and_rfc4193() {
+        let id_a = DeviceIdentity::from_secret_bytes([1; 32]);
+        let id_b = DeviceIdentity::from_secret_bytes([2; 32]);
+        let id_c = DeviceIdentity::from_secret_bytes([3; 32]);
+        let uuid = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let k_ac =
+            derive_forward_pair_key(id_a.signing_key(), &id_c.public_key_bytes(), &uuid).unwrap();
+        let k_ca =
+            derive_forward_pair_key(id_c.signing_key(), &id_a.public_key_bytes(), &uuid).unwrap();
+        assert_eq!(k_ac, k_ca);
+        let a = id_a.node_id().tag();
+        let b = id_b.node_id().tag();
+        let c = id_c.node_id().tag();
+        let mac = compute_forward_v2_mac(&k_ac, &a, &c, b"ipv6-pkt");
+        assert!(verify_forward_v2_mac(&k_ca, &a, &c, b"ipv6-pkt", &mac));
+        assert!(!verify_forward_v2_mac(&k_ca, &a, &c, b"tampered", &mac));
+        let h = ForwardHeaderV2 {
+            kind: FrameKind::ForwardV2,
+            hop_idx: 0,
+            hop_count: 2,
+            ttl: 4,
+            src_tag: a,
+            auth_tag: mac,
+            hops: [b, c, [0; 8], [0; 8]],
+        };
+        let frame = encode_forward_v2_frame(&h, b"ipv6-pkt", DEFAULT_INNER_MTU).unwrap();
+        let (dec, payload) = decode_forward_v2_frame(&frame, DEFAULT_INNER_MTU).unwrap();
+        assert_eq!(dec, h);
+        assert_eq!(payload, b"ipv6-pkt");
+        let (next_tag, next_frame) = advance_forward_v2_frame(&frame, DEFAULT_INNER_MTU).unwrap();
+        assert_eq!(next_tag, c);
+        let (dec2, _) = decode_forward_v2_frame(&next_frame, DEFAULT_INNER_MTU).unwrap();
+        assert_eq!((dec2.hop_idx, dec2.ttl, dec2.auth_tag), (1, 3, mac));
+
+        let pfx = rfc4193_prefix(&uuid);
+        let addr = rfc4193_address(&uuid, &NodeId([0xaa; 32]));
+        assert_eq!(pfx.prefix_len(), 88);
+        assert_eq!(addr.prefix_len(), 88);
+        assert!(pfx.contains(&addr.addr()));
+        assert_eq!(addr.addr().octets()[0], 0xfd);
+    }
+
+    #[test]
+    fn ipv6_edge_cases_total_len_tail_padding_and_ext_limit() {
+        use std::net::Ipv6Addr;
+        let src = Ipv6Addr::new(0xfd12, 0, 0, 0, 0, 0, 0, 1);
+        let dst = Ipv6Addr::new(0xfd12, 0, 0, 0, 0, 0, 0, 2);
+
+        // L1: payload_len = 65535 -> total_len = 65575 (no u16 truncation)
+        let mut jumbo = vec![0u8; 40 + 65535];
+        jumbo[0] = 0x60;
+        jumbo[4..6].copy_from_slice(&65535u16.to_be_bytes());
+        jumbo[6] = IPPROTO_UDP;
+        jumbo[8..24].copy_from_slice(&src.octets());
+        jumbo[24..40].copy_from_slice(&dst.octets());
+        assert_eq!(parse_ip(&jumbo).unwrap().total_len, 65575);
+
+        // L2: tail padding past declared payload_len must not produce a FlowKey
+        let mut padded = vec![0u8; 48];
+        padded[0] = 0x60;
+        padded[4..6].copy_from_slice(&2u16.to_be_bytes()); // only 2 bytes payload (< 4 bytes ports)
+        padded[6] = IPPROTO_TCP;
+        padded[8..24].copy_from_slice(&src.octets());
+        padded[24..40].copy_from_slice(&dst.octets());
+        assert!(parse_ip(&padded).unwrap().flow_key.is_none());
+
+        // L3: > 8 extension headers must be rejected
+        let mut many_ext = vec![0u8; 40 + 9 * 8];
+        many_ext[0] = 0x60;
+        many_ext[4..6].copy_from_slice(&((9 * 8) as u16).to_be_bytes());
+        many_ext[6] = 0; // Hop-by-Hop
+        for i in 0..9 {
+            many_ext[40 + i * 8] = if i < 8 { 60 } else { IPPROTO_UDP };
+        }
+        assert!(parse_ip(&many_ext).is_err());
     }
 }

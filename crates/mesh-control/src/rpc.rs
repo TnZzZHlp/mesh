@@ -34,6 +34,8 @@ pub enum ControlRpcRequest {
         relay_up_mbps: Option<f32>,
         #[serde(default)]
         relay_down_mbps: Option<f32>,
+        #[serde(default)]
+        supports_forward_v2: bool,
         links: Vec<LinkMetric>,
         ttl_secs: u32,
     },
@@ -197,15 +199,17 @@ fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcRespo
             allow_relay,
             relay_up_mbps,
             relay_down_mbps,
+            supports_forward_v2,
             links,
             ttl_secs,
         } => store
-            .report_links(
+            .report_links_with_caps(
                 &network_uuid,
                 node_id,
                 allow_relay,
                 relay_up_mbps,
                 relay_down_mbps,
+                supports_forward_v2,
                 links,
                 ttl_secs,
             )
@@ -319,6 +323,7 @@ impl ControlClient {
                 allow_relay,
                 relay_up_mbps,
                 relay_down_mbps,
+                supports_forward_v2: true,
                 links,
                 ttl_secs,
             })

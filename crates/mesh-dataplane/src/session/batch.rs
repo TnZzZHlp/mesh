@@ -1,6 +1,6 @@
 use super::{PathSender, PeerSession, Prepared, TxState};
 use bytes::Bytes;
-use mesh_protocol::{DataHeader, ParsedIpv4};
+use mesh_protocol::{DataHeader, ParsedIp};
 use mesh_transport::{QuicPeerConn, TcpPeerSender, TransportError};
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,9 +40,9 @@ impl TxState {
         &mut self,
         idx: usize,
         now: Instant,
-        parsed: &ParsedIpv4,
+        parsed: &ParsedIp,
         packets: &mut Vec<(DataHeader, &'a [u8])>,
-        remaining: &[(&'a [u8], ParsedIpv4)],
+        remaining: &[(&'a [u8], ParsedIp)],
     ) -> usize {
         let &(header, payload) = packets.last().unwrap();
         let path = &self.path_stats[idx];
@@ -97,7 +97,7 @@ impl PeerSession {
         }
     }
 
-    pub fn try_send_gso(&self, buffer: &mut Vec<u8>, n: usize, parsed: &ParsedIpv4) -> bool {
+    pub fn try_send_gso(&self, buffer: &mut Vec<u8>, n: usize, parsed: &ParsedIp) -> bool {
         let Some(raw) = buffer
             .get(mesh_protocol::gso::HEADROOM..)
             .and_then(|b| b.get(..n))
@@ -157,7 +157,7 @@ impl PeerSession {
         true
     }
 
-    pub fn send_ip_batch(&self, packets: &[(&[u8], ParsedIpv4)]) -> usize {
+    pub fn send_ip_batch(&self, packets: &[(&[u8], ParsedIp)]) -> usize {
         let mut sent = 0;
         for chunk in packets.chunks(64) {
             let mut groups: Vec<((u64, usize), Burst<'_>)> = Vec::new();
@@ -256,7 +256,7 @@ async fn run_stops_at_flow_boundary_and_preserves_sequence_spaces() {
     ip[0] = 0x45;
     ip[2] = 2;
     ip[9] = IPPROTO_TCP;
-    let parsed = parse_ipv4(&ip).unwrap();
+    let parsed = mesh_protocol::parse_ip(&ip).unwrap();
     let mut other = parsed;
     other.flow_key.as_mut().unwrap().dst_port = 1;
     let Prepared::Ip(first, _, _) = PeerSession::prepare_ip(&mut st, &ip, &parsed).unwrap() else {

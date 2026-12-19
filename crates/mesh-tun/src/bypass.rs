@@ -26,7 +26,11 @@ pub fn parse_bypass_text(text: &str) -> ParseBypassResult {
             .split(['#', ';'])
             .next()
             .unwrap();
-        for v in line.split([',', '，']).map(str::trim).filter(|v| !v.is_empty()) {
+        for v in line
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
             if let Ok(n) = v.parse::<Ipv4Net>() {
                 r.ipv4_nets.push(n)
             } else if let Ok(ip) = v.parse::<Ipv4Addr>() {
@@ -173,13 +177,19 @@ mod tests {
     fn guard() {
         use mesh_protocol::DeviceIdentity;
         let id = DeviceIdentity::from_secret_bytes([1; 32]).node_id();
-        let rt = crate::RoutingTable::new([], vec![])
-            .with_exit_node(Some(id))
-            .with_exit_bypass(&parse_bypass_text("9.9.9.9").ipv4_nets);
-        let ip = [9, 9, 9, 9].into();
+        let rt = crate::RoutingTable::new(
+            std::iter::empty::<(std::net::IpAddr, mesh_protocol::NodeId)>(),
+            vec![],
+        )
+        .with_exit_node(Some(id))
+        .with_exit_bypass(&parse_bypass_text("9.9.9.9").ipv4_nets);
+        let ip: std::net::Ipv4Addr = [9, 9, 9, 9].into();
         assert_eq!(rt.lookup_with_kind(ip), None);
         assert!(!rt.is_source_authorized(&id, ip));
-        assert_eq!(rt.lookup_with_kind([8, 8, 8, 8].into()), Some((id, true)));
+        assert_eq!(
+            rt.lookup_with_kind(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+            Some((id, true))
+        );
     }
     #[test]
     fn windows_bypass_normalization() {

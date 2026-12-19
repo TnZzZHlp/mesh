@@ -1,9 +1,9 @@
 use mesh_protocol::{
-    ForwardHeader, FrameKind, LinkMetric, MAX_FORWARD_HOPS, NodeId, NodeLinkReport,
+    ForwardHeader, ForwardHeaderV2, FrameKind, LinkMetric, MAX_FORWARD_HOPS, NodeId, NodeLinkReport,
 };
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     net::Ipv4Addr,
     time::{Duration, Instant},
 };
@@ -181,6 +181,10 @@ pub enum RouteDecision {
 pub struct ComputedPath {
     pub next_hop_node_id: NodeId,
     pub hops_vip: Vec<Ipv4Addr>,
+    #[serde(default)]
+    pub hops_node_id: Vec<NodeId>,
+    #[serde(default)]
+    pub all_hops_support_v2: bool,
     pub total_cost_ms: f32,
     pub is_direct: bool,
     pub mode: RouteMode,
@@ -193,6 +197,8 @@ impl ComputedPath {
         if !self.available
             || self.is_direct
             || !(2..=MAX_FORWARD_HOPS).contains(&self.hops_vip.len())
+            || src_vip.is_unspecified()
+            || self.hops_vip.iter().any(|ip| ip.is_unspecified())
         {
             return None;
         }
@@ -207,6 +213,39 @@ impl ComputedPath {
             hops,
         })
     }
+
+    pub fn forward_header_v2(&self, src: NodeId) -> Option<ForwardHeaderV2> {
+        if !self.available
+            || self.is_direct
+            || !(2..=MAX_FORWARD_HOPS).contains(&self.hops_node_id.len())
+        {
+            return None;
+        }
+        let mut hops = [[0u8; 8]; MAX_FORWARD_HOPS];
+        for (slot, id) in hops.iter_mut().zip(&self.hops_node_id) {
+            *slot = id.tag();
+        }
+        Some(ForwardHeaderV2 {
+            kind: FrameKind::ForwardV2,
+            hop_idx: 0,
+            hop_count: self.hops_node_id.len() as u8,
+            ttl: MAX_FORWARD_HOPS as u8 + 2,
+            src_tag: src.tag(),
+            auth_tag: [0u8; mesh_protocol::FORWARD_V2_AUTH_TAG_LEN],
+            hops,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteDecisionV2 {
+    Direct,
+    Forward {
+        next_hop: NodeId,
+        header_v2: Option<ForwardHeaderV2>,
+        header_v1: Option<ForwardHeader>,
+    },
+    Blocked,
 }
 
 pub struct TopologyRouter {
@@ -232,14 +271,48 @@ impl TopologyRouter {
         }
     }
 
+    pub fn set_local_vip(&mut self, vip: Ipv4Addr) {
+        self.vip = vip;
+    }
+
     pub fn retain_members(&mut self, members: &HashMap<Ipv4Addr, NodeId>) {
+        let active: HashSet<NodeId> = members.values().copied().collect();
+        self.retain_active_nodes(&active);
+    }
+
+    pub fn retain_active_nodes(&mut self, active: &HashSet<NodeId>) {
         let before = self.nodes.len();
         self.nodes
-            .retain(|id, report| members.get(&report.virtual_ip) == Some(id));
+            .retain(|id, _| *id == self.local || active.contains(id));
         if self.nodes.len() != before {
             self.selected
                 .retain(|_, state| state.path.iter().all(|id| self.nodes.contains_key(id)));
             self.recompute(Instant::now(), false);
+        }
+    }
+
+    pub fn resolve_forward_v2(&self, target: NodeId, src_vip: Ipv4Addr) -> RouteDecisionV2 {
+        match self.routes.get(&target) {
+            None if self.manual_overrides.contains_key(&target) => RouteDecisionV2::Blocked,
+            None => RouteDecisionV2::Direct,
+            Some(path) if !path.available => RouteDecisionV2::Blocked,
+            Some(path) if path.is_direct => RouteDecisionV2::Direct,
+            Some(path) => {
+                let header_v2 = path
+                    .all_hops_support_v2
+                    .then(|| path.forward_header_v2(self.local))
+                    .flatten();
+                let header_v1 = path.forward_header(src_vip);
+                if header_v2.is_some() || header_v1.is_some() {
+                    RouteDecisionV2::Forward {
+                        next_hop: path.next_hop_node_id,
+                        header_v2,
+                        header_v1,
+                    }
+                } else {
+                    RouteDecisionV2::Blocked
+                }
+            }
         }
     }
 
@@ -294,6 +367,7 @@ impl TopologyRouter {
                 allow_relay: true,
                 links: direct,
                 updated_at: 0,
+                supports_forward_v2: true,
             },
         );
         self.nodes = nodes;
@@ -384,6 +458,10 @@ impl TopologyRouter {
                         .iter()
                         .filter_map(|id| nodes.get(id).map(|n| n.virtual_ip))
                         .collect(),
+                    all_hops_support_v2: path
+                        .iter()
+                        .all(|id| nodes.get(id).is_some_and(|n| n.supports_forward_v2)),
+                    hops_node_id: path.clone(),
                     total_cost_ms: cost.unwrap_or(f32::NAN),
                     is_direct: path.len() == 1,
                     mode: RouteMode::Manual,
@@ -404,6 +482,8 @@ impl TopologyRouter {
                     ComputedPath {
                         next_hop_node_id: target,
                         hops_vip: vec![nodes[&target].virtual_ip],
+                        all_hops_support_v2: nodes[&target].supports_forward_v2,
+                        hops_node_id: vec![target],
                         total_cost_ms: edge.endpoint,
                         is_direct: true,
                         mode: RouteMode::Direct,
@@ -425,8 +505,10 @@ impl TopologyRouter {
                     cost = if fresh {
                         state.consider(self.local, &edges, candidate, now)
                     } else {
-                        evaluate(&edges, self.local, &state.path)
-                            .map_or_else(|| state.consider(self.local, &edges, candidate, now), |v| v.0)
+                        evaluate(&edges, self.local, &state.path).map_or_else(
+                            || state.consider(self.local, &edges, candidate, now),
+                            |v| v.0,
+                        )
                     };
                     state
                 }
@@ -437,6 +519,10 @@ impl TopologyRouter {
                 ComputedPath {
                     next_hop_node_id: path[0],
                     hops_vip: path.iter().map(|id| nodes[id].virtual_ip).collect(),
+                    all_hops_support_v2: path
+                        .iter()
+                        .all(|id| nodes.get(id).is_some_and(|n| n.supports_forward_v2)),
+                    hops_node_id: path.clone(),
                     total_cost_ms: cost,
                     is_direct: false,
                     mode: RouteMode::AutoMultiHop,

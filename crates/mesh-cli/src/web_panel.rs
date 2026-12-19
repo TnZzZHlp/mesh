@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -225,6 +225,7 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/passkeys/{id}", axum::routing::delete(delete_passkey))
         .route("/api/networks", get(list_networks).post(create_network))
+        .route("/api/network/ip-config", post(update_network_ip_config))
         .route("/api/routes/update", post(update_route))
         .route("/api/peer-paths/set", post(set_peer_path))
         .route("/api/peer-paths/delete", post(delete_peer_path))
@@ -233,6 +234,10 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
         .route("/api/local-path-overrides/delete", post(delete_local_path))
         .route("/api/routes/delete", post(delete_route))
         .route("/api/members/{node}/update", post(update_member))
+        .route(
+            "/api/members/{node}/auto-assign",
+            post(auto_assign_member_ips),
+        )
         .route("/api/overview", get(api_overview))
         .route("/api/members", get(api_members))
         .route("/api/members/{node}/approve", post(api_member_approve))
@@ -576,10 +581,15 @@ async fn api_overview(
     let reqs = store.list_join_requests(&uuid).map_err(internal)?;
     let pending_count = reqs.iter().filter(|r| r.status == "pending").count();
 
+    let ip_config = snap.effective_ip_config();
+    let rfc4193_prefix = mesh_protocol::rfc4193_prefix(&snap.network_uuid).to_string();
+
     Ok(Json(serde_json::json!({
         "network_id": net_id.encode(),
         "network_uuid": uuid,
         "network_cidr": snap.network_cidr,
+        "ip_config": ip_config,
+        "rfc4193_prefix": rfc4193_prefix,
         "inner_mtu": snap.inner_mtu,
         "revision": snap.revision,
         "tls_kex": "TLS 1.3 + X25519MLKEM768",
@@ -605,15 +615,30 @@ async fn api_members(
         .map_err(internal)?;
     let reqs = store.list_join_requests(&uuid).map_err(internal)?;
 
+    let fallback_pfx = snap.fallback_v4_prefix();
     let mut list = Vec::new();
     for r in reqs {
         let active = snap.member_by_node_id(&r.node_id);
+        let managed_ips: Vec<String> = active
+            .map(|m| {
+                m.effective_ips(fallback_pfx)
+                    .into_iter()
+                    .map(|n| n.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let virtual_ip = active.and_then(|m| {
+            m.primary_ipv4()
+                .map(|ip| ip.to_string())
+                .or_else(|| m.primary_ipv6().map(|ip| ip.to_string()))
+        });
         list.push(serde_json::json!({
             "node_id": r.node_id.to_hex(),
             "short_id": r.node_id.short_hex(),
             "nickname": active.and_then(|m| m.nickname.as_deref()).or(r.nickname.as_deref()),
             "status": if active.is_some() { "active" } else { r.status.as_str() },
-            "virtual_ip": active.map(|m| m.virtual_ip.to_string()),
+            "virtual_ip": virtual_ip,
+            "managed_ips": managed_ips,
             "roles": active.map(|m| m.roles.clone()).unwrap_or_default(),
             "created_at": r.created_at
         }));
@@ -623,7 +648,10 @@ async fn api_members(
 
 #[derive(Deserialize)]
 struct ApproveBody {
-    fixed_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    fixed_ip: Option<String>,
+    #[serde(default)]
+    fixed_ips: Option<Vec<String>>,
 }
 
 async fn api_member_approve(
@@ -641,17 +669,33 @@ async fn api_member_approve(
             Json(serde_json::json!({ "error": format!("invalid node_id: {e}") })),
         )
     })?;
-    let (ip, rev) = store
-        .approve_member(&uuid, &node_id, vec![MemberRole::Member], body.fixed_ip)
+    let mut fixed = body.fixed_ips.unwrap_or_default();
+    if fixed.is_empty() {
+        if let Some(single) = body.fixed_ip.filter(|s| !s.trim().is_empty()) {
+            fixed.push(single);
+        }
+    }
+    let fixed_opt = (!fixed.is_empty()).then_some(fixed);
+    let (ips, rev) = store
+        .approve_member_with_ips(&uuid, &node_id, vec![MemberRole::Member], fixed_opt)
         .map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": e.to_string() })),
             )
         })?;
+    let primary = ips
+        .iter()
+        .find_map(|n| match n {
+            ipnet::IpNet::V4(v4) => Some(v4.addr().to_string()),
+            ipnet::IpNet::V6(_) => None,
+        })
+        .or_else(|| ips.first().map(|n| n.addr().to_string()))
+        .unwrap_or_default();
     Ok(Json(serde_json::json!({
         "ok": true,
-        "virtual_ip": ip.to_string(),
+        "virtual_ip": primary,
+        "managed_ips": ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "revision": rev
     })))
 }

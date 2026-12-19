@@ -89,20 +89,26 @@ async fn two_tcp_hops_deliver_original_ipv4_and_source_identity() {
         (relay, r.node_id()),
         (dst, b.node_id()),
     ])));
+    let tags = Arc::new(RwLock::new(HashMap::from([
+        (a.node_id().tag(), a.node_id()),
+        (r.node_id().tag(), r.node_id()),
+        (b.node_id().tag(), b.node_id()),
+    ])));
     let sessions = Arc::new(RwLock::new(HashMap::from([(b.node_id(), rb)])));
     let (inbound, mut delivery) = mpsc::channel(4);
     let worker = |local, allow_relay, inbound| {
+        let local_node = members.try_read().unwrap()[&local];
         Forwarder {
             pings: Default::default(),
-            topology: Arc::new(RwLock::new(TopologyRouter::new(
-                members.try_read().unwrap()[&local],
-                local,
-            ))),
-            local,
-            mtu: MTU,
+            topology: Arc::new(RwLock::new(TopologyRouter::new(local_node, local))),
+            local: Arc::new(RwLock::new(local)),
+            local_node,
+            mtu: Arc::new(std::sync::atomic::AtomicU16::new(MTU)),
             allow_relay,
             expired: Arc::new(AtomicBool::new(false)),
             members: members.clone(),
+            tags: tags.clone(),
+            pair_keys: Arc::new(RwLock::new(HashMap::new())),
             routing_table: None,
             sessions: Arc::downgrade(&sessions),
             fast_sink: None,
@@ -130,6 +136,7 @@ async fn two_tcp_hops_deliver_original_ipv4_and_source_identity() {
         allow_relay: true,
         links,
         updated_at: 0,
+        supports_forward_v2: true,
     };
     router.update(
         vec![
@@ -156,7 +163,9 @@ async fn two_tcp_hops_deliver_original_ipv4_and_source_identity() {
     assert_eq!(sender, a.node_id());
     assert_eq!(received.as_ref(), packet);
     let table = mesh_tun::RoutingTable::new([(src, a.node_id()), (relay, r.node_id())], vec![]);
-    assert!(table.is_source_authorized(&sender, parse_ipv4(&received).unwrap().src_ip));
+    assert!(
+        table.is_source_authorized(&sender, mesh_protocol::parse_ip(&received).unwrap().src_ip)
+    );
 }
 
 use crate::ping::{PingPeer, PingRequest, PingWaiters, relay, topology_trace};
@@ -212,15 +221,22 @@ async fn ping_two_and_three_hops_and_denied_relay() {
                     _ => vec![],
                 },
                 updated_at: 0,
+                supports_forward_v2: true,
             })
             .collect();
         router.update(reports, vec![link(1)]);
         Arc::new(RwLock::new(router))
     });
+    let tags = Arc::new(RwLock::new(
+        ids.iter()
+            .map(|&id| (id.tag(), id))
+            .collect::<HashMap<_, _>>(),
+    ));
     let pings = PingWaiters::default();
     let worker = |i: usize, allow_relay| Forwarder {
-        local: ips[i],
-        mtu: MTU,
+        local: Arc::new(RwLock::new(ips[i])),
+        local_node: ids[i],
+        mtu: Arc::new(std::sync::atomic::AtomicU16::new(MTU)),
         allow_relay,
         expired: Arc::new(AtomicBool::new(false)),
         pings: if i == 0 {
@@ -231,6 +247,8 @@ async fn ping_two_and_three_hops_and_denied_relay() {
         topology: routers[i].clone(),
         sessions: Arc::downgrade(&sessions[i]),
         members: members.clone(),
+        tags: tags.clone(),
+        pair_keys: Arc::new(RwLock::new(HashMap::new())),
         routing_table: None,
         fast_sink: None,
         inbound: mpsc::channel(1).0,
@@ -326,6 +344,7 @@ async fn legacy_first_hop_uses_only_live_control_probe_and_topology() {
                 allow_relay: true,
                 links: vec![link(c.node_id())],
                 updated_at: 0,
+                supports_forward_v2: false,
             },
             NodeLinkReport {
                 relay_up_mbps: None,
@@ -335,6 +354,7 @@ async fn legacy_first_hop_uses_only_live_control_probe_and_topology() {
                 allow_relay: false,
                 links: vec![],
                 updated_at: 0,
+                supports_forward_v2: false,
             },
         ],
         vec![link(b.node_id())],
@@ -386,4 +406,117 @@ async fn legacy_first_hop_uses_only_live_control_probe_and_topology() {
     let all = session.probe_all_paths(Duration::from_millis(20)).await;
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].error.as_deref(), Some("timeout"));
+}
+
+#[tokio::test]
+async fn forward_v2_delivers_full_mtu_ipv6_and_rejects_spoofed_mac() {
+    let ca = NetworkCa::generate("fwd-v2").unwrap();
+    let [a, r, b] = [11, 12, 13].map(|s| DeviceIdentity::from_secret_bytes([s; 32]));
+    let (ar, ra) = connect(&ca, &a, &r).await;
+    let (rb, br) = connect(&ca, &r, &b).await;
+    let net_uuid = [0x42u8; 16];
+    let k_ab =
+        mesh_protocol::derive_forward_pair_key(a.signing_key(), &b.public_key_bytes(), &net_uuid)
+            .unwrap();
+    let k_ba =
+        mesh_protocol::derive_forward_pair_key(b.signing_key(), &a.public_key_bytes(), &net_uuid)
+            .unwrap();
+    let tags = Arc::new(RwLock::new(HashMap::from([
+        (a.node_id().tag(), a.node_id()),
+        (r.node_id().tag(), r.node_id()),
+        (b.node_id().tag(), b.node_id()),
+    ])));
+    let sessions = Arc::new(RwLock::new(HashMap::from([(b.node_id(), rb)])));
+    let (inbound, mut delivery) = mpsc::channel(4);
+    let src_v6: std::net::Ipv6Addr = "fd42::1".parse().unwrap();
+    let dst_v6: std::net::Ipv6Addr = "fd42::2".parse().unwrap();
+    let rt = Arc::new(RwLock::new(mesh_tun::RoutingTable::new(
+        [(std::net::IpAddr::V6(src_v6), a.node_id())],
+        vec![],
+    )));
+
+    ra.set_forward_rx_handler(
+        Forwarder {
+            pings: Default::default(),
+            topology: Arc::new(RwLock::new(TopologyRouter::new(
+                r.node_id(),
+                Ipv4Addr::UNSPECIFIED,
+            ))),
+            local: Arc::new(RwLock::new(Ipv4Addr::UNSPECIFIED)),
+            local_node: r.node_id(),
+            mtu: Arc::new(std::sync::atomic::AtomicU16::new(MTU)),
+            allow_relay: true,
+            expired: Arc::new(AtomicBool::new(false)),
+            members: Arc::new(RwLock::new(HashMap::new())),
+            tags: tags.clone(),
+            pair_keys: Arc::new(RwLock::new(HashMap::new())),
+            routing_table: None,
+            sessions: Arc::downgrade(&sessions),
+            fast_sink: None,
+            inbound: mpsc::channel(1).0,
+        }
+        .start(),
+    );
+    br.set_forward_rx_handler(
+        Forwarder {
+            pings: Default::default(),
+            topology: Arc::new(RwLock::new(TopologyRouter::new(
+                b.node_id(),
+                Ipv4Addr::UNSPECIFIED,
+            ))),
+            local: Arc::new(RwLock::new(Ipv4Addr::UNSPECIFIED)),
+            local_node: b.node_id(),
+            mtu: Arc::new(std::sync::atomic::AtomicU16::new(MTU)),
+            allow_relay: false,
+            expired: Arc::new(AtomicBool::new(false)),
+            members: Arc::new(RwLock::new(HashMap::new())),
+            tags: tags.clone(),
+            pair_keys: Arc::new(RwLock::new(HashMap::from([(a.node_id(), k_ba)]))),
+            routing_table: Some(rt),
+            sessions: Arc::downgrade(&sessions),
+            fast_sink: None,
+            inbound,
+        }
+        .start(),
+    );
+
+    // Full 1280-byte IPv6 packet (verifies H2 TCP capacity + IPv6-only ForwardV2)
+    let mut pkt = vec![0u8; usize::from(MTU)];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&((MTU - 40) as u16).to_be_bytes());
+    pkt[6] = mesh_protocol::IPPROTO_ICMPV6;
+    pkt[8..24].copy_from_slice(&src_v6.octets());
+    pkt[24..40].copy_from_slice(&dst_v6.octets());
+
+    let mut hdr = mesh_protocol::ForwardHeaderV2 {
+        kind: mesh_protocol::FrameKind::ForwardV2,
+        hop_idx: 0,
+        hop_count: 2,
+        ttl: 4,
+        src_tag: a.node_id().tag(),
+        auth_tag: [0u8; 16],
+        hops: [r.node_id().tag(), b.node_id().tag(), [0; 8], [0; 8]],
+    };
+
+    // 1. Spoofed/zero auth_tag MUST be dropped by final destination (H1)
+    let bad_frame = mesh_protocol::encode_forward_v2_frame(&hdr, &pkt, MTU).unwrap();
+    ar.send_raw_frame(bad_frame, false).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), delivery.recv())
+            .await
+            .is_err()
+    );
+
+    // 2. Valid end-to-end MAC delivers full 1280-byte IPv6 packet over TCP relay
+    hdr.auth_tag =
+        mesh_protocol::compute_forward_v2_mac(&k_ab, &hdr.src_tag, &b.node_id().tag(), &pkt);
+    let good_frame = mesh_protocol::encode_forward_v2_frame(&hdr, &pkt, MTU).unwrap();
+    ar.send_raw_frame(good_frame, false).await.unwrap();
+    let (sender, received) = tokio::time::timeout(Duration::from_secs(3), delivery.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sender, a.node_id());
+    assert_eq!(received.len(), usize::from(MTU));
+    assert_eq!(received.as_ref(), pkt.as_slice());
 }

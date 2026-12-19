@@ -1,4 +1,4 @@
-import type { Member, MemberRole, PeerPathOverride, NetworkSummary, Overview, Status, Topology, TopologyRoute } from '@/types/mesh'
+import type { IpAssignmentConfig, Member, MemberRole, PeerPathOverride, NetworkSummary, Overview, Status, Topology, TopologyRoute } from '@/types/mesh'
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -33,8 +33,15 @@ export const setLocalPathOverride = (target: string, relays: string[]) => post('
 export const clearLocalPathOverride = (target: string) => post('local-path-overrides/delete', { target })
 export const peers = () => request<Topology>('peers')
 export const networks = () => request<{ networks: NetworkSummary[] }>('networks')
-export const createNetwork = (cidr: string, inner_mtu?: number) =>
-  post<Pick<NetworkSummary, 'network_uuid'>>('networks', { cidr, inner_mtu })
+export interface CreateNetworkPayload {
+  cidr?: string
+  ipv6_rfc4193?: boolean
+  ipv6_cidr?: string
+  inner_mtu?: number
+}
+
+export const createNetwork = (payload: CreateNetworkPayload) =>
+  post<Pick<NetworkSummary, 'network_uuid'>>('networks', payload)
 export const deletePasskey = (id: string) =>
   request<{ ok: boolean }>('passkeys/' + encodeURIComponent(id), { method: 'DELETE' })
 
@@ -56,10 +63,18 @@ export function networkApi(uuid: string) {
     },
     overview: () => request<Overview>('overview' + query),
     members: () => request<{ members: Member[] }>('members' + query),
-    approve: (id: string, fixed_ip?: string) => change('members/' + id + '/approve', { fixed_ip }),
+    updateIpConfig: (ip_config: IpAssignmentConfig, inner_mtu?: number) =>
+      change('network/ip-config', { ip_config, inner_mtu }),
+    approve: (id: string, fixed_ips?: string[]) =>
+      change('members/' + id + '/approve', fixed_ips?.length ? { fixed_ips } : {}),
     revoke: (id: string) => change('members/' + id + '/revoke'),
-    updateMember: (id: string, nickname: string, roles: MemberRole[]) =>
-      change('members/' + id + '/update', { nickname, roles }),
+    updateMember: (id: string, nickname: string, roles: MemberRole[], managed_ips?: string[]) =>
+      change('members/' + id + '/update', { nickname, roles, managed_ips }),
+    autoAssignMemberIps: (id: string, current_ips?: string[]) =>
+      post<{ ok: boolean; added_ips?: string[]; managed_ips?: string[]; revision?: number }>(
+        'members/' + id + '/auto-assign' + query,
+        current_ips !== undefined ? { dry_run: true, current_ips } : { dry_run: false }
+      ),
     setPeerPath: (rule: PeerPathOverride, bidirectional: boolean) => change('peer-paths/set', { ...rule, bidirectional }),
     deletePeerPath: ({ src_node_id, dst_node_id }: PeerPathOverride) => change('peer-paths/delete', { src_node_id, dst_node_id }),
     deleteRoute: (cidr: string) => change('routes/delete', { cidr }),

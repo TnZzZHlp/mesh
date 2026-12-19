@@ -18,7 +18,7 @@ use std::{
     },
 };
 
-#[derive(uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct AndroidConfig {
     pub identity_path: String,
     pub state_path: String,
@@ -76,20 +76,36 @@ const MAX_LEGACY_VPN_ROUTES: usize = 6000;
 #[uniffi::export]
 pub fn compute_android_exit_routes(
     overlay_cidr: String,
-    mut approved_subnets: Vec<String>,
+    approved_subnets: Vec<String>,
     dns_ips: Vec<String>,
     bypass_private: bool,
     raw_bypass_cidrs: Vec<String>,
     supports_exclude_route: bool,
 ) -> Result<AndroidVpnRoutePlan, MeshError> {
-    approved_subnets.push(overlay_cidr);
-    approved_subnets.extend(dns_ips);
-    let protected = strict(&approved_subnets)?;
+    // Exit Node is IPv4-only: separate IPv4 vs IPv6 routes so IPv6 subnets/host routes
+    // pass straight through to add_routes without failing strict IPv4 complement math.
+    let mut protected_v4 = Vec::new();
+    let mut passthrough_v6 = Vec::new();
+    for cidr in approved_subnets
+        .into_iter()
+        .chain((!overlay_cidr.trim().is_empty()).then_some(overlay_cidr))
+    {
+        match cidr.trim().parse::<IpNet>() {
+            Ok(IpNet::V4(v4)) => protected_v4.push(v4.trunc().to_string()),
+            Ok(IpNet::V6(v6)) => passthrough_v6.push(v6.trunc().to_string()),
+            Err(_) if !cidr.trim().is_empty() => {
+                return Err(anyhow::anyhow!("无效的子网路由：{cidr}").into());
+            }
+            Err(_) => {}
+        }
+    }
+    protected_v4.extend(dns_ips);
+    let protected = strict(&protected_v4)?;
     let nets =
         mesh_tun::compute_effective_bypass(&strict(&raw_bypass_cidrs)?, bypass_private, &protected);
     let loopback: Ipv4Net = "127.0.0.0/8".parse().unwrap();
     let count = nets.len() as u32;
-    let (add_routes, exclude_routes) = if supports_exclude_route {
+    let (mut add_routes, exclude_routes) = if supports_exclude_route {
         // Android VpnService.Builder.excludeRoute() rejects loopback addresses (127.0.0.0/8).
         let excluded = mesh_tun::subtract_ipv4_nets(&nets, &[loopback]);
         (vec!["0.0.0.0/0".into()], strings(&excluded))
@@ -103,6 +119,7 @@ pub fn compute_android_exit_routes(
         }
         (strings(&add), vec![])
     };
+    add_routes.extend(passthrough_v6);
     Ok(AndroidVpnRoutePlan {
         add_routes,
         exclude_routes,
@@ -167,13 +184,15 @@ impl AndroidConfig {
     }
 }
 
-#[derive(uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct TunnelConfig {
     pub config: AndroidConfig,
     pub virtual_ip: String,
     pub prefix_len: u8,
+    pub managed_ips: Vec<String>,
     pub mtu: u16,
     pub overlay_cidr: String,
+    pub overlay_cidrs: Vec<String>,
     pub approved_subnets: Vec<String>,
     pub dns_ip: String,
 }
@@ -186,8 +205,21 @@ pub fn prepare_tunnel(config: AndroidConfig) -> Result<TunnelConfig, MeshError> 
         config,
         virtual_ip: prepared.virtual_ip.to_string(),
         prefix_len: prepared.prefix_len,
+        managed_ips: prepared
+            .managed_ips
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         mtu: prepared.mtu,
-        overlay_cidr: prepared.overlay_cidr.to_string(),
+        overlay_cidr: prepared
+            .overlay_cidr
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        overlay_cidrs: prepared
+            .overlay_cidrs
+            .iter()
+            .map(|n| n.trunc().to_string())
+            .collect(),
         approved_subnets: prepared
             .approved_subnets
             .iter()
@@ -234,13 +266,14 @@ fn take_fd(fd: i32) -> Result<OwnedFd> {
 }
 
 fn open(fd: OwnedFd, cfg: &TunConfig) -> Result<MeshTun> {
-    Ok(unsafe { MeshTun::from_raw_fd(fd.into_raw_fd(), cfg.virtual_ip, cfg.prefix_len, cfg.mtu) }?)
+    Ok(unsafe { MeshTun::from_raw_fd_ips(fd.into_raw_fd(), cfg.ips.clone(), cfg.mtu) }?)
 }
 
 #[derive(uniffi::Object)]
 pub struct MeshAndroidHandle {
     node: NodeRuntimeHandle,
-    tun: TunConfig,
+    tun: Arc<Mutex<TunConfig>>,
+    live_config: Arc<Mutex<TunnelConfig>>,
     interfaces: Arc<InjectedInterfaces>,
     dns: Arc<LocalDns>,
     config_lock: Mutex<()>,
@@ -257,34 +290,114 @@ pub fn start_tunnel(
     let args = config.config.node()?;
     let dns = Arc::new(LocalDns::new(
         config.config.dns_enabled,
-        config.config.upstreams,
+        config.config.upstreams.clone(),
     )?);
-    let mut tun = TunConfig::new(
-        "vpn",
-        config.virtual_ip.parse().map_err(anyhow::Error::from)?,
-        config.prefix_len,
-    );
-    tun.mtu = config.mtu;
-    let expected = tun.clone();
+    let ips: Vec<IpNet> = if !config.managed_ips.is_empty() {
+        config
+            .managed_ips
+            .iter()
+            .map(|s| s.parse::<IpNet>().map_err(anyhow::Error::from))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let v4: std::net::Ipv4Addr = config.virtual_ip.parse().map_err(anyhow::Error::from)?;
+        if v4.is_unspecified() || config.prefix_len == 0 {
+            return Err(anyhow::anyhow!("tunnel has no valid managed IP configured").into());
+        }
+        vec![IpNet::V4(
+            Ipv4Net::new(v4, config.prefix_len).map_err(anyhow::Error::from)?,
+        )]
+    };
+    let tun = Arc::new(Mutex::new(TunConfig::with_ips("vpn", ips, config.mtu)));
+    let live_config = Arc::new(Mutex::new(config));
+    let expected = tun.lock().unwrap().clone();
     let interfaces = Arc::new(InjectedInterfaces::default());
     let events = callbacks(callback)?;
     let routes = events.clone();
+    struct AndroidRouteReconciler {
+        events: mpsc::Sender<Event>,
+        tun: Arc<Mutex<TunConfig>>,
+        live_config: Arc<Mutex<TunnelConfig>>,
+    }
+    impl mesh_node::RouteReconciler for AndroidRouteReconciler {
+        fn reconcile(&self, _: Option<&MeshTun>, desired: &BTreeSet<IpNet>) -> Result<()> {
+            let subnets: Vec<String> = desired.iter().map(ToString::to_string).collect();
+            {
+                let mut cfg = self.live_config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.approved_subnets = subnets.clone();
+            }
+            self.events.send(Event::Routes(subnets))?;
+            Ok(())
+        }
+        fn on_local_config_changed(&self, ips: &[IpNet], overlay_cidrs: &[IpNet], mtu: u16) {
+            {
+                let mut guard = self.tun.lock().unwrap_or_else(|e| e.into_inner());
+                guard.ips = ips.to_vec();
+                guard.mtu = mtu;
+            }
+            let changed = {
+                let mut cfg = self.live_config.lock().unwrap_or_else(|e| e.into_inner());
+                let primary_v4 = ips.iter().find_map(|n| match n {
+                    IpNet::V4(v4) => Some(*v4),
+                    IpNet::V6(_) => None,
+                });
+                let next_virtual_ip = primary_v4
+                    .map(|n| n.addr())
+                    .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)
+                    .to_string();
+                let next_prefix_len = primary_v4.map(|n| n.prefix_len()).unwrap_or(0);
+                let next_managed_ips: Vec<String> = ips.iter().map(ToString::to_string).collect();
+                let next_overlay_cidr = overlay_cidrs
+                    .iter()
+                    .find_map(|n| match n {
+                        IpNet::V4(v4) => Some(v4.trunc().to_string()),
+                        IpNet::V6(_) => None,
+                    })
+                    .unwrap_or_default();
+                let next_overlay_cidrs: Vec<String> = overlay_cidrs
+                    .iter()
+                    .map(|n| n.trunc().to_string())
+                    .collect();
+                let diff = cfg.managed_ips != next_managed_ips
+                    || cfg.mtu != mtu
+                    || cfg.overlay_cidrs != next_overlay_cidrs
+                    || cfg.overlay_cidr != next_overlay_cidr;
+                cfg.virtual_ip = next_virtual_ip;
+                cfg.prefix_len = next_prefix_len;
+                cfg.managed_ips = next_managed_ips;
+                cfg.mtu = mtu;
+                cfg.overlay_cidr = next_overlay_cidr;
+                cfg.overlay_cidrs = next_overlay_cidrs;
+                diff
+            };
+            if changed {
+                let summary = ips
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let _ = self.events.send(Event::State(
+                    "reconfigure",
+                    format!("ips={summary};mtu={mtu}"),
+                ));
+            }
+        }
+    }
     let platform = NodePlatform {
         interfaces: interfaces.clone(),
         interceptor: Some(dns.clone()),
-        routes: Arc::new(move |desired: &BTreeSet<Ipv4Net>| {
-            routes.send(Event::Routes(
-                desired.iter().map(ToString::to_string).collect(),
-            ))?;
-            Ok(())
+        routes: Arc::new(AndroidRouteReconciler {
+            events: routes,
+            tun: tun.clone(),
+            live_config: live_config.clone(),
         }),
         open_tun: Box::new(move |cfg| {
-            ensure!(
-                cfg.virtual_ip == expected.virtual_ip
-                    && cfg.prefix_len == expected.prefix_len
-                    && cfg.mtu == expected.mtu,
-                "tunnel policy changed; prepare again"
-            );
+            // If policy drifted between prepareTunnel() and start_node(), discard the stale
+            // prepared FD and start detached; start_node() immediately invokes
+            // on_local_config_changed() which triggers Android to establish a fresh FD (M-02).
+            if cfg.ips != expected.ips || cfg.mtu != expected.mtu {
+                drop(fd);
+                return Ok(None);
+            }
             fd.map(|fd| open(fd, cfg)).transpose()
         }),
     };
@@ -302,6 +415,7 @@ pub fn start_tunnel(
     let handle = Arc::new(MeshAndroidHandle {
         node: node.clone(),
         tun,
+        live_config,
         interfaces,
         dns,
         config_lock: Mutex::new(()),
@@ -312,7 +426,14 @@ pub fn start_tunnel(
         stopped.store(true, Ordering::Release);
         let _ = events.send(match result {
             Ok(()) => Event::State("stopped", String::new()),
-            Err(err) => Event::State("error", format!("{err:#}")),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if msg.contains("node revoked from network") {
+                    Event::State("revoked", msg)
+                } else {
+                    Event::State("error", msg)
+                }
+            }
         });
     });
     Ok(handle)
@@ -327,10 +448,20 @@ impl MeshAndroidHandle {
 
 #[uniffi::export]
 impl MeshAndroidHandle {
+    pub fn current_tunnel_config(&self) -> Result<TunnelConfig, MeshError> {
+        self.active()?;
+        Ok(self
+            .live_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+    }
+
     pub fn replace_tun_fd(&self, new_fd: i32) -> Result<(), MeshError> {
         let fd = take_fd(new_fd)?;
         self.active()?;
-        Ok(runtime()?.block_on(async { self.node.replace_tun(open(fd, &self.tun)?).await })?)
+        let cfg = self.tun.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok(runtime()?.block_on(async { self.node.replace_tun(open(fd, &cfg)?).await })?)
     }
 
     pub fn detach_tun(&self) -> Result<(), MeshError> {

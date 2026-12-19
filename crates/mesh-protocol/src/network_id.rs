@@ -53,7 +53,10 @@ pub struct NetworkId {
 }
 
 impl NetworkId {
-    pub fn new_random(root_fingerprint: RootKeyFingerprint, bootstrap_endpoint_id: [u8; 32]) -> Self {
+    pub fn new_random(
+        root_fingerprint: RootKeyFingerprint,
+        bootstrap_endpoint_id: [u8; 32],
+    ) -> Self {
         let mut uuid = [0u8; 16];
         rand::rng().fill_bytes(&mut uuid);
         Self {

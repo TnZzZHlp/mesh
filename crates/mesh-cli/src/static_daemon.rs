@@ -13,7 +13,7 @@ use mesh_dataplane::{
     TransportKind,
 };
 use mesh_node::ping::{PingRequest, PingResponse};
-use mesh_protocol::{DEFAULT_INNER_MTU, DeviceIdentity, NodeId, RootKeyFingerprint, parse_ipv4};
+use mesh_protocol::{DEFAULT_INNER_MTU, DeviceIdentity, NodeId, RootKeyFingerprint, parse_ip};
 use mesh_transport::{
     ALPN_MESH_DATA, MemberCertBundle, NetworkCa, QuicTransport, TcpPeerListener,
     build_client_config, build_server_config, connect_tcp_peer,
@@ -96,7 +96,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
         members_map.push((p.virtual_ip, p.node_id));
         peer_meta_map.insert(p.node_id, p.clone());
         for cidr_s in &p.subnets {
-            let net: ipnet::Ipv4Net = cidr_s.parse()?;
+            let net: ipnet::IpNet = cidr_s.parse()?;
             subnet_routes.push((net, p.node_id));
         }
     }
@@ -388,7 +388,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
     let rt_in = routing_table.clone();
     tokio::spawn(async move {
         while let Some((from_peer, pkt)) = inbound_rx.recv().await {
-            match parse_ipv4(&pkt) {
+            match parse_ip(&pkt) {
                 Ok(parsed) => {
                     if !rt_in.is_source_authorized(&from_peer, parsed.src_ip) {
                         warn!(
@@ -421,7 +421,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             std::process::exit(0);
         });
     }
-    let mut cached_dst: Option<(Ipv4Addr, Arc<PeerSession>)> = None;
+    let mut cached_dst: Option<(std::net::IpAddr, Arc<PeerSession>)> = None;
     loop {
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             break;
@@ -432,7 +432,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
         let mut received = tun
             .recv_with_gso(|buffer, n| {
                 let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
-                let Ok(ip) = parse_ipv4(mesh_protocol::gso::ip_payload(raw)) else {
+                let Ok(ip) = parse_ip(mesh_protocol::gso::ip_payload(raw)) else {
                     return false;
                 };
                 routing_table
@@ -445,7 +445,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
         let packets = received.packets();
         let mut batch = mesh_dataplane::IpBatch::with_capacity(packets.len());
         for pkt in packets {
-            if let Ok(parsed) = parse_ipv4(pkt) {
+            if let Ok(parsed) = parse_ip(pkt) {
                 let sess_opt = match &cached_dst {
                     Some((ip, s)) if *ip == parsed.dst_ip => Some(s),
                     _ => {

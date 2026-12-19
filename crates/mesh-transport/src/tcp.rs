@@ -113,7 +113,7 @@ impl TcpPeerConn {
         (
             TcpPeerSender {
                 peer_node_id: self.peer_node_id,
-                max_inner_mtu: self.max_inner_mtu,
+                max_inner_mtu: Arc::new(std::sync::atomic::AtomicU16::new(self.max_inner_mtu)),
                 ctrl_tx: self.ctrl_tx,
                 data_tx: self.data_tx,
                 backlog: self.backlog,
@@ -130,13 +130,22 @@ impl TcpPeerConn {
 #[derive(Clone)]
 pub struct TcpPeerSender {
     pub peer_node_id: NodeId,
-    pub max_inner_mtu: u16,
+    max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
     ctrl_tx: mpsc::Sender<Bytes>,
     data_tx: DataTx,
     backlog: Arc<Backlog>,
 }
 
 impl TcpPeerSender {
+    pub fn max_inner_mtu(&self) -> u16 {
+        self.max_inner_mtu
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_max_inner_mtu(&self, mtu: u16) {
+        self.max_inner_mtu
+            .store(mtu, std::sync::atomic::Ordering::Release);
+    }
     #[inline]
     pub fn try_send_data(&self, frame: Bytes) -> Result<(), TransportError> {
         self.data_tx.try_send(TxItem::One(frame))
@@ -164,13 +173,14 @@ impl TcpPeerSender {
         n: usize,
     ) -> Result<(), TransportError> {
         use mesh_protocol::gso::{BUFFER_LEN, HEADROOM};
+        let cur_mtu = self.max_inner_mtu();
         if buffer.len() != BUFFER_LEN
             || n > BUFFER_LEN - HEADROOM
-            || !mesh_protocol::gso::valid(&buffer[HEADROOM..][..n], self.max_inner_mtu)
+            || !mesh_protocol::gso::valid(&buffer[HEADROOM..][..n], cur_mtu)
         {
             return Err(TransportError::Tls("invalid TCP GSO payload".into()));
         }
-        let frames = n.div_ceil(usize::from(self.max_inner_mtu));
+        let frames = n.div_ceil(usize::from(cur_mtu));
         let len = HEADROOM + n;
         self.data_tx.try_enqueue(frames, len, || {
             buffer[..2].fill(0);
@@ -199,7 +209,7 @@ impl TcpPeerSender {
             return Err(TransportError::QueueFull);
         }
         let mut wire = self.backlog.take_buffer();
-        let limit = (DATA_HEADER_LEN + usize::from(self.max_inner_mtu)).min(u16::MAX as usize);
+        let limit = (DATA_HEADER_LEN + usize::from(self.max_inner_mtu())).min(u16::MAX as usize);
         for (header, payload) in packets {
             let size = DATA_HEADER_LEN + payload.len();
             if size > limit {
@@ -888,7 +898,7 @@ async fn deliver_frames(
                     return false;
                 }
             },
-            Ok(FrameKind::Data | FrameKind::Forward | FrameKind::Ping) => {
+            Ok(FrameKind::Data | FrameKind::Forward | FrameKind::ForwardV2 | FrameKind::Ping) => {
                 if frames.is_empty() {
                     frames.reserve(READ_BATCH_FRAMES);
                 }

@@ -2,11 +2,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use mesh_control::ControlClient;
 use mesh_dataplane::{PeerSession, SchedulerConfig, SchedulingMode};
 use mesh_protocol::{
@@ -125,9 +125,11 @@ impl NodeRuntimeHandle {
 pub struct PreparedTunnel {
     pub virtual_ip: Ipv4Addr,
     pub prefix_len: u8,
+    pub managed_ips: Vec<IpNet>,
     pub mtu: u16,
-    pub overlay_cidr: Ipv4Net,
-    pub approved_subnets: BTreeSet<Ipv4Net>,
+    pub overlay_cidr: Option<Ipv4Net>,
+    pub overlay_cidrs: Vec<IpNet>,
+    pub approved_subnets: BTreeSet<IpNet>,
 }
 
 struct Startup {
@@ -156,11 +158,11 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
     let uuid_hex = hex::encode(network_id.network_uuid);
     let client = state.control_client()?;
 
-    // Obtain or load operational member cert bundle (via CSR if not yet cached)
-    let (cert_bundle, virtual_ip) = if let (Some(leaf_hex), Some(ca_hex), Some(ip)) = (
+    // Obtain or load operational member cert bundle (via CSR if not yet cached).
+    // Do NOT require `state.virtual_ip` so IPv6-only nodes can boot offline from cached certs & snapshot.
+    let (cert_bundle, virtual_ip) = if let (Some(leaf_hex), Some(ca_hex)) = (
         state.leaf_cert_der_hex.as_ref(),
         state.ca_cert_der_hex.as_ref(),
-        state.virtual_ip,
     ) {
         let (_, leaf_key_der) = mesh_transport::create_member_csr_pem(&identity)?;
         (
@@ -170,7 +172,7 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
                 leaf_cert_der: CertificateDer::from(hex::decode(leaf_hex)?),
                 leaf_key_der,
             },
-            ip,
+            state.virtual_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
         )
     } else {
         info!("requesting member certificate via CSR from controller");
@@ -200,14 +202,11 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
             .map(|s| s.payload_cbor.clone()),
     };
     let now = Utc::now().timestamp();
-    let initial_snapshot = match client.get_snapshot(&uuid_hex).await {
+    let mut trial_verifier = verifier_state.clone();
+    let (initial_snapshot, fetched_signed) = match client.get_snapshot(&uuid_hex).await {
         Ok(signed) => {
-            let verified = signed.verify(&network_id.key(), now, Some(&mut verifier_state))?;
-            state.max_revision = verifier_state.max_revision;
-            state.cached_snapshot = Some(signed);
-            state.remember_controller(&client);
-            state.save(&args.state_path)?;
-            verified
+            let verified = signed.verify(&network_id.key(), now, Some(&mut trial_verifier))?;
+            (verified, Some(signed))
         }
         Err(e) => {
             warn!(error = %e, "controller unreachable on startup; trying cached snapshot");
@@ -215,27 +214,78 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
                 .cached_snapshot
                 .as_ref()
                 .ok_or_else(|| anyhow!("controller unreachable and no cached snapshot"))?;
-            cached.verify(&network_id.key(), now, Some(&mut verifier_state))?
+            (
+                cached.verify(&network_id.key(), now, Some(&mut trial_verifier))?,
+                None,
+            )
         }
     };
 
-    let member = initial_snapshot
-        .member_by_node_id(&local_node_id)
-        .context("this node is not an active member in the current snapshot")?;
-    anyhow::ensure!(
-        member.virtual_ip == virtual_ip,
-        "credential IP differs from snapshot"
-    );
-    let overlay_net: Ipv4Net = initial_snapshot.network_cidr.parse()?;
-    let tunnel = PreparedTunnel {
-        virtual_ip,
-        prefix_len: overlay_net.prefix_len(),
-        mtu: initial_snapshot.inner_mtu,
-        overlay_cidr: overlay_net.trunc(),
-        approved_subnets: validate_subnet_routes(overlay_net, &initial_snapshot.routes)?
+    // Validate local membership & subnet routes BEFORE committing verifier state or overwriting cached snapshot.
+    let Some(member) = initial_snapshot.member_by_node_id(&local_node_id) else {
+        // Persist verified revocation revision & invalidate cached operational snapshot so
+        // subsequent offline startups cannot replay the revoked membership (H-01).
+        if fetched_signed.is_some() {
+            if let Err(e) = persist_revocation(
+                &mut state,
+                trial_verifier.max_revision,
+                &client,
+                &args.state_path,
+            ) {
+                anyhow::bail!(
+                    "node revoked from network (and failed to invalidate cached state: {e:#})"
+                );
+            }
+        }
+        anyhow::bail!(
+            "node revoked from network: this node is not an active member in the current snapshot"
+        );
+    };
+    let managed_ips = member.effective_ips(initial_snapshot.fallback_v4_prefix());
+    let overlay_cidrs = initial_snapshot.overlay_cidrs();
+    let approved_subnets: BTreeSet<IpNet> =
+        validate_subnet_routes(&overlay_cidrs, &initial_snapshot.routes)?
             .into_iter()
             .map(|(net, _, _)| net)
-            .collect(),
+            .collect();
+
+    verifier_state = trial_verifier;
+    let primary_v4 = managed_ips.iter().find_map(|n| match n {
+        IpNet::V4(v4) => Some(*v4),
+        IpNet::V6(_) => None,
+    });
+    let effective_v4 = primary_v4
+        .map(|n| n.addr())
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let effective_prefix = primary_v4.map(|n| n.prefix_len()).unwrap_or(0);
+    let desired_state_v4 = (!effective_v4.is_unspecified()).then_some(effective_v4);
+    let mut state_dirty = false;
+    if let Some(signed) = fetched_signed {
+        state.max_revision = verifier_state.max_revision;
+        state.cached_snapshot = Some(signed);
+        state.remember_controller(&client);
+        state_dirty = true;
+    }
+    if state.virtual_ip != desired_state_v4 {
+        state.virtual_ip = desired_state_v4;
+        state_dirty = true;
+    }
+    if state_dirty {
+        state.save(&args.state_path)?;
+    }
+    let _ = virtual_ip;
+    let overlay_cidr = overlay_cidrs.iter().find_map(|n| match n {
+        IpNet::V4(v4) => Some(*v4),
+        IpNet::V6(_) => None,
+    });
+    let tunnel = PreparedTunnel {
+        virtual_ip: effective_v4,
+        prefix_len: effective_prefix,
+        managed_ips,
+        mtu: initial_snapshot.inner_mtu,
+        overlay_cidr,
+        overlay_cidrs,
+        approved_subnets,
     };
     Ok(Startup {
         identity,
@@ -265,22 +315,22 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let uuid_hex = hex::encode(network_id.network_uuid);
     let PreparedTunnel {
         virtual_ip,
-        overlay_cidr: overlay_net,
+        managed_ips,
+        overlay_cidrs,
         mtu: inner_mtu,
         ..
     } = tunnel;
 
-    // Open L3 TUN device
-    let mut tun_cfg = TunConfig::new(&args.tun_name, virtual_ip, overlay_net.prefix_len());
-    tun_cfg.mtu = inner_mtu;
+    // Open dual-stack L3 TUN device
+    let mut tun_cfg = TunConfig::with_ips(&args.tun_name, managed_ips.clone(), inner_mtu);
     tun_cfg.skip_conflict_check = args.skip_conflict_check;
     let tun = (platform.open_tun)(&tun_cfg)?.map(Arc::new);
     if let Some(tun) = tun.as_deref() {
-        ensure_tun(tun, &tun_cfg)?;
+        ensure_tun(tun, &tun_cfg.ips, tun_cfg.mtu)?;
     }
     let tun_attached = Arc::new(AtomicBool::new(tun.is_some()));
 
-    // Build initial routing table & reconcile approved subnet routes
+    // Build initial routing table & reconcile approved subnet routes + cross-subnet peer host routes
     anyhow::ensure!(
         args.exit_node != Some(local_node_id),
         "cannot use local node as exit node"
@@ -292,25 +342,25 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let exit_policy = exit::ExitPolicy {
         routes: platform.routes.clone(),
         rules: Arc::new(RwLock::new(rules)),
-        overlay: overlay_net,
         cleanup_pending: Arc::new(AtomicBool::new(false)),
     };
-    let mut initial_rt = build_routing_table(overlay_net, &initial_snapshot, initial_exit)?;
+    let mut initial_rt = build_routing_table(&initial_snapshot, initial_exit)?;
     let mut applied_routes = None;
-    let mut reconcile = move |tun: Option<&MeshTun>, snapshot: &NetworkSnapshot| {
-        let desired = extract_subnet_set(overlay_net, snapshot);
-        if applied_routes.as_ref() == Some(&desired) {
-            return;
-        }
-        match platform.routes.reconcile(tun, &desired) {
-            Ok(()) => applied_routes = Some(desired),
-            Err(e) => {
-                applied_routes = None;
-                warn!(error = %e, "failed to reconcile subnet routes");
+    let mut reconcile =
+        move |tun: Option<&MeshTun>, local_ips: &[IpNet], snapshot: &NetworkSnapshot| {
+            let desired = extract_desired_routes(local_node_id, local_ips, snapshot);
+            if applied_routes.as_ref() == Some(&desired) {
+                return;
             }
-        }
-    };
-    reconcile(tun.as_deref(), &initial_snapshot);
+            match platform.routes.reconcile(tun, &desired) {
+                Ok(()) => applied_routes = Some(desired),
+                Err(e) => {
+                    applied_routes = None;
+                    warn!(error = %e, "failed to reconcile routes");
+                }
+            }
+        };
+    reconcile(tun.as_deref(), &managed_ips, &initial_snapshot);
     exit_policy.apply(
         tun.as_deref(),
         &initial_snapshot,
@@ -387,7 +437,14 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let allow_relay = args.allow_relay;
     let relay_up_mbps = args.relay_up_mbps;
     let relay_down_mbps = args.relay_down_mbps;
+    let local_ips = Arc::new(RwLock::new(managed_ips));
+    let local_vip = Arc::new(RwLock::new(virtual_ip));
+    let current_mtu = Arc::new(AtomicU16::new(inner_mtu));
+    let pair_keys = Arc::new(RwLock::new(build_pair_keys(&identity, &initial_snapshot)));
     let vip_to_node = Arc::new(RwLock::new(crate::forwarding::members(&initial_snapshot)));
+    let tag_to_node = Arc::new(RwLock::new(crate::forwarding::member_tags(
+        &initial_snapshot,
+    )));
     let topology_router = Arc::new(RwLock::new(mesh_dataplane::TopologyRouter::new(
         local_node_id,
         virtual_ip,
@@ -406,11 +463,14 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let forward_rx = crate::forwarding::Forwarder {
         pings: pings.clone(),
         topology: topology_router.clone(),
-        local: virtual_ip,
-        mtu: inner_mtu,
+        local: local_vip.clone(),
+        local_node: local_node_id,
+        mtu: current_mtu.clone(),
         allow_relay,
         expired: policy_expired.clone(),
         members: vip_to_node.clone(),
+        tags: tag_to_node.clone(),
+        pair_keys: pair_keys.clone(),
         routing_table: Some(routing_table.clone()),
         sessions: Arc::downgrade(&sessions),
         fast_sink: Some(fast_sink.0.clone()),
@@ -422,19 +482,29 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         &initial_snapshot,
         local_node_id,
         boot_epoch,
+        current_mtu.load(Ordering::Acquire),
         sched_mode,
         &inbound_tx,
         &fast_sink,
         &forward_rx,
     )
     .await;
+    // Notify platform reconciler of the actual startup snapshot config so any drift
+    // between prepareTunnel() and start_node() (e.g. overlay CIDRs) is reconciled (M-02).
+    {
+        let initial_ips = local_ips.read().await;
+        exit_policy
+            .routes
+            .on_local_config_changed(&initial_ips, &overlay_cidrs, inner_mtu);
+    }
 
     let policy_lock = Arc::new(tokio::sync::Mutex::new(()));
     let diagnostics = Diagnostics {
         pings,
         local_node_id,
-        local_ip: virtual_ip,
-        mtu: inner_mtu,
+        local_ips: local_ips.clone(),
+        pair_keys: pair_keys.clone(),
+        mtu: current_mtu.clone(),
         policy_issued_at: policy_issued_at.clone(),
         policy_expired: policy_expired.clone(),
         tun_attached: tun_attached.clone(),
@@ -523,10 +593,14 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             let reconfigure = async {
                 while let Some((tun, ack)) = replacements.recv().await {
                     let result = match tun {
-                        Some(tun) => ensure_tun(&tun, &tun_cfg).map(|()| {
-                            tun_tx.send_replace(Some(Arc::new(tun)));
-                            tun_attached.store(true, Ordering::Release);
-                        }),
+                        Some(tun) => {
+                            let cur_ips = local_ips.read().await.clone();
+                            let cur_mtu = current_mtu.load(Ordering::Acquire);
+                            ensure_tun(&tun, &cur_ips, cur_mtu).map(|()| {
+                                tun_tx.send_replace(Some(Arc::new(tun)));
+                                tun_attached.store(true, Ordering::Release);
+                            })
+                        }
                         None => {
                             tun_tx.send_replace(None);
                             tun_attached.store(false, Ordering::Release);
@@ -547,8 +621,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                     platform.interfaces.addresses(&args.tun_name)
                 }
             };
-            let mut control = async |actual_quic_port: u16, actual_tcp_port: u16, mut reflected: tokio::sync::watch::Receiver<Option<SocketAddrV4>>| {
+            let mut control = async |actual_quic_port: u16, actual_tcp_port: u16, mut reflected: tokio::sync::watch::Receiver<Option<SocketAddrV4>>| -> Result<()> {
                 let mut cached_topology_reports = Vec::<mesh_protocol::NodeLinkReport>::new();
+                let mut last_overlay_cidrs = current_snapshot.read().await.overlay_cidrs();
                 let mut interval = tokio::time::interval(modes.borrow_and_update().poll_interval(args.poll_secs));
                 loop {
                     tokio::select! {
@@ -556,7 +631,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         Ok(()) = reflected.changed(), if adv_ip.is_none() => {},
                         changed = modes.changed() => {
                             if changed.is_err() {
-                                return;
+                                return Ok(());
                             }
                             let mode = *modes.borrow_and_update();
                             interval = tokio::time::interval(mode.poll_interval(args.poll_secs));
@@ -576,9 +651,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         let current_exit = routing_table.read().await.exit_node();
                         let needs_cleanup = exit_policy.cleanup_pending.load(Ordering::Acquire);
                         if effective_exit.is_some() || current_exit.is_some() || needs_cleanup {
-                            if let Ok(mut next_rt) =
-                                build_routing_table(overlay_net, &snap, effective_exit)
-                            {
+                            if let Ok(mut next_rt) = build_routing_table(&snap, effective_exit) {
                                 let current = tun_tx.borrow().clone();
                                 let rules = exit_policy.rules.read().await;
                                 match exit_policy.apply(
@@ -612,8 +685,37 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
 
                     // 2. Poll signed snapshot & enforce anti-rollback / revocation / expiry
                     match client.get_snapshot(&uuid_hex).await {
-                        Ok(signed) => match signed.verify(&network_id.key(), Utc::now().timestamp(), Some(&mut verifier)) {
+                        Ok(signed) => {
+                            let mut trial_verifier = verifier.clone();
+                            match signed.verify(&network_id.key(), Utc::now().timestamp(), Some(&mut trial_verifier)) {
                             Ok(new_snap) => {
+                                let Some(local_member) = new_snap.member_by_node_id(&local_node_id) else {
+                                    warn!("THIS NODE WAS REVOKED! Persisting revocation & tearing down all sessions & routes.");
+                                    verifier = trial_verifier;
+                                    let persist_res = {
+                                        let mut state = saved_state.lock().await;
+                                        persist_revocation(
+                                            &mut state,
+                                            verifier.max_revision,
+                                            &client,
+                                            &args.state_path,
+                                        )
+                                    };
+                                    policy_expired.store(true, Ordering::Relaxed);
+                                    if let Err(e) = persist_res {
+                                        anyhow::bail!("node revoked from network (and failed to invalidate cached state: {e:#})");
+                                    }
+                                    anyhow::bail!("node revoked from network");
+                                };
+
+                                // Validate subnet routes BEFORE advancing verifier or mutating any state (H-04).
+                                let new_overlay_cidrs = new_snap.overlay_cidrs();
+                                if let Err(e) = validate_subnet_routes(&new_overlay_cidrs, &new_snap.routes) {
+                                    warn!(error = %e, "rejected snapshot with invalid/conflicting routes; retaining previous state");
+                                    continue;
+                                }
+
+                                verifier = trial_verifier;
                                 policy_issued_at.store(new_snap.issued_at, Ordering::Relaxed);
                                 expiry.send_replace(new_snap.expires_at);
                                 policy_expired.store(false, Ordering::Relaxed);
@@ -627,18 +729,93 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                     }
                                 }
 
-                                if new_snap.member_by_node_id(&local_node_id).is_none() {
-                                    warn!("THIS NODE WAS REVOKED! Tearing down all sessions & routes.");
-                                    policy_expired.store(true, Ordering::Relaxed);
-
-                                    return;
+                                let new_local_ips = local_member.effective_ips(new_snap.fallback_v4_prefix());
+                                let new_mtu = new_snap.inner_mtu;
+                                let old_mtu = current_mtu.load(Ordering::Acquire);
+                                let has_v6 = new_local_ips.iter().any(|n| matches!(n, IpNet::V6(_)));
+                                let effective_tun_mtu = if has_v6 {
+                                    new_mtu.max(mesh_protocol::IPV6_MIN_MTU)
+                                } else {
+                                    new_mtu
+                                };
+                                let mut local_cfg_changed = false;
+                                if new_mtu != old_mtu {
+                                    let mtu_ok = if let Some(current_tun) = tun_tx.borrow().clone() {
+                                        match current_tun.set_mtu(effective_tun_mtu) {
+                                            Ok(()) => true,
+                                            Err(e) => {
+                                                warn!(error = %e, mtu = effective_tun_mtu, "failed to hot-update TUN MTU; will retry");
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    if mtu_ok {
+                                        current_mtu.store(new_mtu, Ordering::Release);
+                                        for sess in sessions.read().await.values() {
+                                            sess.set_inner_mtu(new_mtu);
+                                        }
+                                        local_cfg_changed = true;
+                                    }
                                 }
+                                let current_tun = tun_tx.borrow().clone();
+                                let tun_needs_ip_sync = match &current_tun {
+                                    Some(t) => t.local_ips() != new_local_ips || t.ips_dirty(),
+                                    None => *local_ips.read().await != new_local_ips,
+                                };
+                                if tun_needs_ip_sync {
+                                    let ips_ok = if let Some(t) = &current_tun {
+                                        match t.reconcile_ips(&new_local_ips) {
+                                            Ok(()) => true,
+                                            Err(e) => {
+                                                warn!(error = %e, "failed to hot-update TUN IPs; will retry on next poll");
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    if ips_ok {
+                                        let new_v4 = new_local_ips
+                                            .iter()
+                                            .find_map(|n| match n {
+                                                IpNet::V4(v4) => Some(v4.addr()),
+                                                IpNet::V6(_) => None,
+                                            })
+                                            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                                        topology_router.write().await.set_local_vip(new_v4);
+                                        *local_vip.write().await = new_v4;
+                                        *local_ips.write().await = new_local_ips.clone();
+                                        let mut state = saved_state.lock().await;
+                                        let desired_v4 = (!new_v4.is_unspecified()).then_some(new_v4);
+                                        if state.virtual_ip != desired_v4 {
+                                            state.virtual_ip = desired_v4;
+                                            let _ = state.save(&args.state_path);
+                                        }
+                                        local_cfg_changed = true;
+                                    }
+                                }
+                                if new_overlay_cidrs != last_overlay_cidrs {
+                                    last_overlay_cidrs = new_overlay_cidrs;
+                                    local_cfg_changed = true;
+                                }
+                                if local_cfg_changed {
+                                    let cur_ips = local_ips.read().await.clone();
+                                    exit_policy.routes.on_local_config_changed(
+                                        &cur_ips,
+                                        &last_overlay_cidrs,
+                                        current_mtu.load(Ordering::Acquire),
+                                    );
+                                }
+                                *pair_keys.write().await = build_pair_keys(&identity, &new_snap);
 
                                 sync_peer_sessions(
                                     &sessions,
                                     &new_snap,
                                     local_node_id,
                                     boot_epoch,
+                                    current_mtu.load(Ordering::Acquire),
                                     sched_mode,
                                     &inbound_tx,
                                     &fast_sink,
@@ -646,6 +823,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                 )
                                 .await;
                                 {
+                                    // Read configured_exit & build routing table strictly INSIDE policy_lock (H-07).
                                     let _guard = policy_lock.lock().await;
                                     let configured_exit = *exit_node.read().await;
                                     let effective_exit = resolve_exit_node(
@@ -653,37 +831,37 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                         configured_exit,
                                         &new_snap,
                                     );
-                                    if let Ok(mut new_rt) = build_routing_table(
-                                        overlay_net,
-                                        &new_snap,
-                                        effective_exit,
-                                    ) {
+                                    if let Ok(mut validated_rt) = build_routing_table(&new_snap, effective_exit) {
                                         let current = tun_tx.borrow().clone();
                                         let rules = exit_policy.rules.read().await;
-                                        if let Err(e) = exit_policy.apply(current.as_deref(), &new_snap, &mut new_rt, &rules) {
+                                        if let Err(e) = exit_policy.apply(current.as_deref(), &new_snap, &mut validated_rt, &rules) {
                                             warn!("exit policy: {e}");
                                             let prev_table = routing_table.read().await;
                                             let prev_exit = prev_table.exit_node();
                                             let prev_still_valid = prev_exit
                                                 .is_some_and(|id| resolve_exit_node(local_node_id, Some(id), &new_snap).is_some());
                                             if prev_still_valid {
-                                                // Keep previously committed exit node & bypass set aligned with OS routes.
-                                                new_rt.copy_exit_state_from(&prev_table);
+                                                validated_rt.copy_exit_state_from(&prev_table);
                                             } else {
                                                 drop(prev_table);
-                                                new_rt.set_exit_node(None);
-                                                let _ = exit_policy.apply(current.as_deref(), &new_snap, &mut new_rt, &rules);
+                                                validated_rt.set_exit_node(None);
+                                                let _ = exit_policy.apply(current.as_deref(), &new_snap, &mut validated_rt, &rules);
                                             }
                                         }
-                                        *routing_table.write().await = new_rt;
+                                        *routing_table.write().await = validated_rt;
                                     }
                                     let members = crate::forwarding::members(&new_snap);
-                                    if *vip_to_node.read().await != members {
-                                        topology_router.write().await.retain_members(&members);
-                                        cached_topology_reports.retain(|report| {
-                                            members.get(&report.virtual_ip) == Some(&report.node_id)
-                                        });
+                                    let tags = crate::forwarding::member_tags(&new_snap);
+                                    let active_ids: HashSet<NodeId> =
+                                        new_snap.members.iter().map(|m| m.node_id).collect();
+                                    if *vip_to_node.read().await != members
+                                        || *tag_to_node.read().await != tags
+                                    {
+                                        topology_router.write().await.retain_active_nodes(&active_ids);
+                                        cached_topology_reports
+                                            .retain(|report| active_ids.contains(&report.node_id));
                                         *vip_to_node.write().await = members;
+                                        *tag_to_node.write().await = tags;
                                     }
                                     if let Some(hook) = &platform.interceptor
                                         && current_snapshot.read().await.members != new_snap.members
@@ -697,14 +875,16 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                     policy_revision.fetch_add(1, Ordering::Release);
                                 }
                                 let current = tun_tx.borrow().clone();
-                                reconcile(current.as_deref(), &new_snap);
+                                let cur_ips = local_ips.read().await.clone();
+                                reconcile(current.as_deref(), &cur_ips, &new_snap);
                                 let mode = *modes.borrow();
                                 for session in sessions.read().await.values() {
                                     session.set_probe_interval(mode.probe_interval());
                                 }
                             }
                             Err(e) => warn!(error = %e, "rejected invalid/rollback snapshot"),
-                        },
+                        }
+                        }
                         Err(e) => debug!(error = %e, "snapshot poll failed"),
                     }
 
@@ -727,6 +907,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         allow_relay, relay_up_mbps, relay_down_mbps,
                         &sessions,
                         &vip_to_node,
+                        &tag_to_node,
                         &topology_router,
                         &mut cached_topology_reports,
                     )
@@ -769,7 +950,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 tokio::select! {
                     _ = crate::discovery::accept(&quic_ep, &tcp_listener, &sessions, inner_mtu, filter) => unreachable!(),
                     _ = refresh_mapping(&quic_ep, tx), if adv_ip.is_none() => unreachable!(),
-                    _ = control(actual_quic_port, actual_tcp_port, reflected) => Ok::<(), anyhow::Error>(()),
+                    result = control(actual_quic_port, actual_tcp_port, reflected) => result,
                     _ = reconnect => Ok(()),
                 }
             };
@@ -811,12 +992,57 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     });
     Ok(handle)
 }
-fn ensure_tun(tun: &MeshTun, cfg: &TunConfig) -> Result<()> {
+fn persist_revocation(
+    state: &mut NodeNetworkState,
+    revoked_revision: u64,
+    client: &ControlClient,
+    state_path: &std::path::Path,
+) -> Result<()> {
+    state.max_revision = revoked_revision;
+    state.cached_snapshot = None;
+    state.remember_controller(client);
+    match state.save(state_path) {
+        Ok(()) => Ok(()),
+        Err(save_err) => {
+            warn!(error = %save_err, path = %state_path.display(), "failed to save revocation state; attempting fail-closed invalidation");
+            // Try in-place rewrite first (works even if parent dir is read-only), then unlink.
+            let payload = serde_json::to_vec_pretty(state)?;
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(state_path)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    f.write_all(&payload)?;
+                    f.sync_all()
+                })
+                .is_ok()
+            {
+                return Ok(());
+            }
+            match std::fs::remove_file(state_path) {
+                Ok(()) => Ok(()),
+                Err(rm_err) if rm_err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(rm_err) => {
+                    anyhow::bail!("save failed ({save_err:#}) and remove_file failed ({rm_err})")
+                }
+            }
+        }
+    }
+}
+
+fn ensure_tun(tun: &MeshTun, ips: &[IpNet], mtu: u16) -> Result<()> {
+    let has_v6 = ips.iter().any(|n| matches!(n, IpNet::V6(_)));
+    let expected_mtu = if has_v6 {
+        mtu.max(mesh_protocol::IPV6_MIN_MTU)
+    } else {
+        mtu
+    };
+    let actual_ips: BTreeSet<IpNet> = tun.local_ips().into_iter().collect();
+    let expected_ips: BTreeSet<IpNet> = ips.iter().copied().collect();
     anyhow::ensure!(
-        tun.local_ip() == cfg.virtual_ip
-            && tun.prefix_len() == cfg.prefix_len
-            && tun.mtu() == cfg.mtu,
-        "TUN parameters do not match node policy"
+        tun.mtu() == expected_mtu && actual_ips == expected_ips,
+        "TUN parameters (IPs/MTU) do not match node policy"
     );
     Ok(())
 }
@@ -826,6 +1052,7 @@ async fn sync_peer_sessions(
     snapshot: &NetworkSnapshot,
     local_node_id: NodeId,
     boot_epoch: u64,
+    session_mtu: u16,
     sched_mode: SchedulingMode,
     inbound_tx: &mpsc::Sender<(NodeId, bytes::Bytes)>,
     fast_sink: &(
@@ -867,7 +1094,7 @@ async fn sync_peer_sessions(
                 peer_id,
                 snapshot.network_uuid,
                 snapshot.root_fingerprint,
-                snapshot.inner_mtu,
+                session_mtu,
                 SchedulerConfig {
                     mode: sched_mode,
                     ..Default::default()
@@ -893,28 +1120,80 @@ fn resolve_exit_node(
     configured.filter(|id| *id != local_node_id && snapshot.member_by_node_id(id).is_some())
 }
 
+fn build_pair_keys(
+    identity: &DeviceIdentity,
+    snapshot: &NetworkSnapshot,
+) -> HashMap<NodeId, [u8; 32]> {
+    let mut map = HashMap::with_capacity(snapshot.members.len());
+    for m in &snapshot.members {
+        if let Ok(key) = mesh_protocol::derive_forward_pair_key(
+            identity.signing_key(),
+            &m.ed25519_pubkey,
+            &snapshot.network_uuid,
+        ) {
+            map.insert(m.node_id, key);
+        }
+    }
+    map
+}
+
 fn build_routing_table(
-    overlay_net: Ipv4Net,
     snapshot: &NetworkSnapshot,
     exit_node: Option<NodeId>,
 ) -> Result<RoutingTable> {
-    let members = snapshot.members.iter().map(|m| (m.virtual_ip, m.node_id));
-    let validated = validate_subnet_routes(overlay_net, &snapshot.routes)?;
+    let fallback_pfx = snapshot.fallback_v4_prefix();
+    let overlay_cidrs = snapshot.overlay_cidrs();
+    let mut members: Vec<(IpAddr, NodeId)> = Vec::new();
+    for m in &snapshot.members {
+        for net in m.effective_ips(fallback_pfx) {
+            members.push((net.addr(), m.node_id));
+        }
+    }
+    let validated = validate_subnet_routes(&overlay_cidrs, &snapshot.routes)?;
     let subnets = validated
         .into_iter()
         .map(|(net, gw, _)| (net, gw))
         .collect();
     Ok(RoutingTable::new(members, subnets)
-        .with_overlay_cidr(overlay_net)
+        .with_overlay_cidrs(overlay_cidrs)
         .with_exit_node(exit_node))
 }
 
-fn extract_subnet_set(overlay_net: Ipv4Net, snapshot: &NetworkSnapshot) -> BTreeSet<Ipv4Net> {
-    validate_subnet_routes(overlay_net, &snapshot.routes)
+fn extract_subnet_set(snapshot: &NetworkSnapshot) -> BTreeSet<IpNet> {
+    let overlay_cidrs = snapshot.overlay_cidrs();
+    validate_subnet_routes(&overlay_cidrs, &snapshot.routes)
         .unwrap_or_default()
         .into_iter()
         .map(|(net, _, _)| net)
         .collect()
+}
+
+/// Desired OS routes = approved v4/v6 subnet routes + host routes (`/32` or `/128`) for any
+/// remote peer IP not already covered by our local TUN's directly-connected prefixes.
+fn extract_desired_routes(
+    local_node_id: NodeId,
+    local_ips: &[IpNet],
+    snapshot: &NetworkSnapshot,
+) -> BTreeSet<IpNet> {
+    let mut routes = extract_subnet_set(snapshot);
+    let fallback_pfx = snapshot.fallback_v4_prefix();
+    let local_prefixes: Vec<IpNet> = local_ips.iter().map(|n| n.trunc()).collect();
+    for m in &snapshot.members {
+        if m.node_id == local_node_id {
+            continue;
+        }
+        for net in m.effective_ips(fallback_pfx) {
+            let ip = net.addr();
+            if !local_prefixes.iter().any(|pfx| pfx.contains(&ip)) {
+                let host_route = match ip {
+                    IpAddr::V4(v4) => IpNet::V4(Ipv4Net::new(v4, 32).unwrap()),
+                    IpAddr::V6(v6) => IpNet::V6(Ipv6Net::new(v6, 128).unwrap()),
+                };
+                routes.insert(host_route);
+            }
+        }
+    }
+    routes
 }
 
 async fn refresh_mapping(
