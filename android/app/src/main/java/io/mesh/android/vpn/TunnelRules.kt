@@ -20,11 +20,11 @@ fun appRules(mode: SplitTunnelMode, packages: Set<String>, self: String): AppRul
 
 data class Route(val address: String, val prefix: Int)
 
-fun routes(overlay: String, subnets: List<String>, dns: String?, exitNode: Boolean = false): Set<Route> = buildSet {
+fun routes(overlays: List<String>, subnets: List<String>, dns: String?, exitNode: Boolean = false): Set<Route> = buildSet {
     if (exitNode) {
         add(Route("0.0.0.0", 0))
     } else {
-        for (cidr in subnets + overlay) {
+        for (cidr in subnets + overlays) {
             val trimmed = cidr.trim()
             if (trimmed.isEmpty() || !trimmed.contains('/')) continue
             val (address, prefix) = trimmed.split('/', limit = 2)
@@ -37,12 +37,12 @@ fun routes(overlay: String, subnets: List<String>, dns: String?, exitNode: Boole
 data class VpnRoutePlan(val addRoutes: Set<Route>, val excludeRoutes: Set<Route>)
 
 fun buildRoutePlan(
-    overlay: String, subnets: List<String>, dns: String?, exitActive: Boolean,
+    overlays: List<String>, subnets: List<String>, dns: String?, exitActive: Boolean,
     bypass: List<String>, supportsExcludeRoute: Boolean = android.os.Build.VERSION.SDK_INT >= 33
 ): VpnRoutePlan {
-    if (!exitActive) return VpnRoutePlan(routes(overlay, subnets, dns), emptySet())
+    if (!exitActive) return VpnRoutePlan(routes(overlays, subnets, dns), emptySet())
     val plan = uniffi.mesh_android_ffi.computeAndroidExitRoutes(
-        overlay, subnets, dnsServers("", false, true), false, bypass, supportsExcludeRoute
+        overlays, subnets, dnsServers("", false, true), false, bypass, supportsExcludeRoute
     )
     fun parse(values: List<String>) = values.mapTo(linkedSetOf()) {
         Route(it.substringBefore('/'), it.substringAfter('/').toInt())

@@ -20,8 +20,7 @@ internal fun VpnService.establishFd(profile: Profile, config: TunnelConfig, subn
     val exitActive = !profile.exitNodeId.isNullOrBlank()
     val dns = config.dnsIp.takeIf { profile.dnsEnabled }
     dnsServers(config.dnsIp, profile.dnsEnabled, exitActive).forEach { builder.addDnsServer(it) }
-    val allSubnets = (subnets + config.overlayCidrs).distinct()
-    val plan = buildRoutePlan(config.overlayCidr, allSubnets, dns, exitActive, bypass).compact()
+    val plan = buildRoutePlan(config.overlayCidrs, subnets, dns, exitActive, bypass).compact()
     plan.addRoutes.forEach { builder.addRoute(it.address, it.prefix) }
     if (android.os.Build.VERSION.SDK_INT >= 33) {
         plan.excludeRoutes.forEach {

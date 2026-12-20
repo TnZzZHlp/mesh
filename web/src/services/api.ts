@@ -34,9 +34,8 @@ export const clearLocalPathOverride = (target: string) => post('local-path-overr
 export const peers = () => request<Topology>('peers')
 export const networks = () => request<{ networks: NetworkSummary[] }>('networks')
 export interface CreateNetworkPayload {
-  cidr?: string
-  ipv6_rfc4193?: boolean
-  ipv6_cidr?: string
+  name?: string
+  ip_config: IpAssignmentConfig
   inner_mtu?: number
 }
 

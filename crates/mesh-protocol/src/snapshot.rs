@@ -50,30 +50,39 @@ pub struct IpAssignmentConfig {
 }
 
 impl IpAssignmentConfig {
+    pub fn from_pool_cidrs(ipv4: Vec<String>, ipv6: Vec<String>, ipv6_rfc4193: bool) -> Self {
+        Self {
+            ipv4_auto_assign: !ipv4.is_empty(),
+            ipv4_pools: ipv4
+                .into_iter()
+                .map(|cidr| Ipv4Pool {
+                    cidr,
+                    start: None,
+                    end: None,
+                })
+                .collect(),
+            ipv6_rfc4193,
+            ipv6_auto_assign: !ipv6.is_empty(),
+            ipv6_pools: ipv6
+                .into_iter()
+                .map(|cidr| Ipv6Pool {
+                    cidr,
+                    start: None,
+                    end: None,
+                })
+                .collect(),
+        }
+    }
+
     pub fn from_legacy_cidr(cidr: &str) -> Self {
-        let trimmed = cidr.trim();
-        if trimmed.is_empty() {
+        if cidr.trim().is_empty() {
             return Self::default();
         }
-        Self {
-            ipv4_auto_assign: true,
-            ipv4_pools: vec![Ipv4Pool {
-                cidr: trimmed.to_string(),
-                start: None,
-                end: None,
-            }],
-            ipv6_rfc4193: false,
-            ipv6_auto_assign: false,
-            ipv6_pools: vec![],
-        }
+        Self::from_pool_cidrs(vec![cidr.trim().to_owned()], Vec::new(), false)
     }
 
     pub fn has_ipv6(&self) -> bool {
         self.ipv6_rfc4193 || !self.ipv6_pools.is_empty()
-    }
-
-    pub fn primary_ipv4_cidr(&self) -> Option<&str> {
-        self.ipv4_pools.first().map(|p| p.cidr.as_str())
     }
 }
 
@@ -231,6 +240,9 @@ impl NetworkSnapshot {
     }
 
     pub fn fallback_v4_prefix(&self) -> u8 {
+        if self.ip_config.is_some() {
+            return 32;
+        }
         self.network_cidr
             .parse::<Ipv4Net>()
             .map(|n| n.prefix_len())
@@ -257,11 +269,6 @@ impl NetworkSnapshot {
         for pool in &cfg.ipv6_pools {
             if let Ok(net) = pool.cidr.parse::<Ipv6Net>() {
                 push_unique(&mut out, IpNet::V6(net));
-            }
-        }
-        if out.is_empty() {
-            if let Ok(net) = self.network_cidr.parse::<Ipv4Net>() {
-                push_unique(&mut out, IpNet::V4(net));
             }
         }
         // Protect active members' retained/static prefixes (e.g., from an earlier pool before CIDR change)

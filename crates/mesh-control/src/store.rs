@@ -50,7 +50,7 @@ pub const MAX_MANAGED_IPS_PER_MEMBER: usize = 32;
 pub struct NetworkSummary {
     pub network_uuid: String,
     pub network_id: String,
-    pub cidr: String,
+    pub name: String,
     pub inner_mtu: u16,
     pub revision: u64,
     pub active_members: u64,
@@ -63,7 +63,7 @@ pub struct NetworkSummary {
 pub struct CreatedNetwork {
     pub network_id: NetworkId,
     pub network_uuid_hex: String,
-    pub cidr: String,
+    pub name: String,
     pub inner_mtu: u16,
     pub ca_cert_pem: String,
     pub ip_config: IpAssignmentConfig,
@@ -221,7 +221,7 @@ impl ControlStore {
 
             CREATE TABLE IF NOT EXISTS networks (
                 network_uuid TEXT PRIMARY KEY,
-                cidr TEXT NOT NULL,
+                name TEXT NOT NULL,
                 inner_mtu INTEGER NOT NULL,
                 policy_ttl_secs INTEGER NOT NULL,
                 revision INTEGER NOT NULL,
@@ -332,14 +332,18 @@ impl ControlStore {
             let tx = conn.transaction()?;
 
             // 1. Add ip_config_json column to existing networks tables if missing.
-            let has_ip_config: bool = {
+            let network_columns = {
                 let mut stmt = tx.prepare("PRAGMA table_info(networks)")?;
-                let cols: Vec<String> = stmt
-                    .query_map([], |r| r.get::<_, String>(1))?
-                    .collect::<Result<_, _>>()?;
-                cols.iter().any(|c| c == "ip_config_json")
+                stmt.query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
             };
-            if !has_ip_config {
+            if !network_columns.iter().any(|c| c == "name") {
+                tx.execute(
+                    "ALTER TABLE networks ADD COLUMN name TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if !network_columns.iter().any(|c| c == "ip_config_json") {
                 tx.execute("ALTER TABLE networks ADD COLUMN ip_config_json TEXT", [])?;
             }
 
@@ -394,74 +398,81 @@ impl ControlStore {
             }
 
             // 4. Backfill ip_config_json and member_ips / ip_cooldowns atomically.
-            let nets: Vec<(String, String, Option<String>)> = {
-                let mut net_stmt =
-                    tx.prepare("SELECT network_uuid, cidr, ip_config_json FROM networks")?;
-                let rows = net_stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<Result<_, _>>()?;
-                rows
-            };
-            for (uuid, cidr, ip_cfg_opt) in nets {
-                if ip_cfg_opt.is_none() {
-                    let cfg = IpAssignmentConfig::from_legacy_cidr(&cidr);
-                    let json = serde_json::to_string(&cfg)
-                        .map_err(|e| ControlError::BadRequest(e.to_string()))?;
-                    tx.execute(
-                        "UPDATE networks SET ip_config_json = ?1 WHERE network_uuid = ?2",
-                        params![json, uuid],
-                    )?;
-                }
-                let prefix_len = if cidr.trim().is_empty() {
-                    24
-                } else {
-                    cidr.parse::<Ipv4Net>()
-                        .map_err(|e| {
-                            ControlError::BadRequest(format!(
-                                "migration failed: invalid legacy CIDR '{cidr}': {e}"
-                            ))
-                        })?
-                        .prefix_len()
+            if network_columns.iter().any(|c| c == "cidr") {
+                let nets: Vec<(String, String, Option<String>)> = {
+                    let mut net_stmt =
+                        tx.prepare("SELECT network_uuid, cidr, ip_config_json FROM networks")?;
+                    let rows = net_stmt
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<Result<_, _>>()?;
+                    rows
                 };
-                let rows: Vec<(String, String, String, Option<i64>)> = {
-                    let mut m_stmt = tx.prepare(
-                        "SELECT m.node_id, m.virtual_ip, m.status, m.cooldown_until
+                for (uuid, cidr, ip_cfg_opt) in nets {
+                    if let Some(json) = ip_cfg_opt.filter(|j| !j.trim().is_empty()) {
+                        serde_json::from_str::<IpAssignmentConfig>(&json).map_err(|e| {
+                            ControlError::BadRequest(format!("corrupt ip_config_json: {e}"))
+                        })?;
+                    } else {
+                        let cfg = IpAssignmentConfig::from_legacy_cidr(&cidr);
+                        let json = serde_json::to_string(&cfg)
+                            .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+                        tx.execute(
+                            "UPDATE networks SET ip_config_json = ?1 WHERE network_uuid = ?2",
+                            params![json, uuid],
+                        )?;
+                    }
+                    let prefix_len = if cidr.trim().is_empty() {
+                        24
+                    } else {
+                        cidr.parse::<Ipv4Net>()
+                            .map_err(|e| {
+                                ControlError::BadRequest(format!(
+                                    "migration failed: invalid legacy CIDR '{cidr}': {e}"
+                                ))
+                            })?
+                            .prefix_len()
+                    };
+                    let rows: Vec<(String, String, String, Option<i64>)> = {
+                        let mut m_stmt = tx.prepare(
+                            "SELECT m.node_id, m.virtual_ip, m.status, m.cooldown_until
                          FROM members m
                          WHERE m.network_uuid = ?1
                            AND NOT EXISTS (
                                SELECT 1 FROM member_ips mi
                                WHERE mi.network_uuid = m.network_uuid AND mi.node_id = m.node_id
                            )",
-                    )?;
-                    let r = m_stmt
-                        .query_map(params![uuid], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                        })?
-                        .collect::<Result<_, _>>()?;
-                    r
-                };
-                for (nid, vip, status, cooldown_until) in rows {
-                    let ip: Ipv4Addr = vip.parse().map_err(|e| {
-                        ControlError::BadRequest(format!(
-                            "migration failed: invalid legacy virtual_ip '{vip}' for {nid}: {e}"
-                        ))
-                    })?;
-                    if !ip.is_unspecified() {
-                        if status == "active" {
-                            tx.execute(
+                        )?;
+                        let r = m_stmt
+                            .query_map(params![uuid], |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                            })?
+                            .collect::<Result<_, _>>()?;
+                        r
+                    };
+                    for (nid, vip, status, cooldown_until) in rows {
+                        let ip: Ipv4Addr = vip.parse().map_err(|e| {
+                            ControlError::BadRequest(format!(
+                                "migration failed: invalid legacy virtual_ip '{vip}' for {nid}: {e}"
+                            ))
+                        })?;
+                        if !ip.is_unspecified() {
+                            if status == "active" {
+                                tx.execute(
                                 "INSERT OR IGNORE INTO member_ips (network_uuid, node_id, ip, prefix_len, family, auto_assigned, ord)
                                  VALUES (?1, ?2, ?3, ?4, 'v4', 1, 0)",
                                 params![uuid, nid, ip.to_string(), i64::from(prefix_len)],
                             )?;
-                        } else if let Some(until) = cooldown_until {
-                            tx.execute(
+                            } else if let Some(until) = cooldown_until {
+                                tx.execute(
                                 "INSERT OR IGNORE INTO ip_cooldowns (network_uuid, ip, cooldown_until)
                                  VALUES (?1, ?2, ?3)",
                                 params![uuid, ip.to_string(), until],
                             )?;
+                            }
                         }
                     }
                 }
+                tx.execute("ALTER TABLE networks DROP COLUMN cidr", [])?;
             }
             tx.commit()?;
             Ok(())
@@ -483,20 +494,17 @@ impl ControlStore {
         conn: &Connection,
         network_uuid_hex: &str,
     ) -> Result<(IpAssignmentConfig, u16), ControlError> {
-        let (cidr, mtu, json_opt): (String, i64, Option<String>) = conn
+        let (mtu, json): (u16, String) = conn
             .query_row(
-                "SELECT cidr, inner_mtu, ip_config_json FROM networks WHERE network_uuid = ?1",
+                "SELECT inner_mtu, ip_config_json FROM networks WHERE network_uuid = ?1",
                 params![network_uuid_hex],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
-        let cfg = match json_opt {
-            Some(j) if !j.trim().is_empty() => serde_json::from_str(&j)
-                .map_err(|e| ControlError::BadRequest(format!("corrupt ip_config_json: {e}")))?,
-            _ => IpAssignmentConfig::from_legacy_cidr(&cidr),
-        };
-        Ok((cfg, mtu as u16))
+        let cfg = serde_json::from_str(&json)
+            .map_err(|e| ControlError::BadRequest(format!("corrupt ip_config_json: {e}")))?;
+        Ok((cfg, mtu))
     }
 
     fn load_member_ips(
@@ -580,6 +588,20 @@ impl ControlStore {
         inner_mtu: Option<u16>,
         bootstrap_endpoint_id: [u8; 32],
     ) -> Result<CreatedNetwork, ControlError> {
+        self.create_named_network("", ip_config, inner_mtu, bootstrap_endpoint_id)
+    }
+
+    pub fn create_named_network(
+        &self,
+        name: &str,
+        ip_config: IpAssignmentConfig,
+        inner_mtu: Option<u16>,
+        bootstrap_endpoint_id: [u8; 32],
+    ) -> Result<CreatedNetwork, ControlError> {
+        let name = name.trim();
+        if name.chars().count() > 80 || name.chars().any(char::is_control) {
+            return Err(ControlError::BadRequest("invalid network name".into()));
+        }
         let mut root_secret = [0u8; 32];
         let mut snap_secret = [0u8; 32];
         rand::rng().fill_bytes(&mut root_secret);
@@ -592,7 +614,6 @@ impl ControlStore {
         let mtu = inner_mtu.unwrap_or(DEFAULT_INNER_MTU);
         let normalized_cfg =
             ipam::validate_and_normalize_ip_config(&ip_config, &net_id.network_uuid, mtu, &[])?;
-        let primary_cidr = normalized_cfg.primary_ipv4_cidr().unwrap_or("").to_string();
         let cfg_json = serde_json::to_string(&normalized_cfg)
             .map_err(|e| ControlError::BadRequest(e.to_string()))?;
 
@@ -601,11 +622,11 @@ impl ControlStore {
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO networks (network_uuid, cidr, inner_mtu, policy_ttl_secs, revision, root_key_hex, snapshot_key_hex, ca_cert_pem, ca_key_pem, bootstrap_endpoint_hex, created_at, ip_config_json)
+            "INSERT INTO networks (network_uuid, name, inner_mtu, policy_ttl_secs, revision, root_key_hex, snapshot_key_hex, ca_cert_pem, ca_key_pem, bootstrap_endpoint_hex, created_at, ip_config_json)
              VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 uuid_hex,
-                primary_cidr,
+                name,
                 i64::from(mtu),
                 DEFAULT_POLICY_TTL_SECS,
                 hex::encode(root_secret),
@@ -621,7 +642,7 @@ impl ControlStore {
         Ok(CreatedNetwork {
             network_id: net_id,
             network_uuid_hex: uuid_hex,
-            cidr: primary_cidr,
+            name: name.to_owned(),
             inner_mtu: mtu,
             ca_cert_pem: ca.cert_pem().to_string(),
             ip_config: normalized_cfg,
@@ -635,10 +656,7 @@ impl ControlStore {
         inner_mtu: Option<u16>,
         bootstrap_endpoint_id: [u8; 32],
     ) -> Result<CreatedNetwork, ControlError> {
-        let parsed_cidr: Ipv4Net = cidr
-            .parse()
-            .map_err(|e| ControlError::BadRequest(format!("invalid CIDR '{cidr}': {e}")))?;
-        let cfg = IpAssignmentConfig::from_legacy_cidr(&parsed_cidr.trunc().to_string());
+        let cfg = IpAssignmentConfig::from_legacy_cidr(cidr);
         self.create_network_with_config(cfg, inner_mtu, bootstrap_endpoint_id)
     }
 
@@ -700,13 +718,12 @@ impl ControlStore {
         if normalized == current_cfg && new_mtu == current_mtu as u16 {
             return Ok(current_rev as u64);
         }
-        let primary_cidr = normalized.primary_ipv4_cidr().unwrap_or("").to_string();
         let cfg_json = serde_json::to_string(&normalized)
             .map_err(|e| ControlError::BadRequest(e.to_string()))?;
 
         tx.execute(
-            "UPDATE networks SET cidr = ?1, inner_mtu = ?2, ip_config_json = ?3 WHERE network_uuid = ?4",
-            params![primary_cidr, i64::from(new_mtu), cfg_json, network_uuid_hex],
+            "UPDATE networks SET inner_mtu = ?1, ip_config_json = ?2 WHERE network_uuid = ?3",
+            params![i64::from(new_mtu), cfg_json, network_uuid_hex],
         )?;
         Self::commit_revision(tx, network_uuid_hex)
     }
@@ -1807,8 +1824,7 @@ impl ControlStore {
         // across concurrent ControlStore connections.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let (cidr, inner_mtu, policy_ttl, mut revision, root_key_hex, snap_key_hex): (
-            String,
+        let (inner_mtu, policy_ttl, mut revision, root_key_hex, snap_key_hex): (
             i64,
             i64,
             i64,
@@ -1816,19 +1832,10 @@ impl ControlStore {
             String,
         ) = tx
             .query_row(
-                "SELECT cidr, inner_mtu, policy_ttl_secs, revision, root_key_hex, snapshot_key_hex
+                "SELECT inner_mtu, policy_ttl_secs, revision, root_key_hex, snapshot_key_hex
                  FROM networks WHERE network_uuid = ?1",
                 params![network_uuid_hex],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?
             .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
@@ -1944,7 +1951,7 @@ impl ControlStore {
             issued_at: now,
             expires_at: now + policy_ttl,
             inner_mtu: inner_mtu as u16,
-            network_cidr: cidr,
+            network_cidr: String::new(),
             members,
             routes,
             ip_config: Some(ip_config),
@@ -2271,7 +2278,7 @@ impl ControlStore {
     pub fn list_networks(&self) -> Result<Vec<NetworkSummary>, ControlError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT network_uuid, cidr, inner_mtu, revision, created_at, root_key_hex, bootstrap_endpoint_hex, ip_config_json,
+            "SELECT network_uuid, name, inner_mtu, revision, created_at, root_key_hex, bootstrap_endpoint_hex, ip_config_json,
                 (SELECT COUNT(*) FROM members WHERE network_uuid = n.network_uuid AND status = 'active'),
                 (SELECT COUNT(*) FROM join_requests WHERE network_uuid = n.network_uuid AND status = 'pending')
              FROM networks n ORDER BY created_at, rowid")?;
@@ -2279,17 +2286,14 @@ impl ControlStore {
         let mut networks = Vec::new();
         while let Some(row) = rows.next()? {
             let network_uuid: String = row.get(0)?;
-            let cidr: String = row.get(1)?;
-            let ip_cfg_json: Option<String> = row.get(7)?;
-            let ip_config = ip_cfg_json
-                .as_deref()
-                .and_then(|j| serde_json::from_str::<IpAssignmentConfig>(j).ok())
-                .unwrap_or_else(|| IpAssignmentConfig::from_legacy_cidr(&cidr));
+            let ip_cfg_json: String = row.get(7)?;
+            let ip_config = serde_json::from_str(&ip_cfg_json)
+                .map_err(|e| ControlError::BadRequest(format!("corrupt ip_config_json: {e}")))?;
             let id = Self::network_id(&network_uuid, row.get(5)?, row.get(6)?)?;
             networks.push(NetworkSummary {
                 network_uuid,
                 network_id: id.encode(),
-                cidr,
+                name: row.get(1)?,
                 inner_mtu: row.get(2)?,
                 revision: row.get(3)?,
                 created_at: row.get(4)?,
@@ -2393,6 +2397,71 @@ impl ControlStore {
             nickname,
         )?;
         self.approve_member(network_uuid_hex, &identity.node_id(), roles, None)
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_pools_preserves_member_prefixes_and_routes() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let cfg = IpAssignmentConfig::from_pool_cidrs(
+            vec!["10.8.0.0/20".into(), "10.9.0.0/24".into()],
+            Vec::new(),
+            false,
+        );
+        let net = store.create_network_with_config(cfg, None, [0; 32])?;
+        let uuid = &net.network_uuid_hex;
+        let id = DeviceIdentity::from_secret_bytes([8; 32]);
+        let (ip, _) = store.ensure_member_approved(uuid, &id, None, vec![MemberRole::Member])?;
+        let expected = net
+            .ip_config
+            .ipv4_pools
+            .iter()
+            .map(|p| p.cidr.parse::<IpNet>().unwrap())
+            .find(|n| n.contains(&IpAddr::V4(ip)))
+            .unwrap();
+        store.approve_route(uuid, "192.168.10.0/24", &id.node_id(), false)?;
+        store.update_network_ip_config(uuid, IpAssignmentConfig::default(), None)?;
+        let snapshot = store.build_signed_snapshot(uuid)?.verify(
+            &net.network_id.key(),
+            Utc::now().timestamp(),
+            None,
+        )?;
+        assert_eq!(
+            snapshot.effective_ip_config(),
+            IpAssignmentConfig::default()
+        );
+        assert_eq!(snapshot.overlay_cidrs(), [expected]);
+        assert_eq!(snapshot.routes[0].cidr, "192.168.10.0/24");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_migration_preserves_explicit_empty_config() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let legacy = store.create_network("10.8.0.0/20", None, [0; 32])?;
+        let empty =
+            store.create_network_with_config(IpAssignmentConfig::default(), None, [0; 32])?;
+        {
+            let mut conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE networks DROP COLUMN name;
+                ALTER TABLE networks ADD COLUMN cidr TEXT NOT NULL DEFAULT '10.8.0.0/20';",
+            )?;
+            conn.execute(
+                "UPDATE networks SET ip_config_json = NULL WHERE network_uuid = ?1",
+                [&legacy.network_uuid_hex],
+            )?;
+            ControlStore::migrate_schema(&mut conn)?;
+            ControlStore::migrate_schema(&mut conn)?;
+        }
+        let networks = store.list_networks()?;
+        assert_eq!(networks[0].ip_config, legacy.ip_config);
+        assert_eq!(networks[1].ip_config, empty.ip_config);
+        Ok(())
     }
 }
 

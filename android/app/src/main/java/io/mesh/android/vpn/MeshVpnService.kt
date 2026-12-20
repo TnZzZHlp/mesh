@@ -394,8 +394,8 @@ class MeshVpnService : VpnService() {
                 val nextDns = config.dnsIp.takeIf { next.dnsEnabled }
                 val nextBypass = loadRules(next)
                 val needsTunRebuild =
-                    needsTunRebuild(buildRoutePlan(config.overlayCidr, subnets, prevDns, prevExit, bypass),
-                        buildRoutePlan(config.overlayCidr, subnets, nextDns, nextExit, nextBypass)) ||
+                    needsTunRebuild(buildRoutePlan(config.overlayCidrs, subnets, prevDns, prevExit, bypass),
+                        buildRoutePlan(config.overlayCidrs, subnets, nextDns, nextExit, nextBypass)) ||
                     dnsServers(config.dnsIp, prev.dnsEnabled, prevExit) !=
                         dnsServers(config.dnsIp, next.dnsEnabled, nextExit) ||
                     prev.splitTunnelMode != next.splitTunnelMode ||
@@ -520,13 +520,12 @@ class MeshVpnService : VpnService() {
                 val exitActive = !profile.exitNodeId.isNullOrBlank()
                 val oldDns = config.dnsIp.takeIf { profile.dnsEnabled }
                 val newDns = nextConfig.dnsIp.takeIf { profile.dnsEnabled }
-                val oldRoutes = buildRoutePlan(config.overlayCidr, appliedSubnets, oldDns, exitActive, bypass)
-                val newRoutes = buildRoutePlan(nextConfig.overlayCidr, targetSubnets, newDns, exitActive, bypass)
+                val oldRoutes = buildRoutePlan(config.overlayCidrs, appliedSubnets, oldDns, exitActive, bypass)
+                val newRoutes = buildRoutePlan(nextConfig.overlayCidrs, targetSubnets, newDns, exitActive, bypass)
                 val configChanged =
                     nextConfig.managedIps != config.managedIps ||
                     nextConfig.mtu != config.mtu ||
-                    nextConfig.overlayCidrs != config.overlayCidrs ||
-                    nextConfig.overlayCidr != config.overlayCidr
+                    nextConfig.overlayCidrs != config.overlayCidrs
                 if ((pendingVpnReconcile || configChanged || oldRoutes != newRoutes) && !vpnPaused) {
                     handle.replaceTunFd(establishFd(profile, nextConfig, targetSubnets, bypass))
                 }

@@ -588,7 +588,6 @@ async fn api_overview(
     Ok(Json(serde_json::json!({
         "network_id": net_id.encode(),
         "network_uuid": uuid,
-        "network_cidr": snap.network_cidr,
         "ip_config": ip_config,
         "rfc4193_prefix": rfc4193_prefix,
         "inner_mtu": snap.inner_mtu,

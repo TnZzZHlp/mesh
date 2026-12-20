@@ -75,7 +75,7 @@ pub fn private_bypass_cidrs() -> Vec<String> {
 const MAX_LEGACY_VPN_ROUTES: usize = 6000;
 #[uniffi::export]
 pub fn compute_android_exit_routes(
-    overlay_cidr: String,
+    overlay_cidrs: Vec<String>,
     approved_subnets: Vec<String>,
     dns_ips: Vec<String>,
     bypass_private: bool,
@@ -86,10 +86,7 @@ pub fn compute_android_exit_routes(
     // pass straight through to add_routes without failing strict IPv4 complement math.
     let mut protected_v4 = Vec::new();
     let mut passthrough_v6 = Vec::new();
-    for cidr in approved_subnets
-        .into_iter()
-        .chain((!overlay_cidr.trim().is_empty()).then_some(overlay_cidr))
-    {
+    for cidr in approved_subnets.into_iter().chain(overlay_cidrs) {
         match cidr.trim().parse::<IpNet>() {
             Ok(IpNet::V4(v4)) => protected_v4.push(v4.trunc().to_string()),
             Ok(IpNet::V6(v6)) => passthrough_v6.push(v6.trunc().to_string()),
@@ -191,7 +188,6 @@ pub struct TunnelConfig {
     pub prefix_len: u8,
     pub managed_ips: Vec<String>,
     pub mtu: u16,
-    pub overlay_cidr: String,
     pub overlay_cidrs: Vec<String>,
     pub approved_subnets: Vec<String>,
     pub dns_ip: String,
@@ -211,10 +207,6 @@ pub fn prepare_tunnel(config: AndroidConfig) -> Result<TunnelConfig, MeshError> 
             .map(ToString::to_string)
             .collect(),
         mtu: prepared.mtu,
-        overlay_cidr: prepared
-            .overlay_cidr
-            .map(|n| n.to_string())
-            .unwrap_or_default(),
         overlay_cidrs: prepared
             .overlay_cidrs
             .iter()
@@ -346,26 +338,17 @@ pub fn start_tunnel(
                     .to_string();
                 let next_prefix_len = primary_v4.map(|n| n.prefix_len()).unwrap_or(0);
                 let next_managed_ips: Vec<String> = ips.iter().map(ToString::to_string).collect();
-                let next_overlay_cidr = overlay_cidrs
-                    .iter()
-                    .find_map(|n| match n {
-                        IpNet::V4(v4) => Some(v4.trunc().to_string()),
-                        IpNet::V6(_) => None,
-                    })
-                    .unwrap_or_default();
                 let next_overlay_cidrs: Vec<String> = overlay_cidrs
                     .iter()
                     .map(|n| n.trunc().to_string())
                     .collect();
                 let diff = cfg.managed_ips != next_managed_ips
                     || cfg.mtu != mtu
-                    || cfg.overlay_cidrs != next_overlay_cidrs
-                    || cfg.overlay_cidr != next_overlay_cidr;
+                    || cfg.overlay_cidrs != next_overlay_cidrs;
                 cfg.virtual_ip = next_virtual_ip;
                 cfg.prefix_len = next_prefix_len;
                 cfg.managed_ips = next_managed_ips;
                 cfg.mtu = mtu;
-                cfg.overlay_cidr = next_overlay_cidr;
                 cfg.overlay_cidrs = next_overlay_cidrs;
                 diff
             };

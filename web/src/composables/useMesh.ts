@@ -149,7 +149,7 @@ export function useMesh(onAuthLost: () => void) {
     return run(async () => {
       const created = await createNetwork(payload)
       setSelected(created.network_uuid)
-    }, `网络 ${payload.cidr || payload.ipv6_cidr || 'IPv6 RFC4193'} 已创建`)
+    }, payload.name ? `网络 ${payload.name} 已创建` : '网络已创建')
   }
 
   async function handleUpdateIpConfig(ipConfig: IpAssignmentConfig, innerMtu?: number) {

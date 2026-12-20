@@ -48,7 +48,6 @@ export interface Overview {
   peer_path_overrides: PeerPathOverride[]
   network_id: string
   network_uuid: string
-  network_cidr: string
   ip_config: IpAssignmentConfig
   rfc4193_prefix: string
   inner_mtu: number
@@ -61,7 +60,7 @@ export interface Overview {
 }
 
 export interface NetworkSummary extends Pick<Overview, 'network_uuid' | 'network_id' | 'inner_mtu' | 'revision' | 'active_members' | 'pending_members' | 'ip_config'> {
-  cidr: string
+  name: string
   created_at: number
 }
 

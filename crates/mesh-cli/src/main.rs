@@ -85,8 +85,7 @@ enum Commands {
     /// One-command turnkey mode: auto-create files in OS data dir, create/reuse network,
     /// start controller + bootstrap, auto-approve self, and bring up TUN
     Host {
-        /// Overlay IPv4 CIDR (used when creating a network on first run)
-        #[arg(long, default_value = "10.203.0.0/24")]
+        #[arg(long = "ipv4-pool", alias = "cidr", default_value = "10.203.0.0/24")]
         cidr: String,
         #[command(flatten)]
         paths: PathArgs,
@@ -270,12 +269,14 @@ enum NetworkCmd {
     Create {
         #[arg(long)]
         db: Option<PathBuf>,
-        #[arg(long, default_value = "10.203.0.0/24")]
-        cidr: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long = "ipv4-pool", alias = "cidr")]
+        ipv4_pools: Vec<String>,
         #[arg(long)]
         ipv6_rfc4193: bool,
-        #[arg(long)]
-        ipv6_cidr: Option<String>,
+        #[arg(long = "ipv6-pool", alias = "ipv6-cidr")]
+        ipv6_pools: Vec<String>,
         #[arg(long)]
         mtu: Option<u16>,
     },
@@ -781,9 +782,10 @@ async fn main() -> Result<()> {
             NetworkCmd::Qr(args) => onboarding::print_qr(args)?,
             NetworkCmd::Create {
                 db,
-                cidr,
+                name,
+                ipv4_pools,
                 ipv6_rfc4193,
-                ipv6_cidr,
+                ipv6_pools,
                 mtu,
             } => {
                 let db_path = db.unwrap_or_else(default_db_path);
@@ -793,20 +795,23 @@ async fn main() -> Result<()> {
                     std::fs::create_dir_all(parent)?;
                 }
                 let store = ControlStore::open(&db_path)?;
-                let mut cfg = mesh_protocol::IpAssignmentConfig::from_legacy_cidr(&cidr);
-                cfg.ipv6_rfc4193 = ipv6_rfc4193;
-                if let Some(v6) = ipv6_cidr {
-                    cfg.ipv6_auto_assign = true;
-                    cfg.ipv6_pools.push(mesh_protocol::Ipv6Pool {
-                        cidr: v6,
-                        start: None,
-                        end: None,
-                    });
-                }
-                let created = store.create_network_with_config(cfg, mtu, [0u8; 32])?;
+                let cfg = mesh_protocol::IpAssignmentConfig::from_pool_cidrs(
+                    ipv4_pools,
+                    ipv6_pools,
+                    ipv6_rfc4193,
+                );
+                let created = store.create_named_network(&name, cfg, mtu, [0u8; 32])?;
                 println!("Network ID:   {}", created.network_id);
                 println!("Network UUID: {}", created.network_uuid_hex);
-                println!("CIDR:         {}", created.cidr);
+                if !created.name.is_empty() {
+                    println!("Name:         {}", created.name);
+                }
+                for pool in &created.ip_config.ipv4_pools {
+                    println!("IPv4 pool:    {}", pool.cidr);
+                }
+                for pool in &created.ip_config.ipv6_pools {
+                    println!("IPv6 pool:    {}", pool.cidr);
+                }
                 println!("IPv6 RFC4193: {}", created.ip_config.ipv6_rfc4193);
                 println!("Inner MTU:    {}", created.inner_mtu);
                 println!("Database:     {}", db_path.display());

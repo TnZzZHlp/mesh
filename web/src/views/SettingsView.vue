@@ -251,14 +251,6 @@ async function saveIpConfig() {
             end: p.end.trim() || null,
         })),
     };
-    if (!cfg.ipv4_pools.length && !cfg.ipv6_rfc4193 && !cfg.ipv6_pools.length) {
-        await props.mesh.run(async () => {
-            throw new Error(
-                "请至少保留一个 IPv4 地址池、IPv6 地址池或启用 RFC4193",
-            );
-        });
-        return;
-    }
     const ok = await props.mesh.handleUpdateIpConfig(
         cfg,
         mtuDirty.value ? parsedMtu.value : undefined,
@@ -303,7 +295,7 @@ async function confirmDeleteKey() {
         <section v-if="mesh.overview.value" class="card">
             <div class="peer-head">
                 <div>
-                    <h2>IP 分配与网段池</h2>
+                    <h2>IP 分配与地址池</h2>
                     <p class="sub">
                         随时修改地址池与 IPv6 策略；修改不会影响已有成员
                         IP，仅作用于新成员或手动自动分配
@@ -600,8 +592,8 @@ async function confirmDeleteKey() {
                 <table>
                     <thead>
                         <tr>
-                            <th>主网段 / IPv6</th>
-                            <th>UUID</th>
+                            <th>网络名称</th>
+                            <th>Network ID</th>
                             <th>活跃 / 待审</th>
                             <th>MTU</th>
                             <th>Revision</th>
@@ -613,25 +605,11 @@ async function confirmDeleteKey() {
                             v-for="n in mesh.choices.value"
                             :key="n.network_uuid"
                         >
-                            <td class="mono">
-                                <strong>{{
-                                    n.cidr ||
-                                    (n.ip_config?.ipv6_rfc4193 ||
-                                    n.ip_config?.ipv6_pools?.length
-                                        ? "仅 IPv6"
-                                        : "未配置网段")
-                                }}</strong>
-                                <span
-                                    v-if="
-                                        n.ip_config?.ipv6_rfc4193 ||
-                                        n.ip_config?.ipv6_pools?.length
-                                    "
-                                    class="tag tag-v6"
-                                    >IPv6</span
-                                >
+                            <td :title="n.name">
+                                {{ n.name || "未命名网络" }}
                             </td>
-                            <td class="mono muted" :title="n.network_uuid">
-                                {{ n.network_uuid.slice(0, 12) }}…
+                            <td class="mono muted" :title="n.network_id">
+                                {{ n.network_id.slice(0, 18) }}…
                             </td>
                             <td class="mono">
                                 {{ n.active_members }} / {{ n.pending_members }}

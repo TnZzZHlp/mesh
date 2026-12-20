@@ -16,7 +16,7 @@ fn bypass_plans() {
     assert!(normalize_bypass_cidrs(vec!["::1".into()]).is_err());
     let plan = |modern, raw| {
         compute_android_exit_routes(
-            "10.203.0.0/24".into(),
+            vec!["10.203.0.0/24".into(), "10.204.0.0/24".into()],
             vec!["192.168.2.0/24".into()],
             vec!["8.8.8.8".into()],
             true,
@@ -33,7 +33,12 @@ fn bypass_plans() {
         };
         let s =
             mesh_tun::Ipv4RangeSet::new(&mesh_tun::parse_bypass_text(&nets.join(",")).ipv4_nets);
-        for ip in [[8, 8, 8, 8], [10, 203, 0, 2], [192, 168, 2, 1]] {
+        for ip in [
+            [8, 8, 8, 8],
+            [10, 203, 0, 2],
+            [10, 204, 0, 2],
+            [192, 168, 2, 1],
+        ] {
             assert_ne!(s.contains(ip.into()), modern)
         }
         assert_eq!(s.contains([10, 1, 2, 3].into()), modern);
@@ -42,7 +47,7 @@ fn bypass_plans() {
     }
     // Even with bypass_private=false and adjacent 126.0.0.0/8 bypassed, legacy complement must not emit 127.0.0.0/8
     let legacy = compute_android_exit_routes(
-        "10.203.0.0/24".into(),
+        vec!["10.203.0.0/24".into()],
         vec![],
         vec!["8.8.8.8".into()],
         false,
@@ -168,7 +173,7 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
     assert_eq!(config.virtual_ip, ip.to_string());
     assert_eq!(config.prefix_len, 24);
     assert_eq!(config.mtu, DEFAULT_INNER_MTU);
-    assert_eq!(config.overlay_cidr, "10.203.0.0/24");
+    assert_eq!(config.overlay_cidrs, ["10.203.0.0/24"]);
     assert_eq!(config.approved_subnets, ["192.168.20.0/24"]);
     assert_eq!(config.dns_ip, "169.254.203.53");
     let (tx, rx) = mpsc::channel();

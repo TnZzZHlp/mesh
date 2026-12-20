@@ -155,7 +155,7 @@ impl NodeRuntimeHandle {
         let st = &self.diagnostics;
         let snap = st.snapshot.read().await;
         serde_json::json!({
-            "network_cidr": snap.network_cidr,
+            "overlay_cidrs": snap.overlay_cidrs().iter().map(ToString::to_string).collect::<Vec<_>>(),
             "revision": snap.revision,
             "routes": snap.routes
         })

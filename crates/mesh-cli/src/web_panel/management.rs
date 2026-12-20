@@ -168,6 +168,7 @@ pub(super) async fn list_networks(State(st): State<WebState>, headers: HeaderMap
 
 #[derive(Deserialize)]
 pub(super) struct NewNetwork {
+    name: Option<String>,
     #[serde(default)]
     cidr: Option<String>,
     #[serde(default)]
@@ -187,61 +188,33 @@ impl NewNetwork {
         {
             return Err(invalid("MTU must be between 576 and 1500"));
         }
-        let ip_config = if let Some(cfg) = self.ip_config {
-            cfg
-        } else {
-            let mut ipv4_pools = Vec::new();
-            if let Some(raw_v4) = self
-                .cidr
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let cidr = raw_v4.parse::<ipnet::Ipv4Net>().map_err(invalid)?;
-                if cidr.prefix_len() == 0 {
-                    return Err(invalid("Overlay cannot cover all IPv4 addresses"));
-                }
-                ipv4_pools.push(mesh_protocol::Ipv4Pool {
-                    cidr: cidr.trunc().to_string(),
-                    start: None,
-                    end: None,
-                });
-            }
-            let mut ipv6_pools = Vec::new();
-            if let Some(raw_v6) = self
-                .ipv6_cidr
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let cidr = raw_v6.parse::<ipnet::Ipv6Net>().map_err(invalid)?;
-                ipv6_pools.push(mesh_protocol::Ipv6Pool {
-                    cidr: cidr.trunc().to_string(),
-                    start: None,
-                    end: None,
-                });
-            }
-            let rfc4193 = self.ipv6_rfc4193.unwrap_or(false);
-            if ipv4_pools.is_empty() && ipv6_pools.is_empty() && !rfc4193 {
-                return Err(invalid("请至少配置一个 IPv4 网段、IPv6 网段或启用 RFC4193"));
-            }
-            mesh_protocol::IpAssignmentConfig {
-                ipv4_auto_assign: !ipv4_pools.is_empty(),
-                ipv4_pools,
-                ipv6_rfc4193: rfc4193,
-                ipv6_auto_assign: !ipv6_pools.is_empty(),
-                ipv6_pools,
-            }
-        };
+        let ip_config = self.ip_config.unwrap_or_else(|| {
+            mesh_protocol::IpAssignmentConfig::from_pool_cidrs(
+                self.cidr
+                    .filter(|s| !s.trim().is_empty())
+                    .into_iter()
+                    .collect(),
+                self.ipv6_cidr
+                    .filter(|s| !s.trim().is_empty())
+                    .into_iter()
+                    .collect(),
+                self.ipv6_rfc4193.unwrap_or(false),
+            )
+        });
         let mut endpoint = [0; 32];
         rand::rng().fill_bytes(&mut endpoint);
         let network = store
-            .create_network_with_config(ip_config, self.inner_mtu, endpoint)
+            .create_named_network(
+                self.name.as_deref().unwrap_or_default(),
+                ip_config,
+                self.inner_mtu,
+                endpoint,
+            )
             .map_err(invalid)?;
         Ok(Json(serde_json::json!({
             "network_uuid": network.network_uuid_hex,
             "network_id": network.network_id.encode(),
-            "cidr": network.cidr,
+            "name": network.name,
             "inner_mtu": network.inner_mtu,
             "ip_config": network.ip_config
         })))
@@ -682,6 +655,7 @@ mod tests {
         let store = ControlStore::open_in_memory().unwrap();
         let create = |cidr: &str, inner_mtu| {
             NewNetwork {
+                name: None,
                 cidr: Some(cidr.into()),
                 ipv6_rfc4193: None,
                 ipv6_cidr: None,

@@ -10,7 +10,9 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use mesh_protocol::{DEFAULT_INNER_MTU, IPV6_MIN_MTU};
+use mesh_protocol::DEFAULT_INNER_MTU;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use mesh_protocol::IPV6_MIN_MTU;
 use tracing::warn;
 use tun_rs::AsyncDevice;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -386,6 +388,13 @@ impl MeshTun {
             .unwrap_or(Ipv4Addr::UNSPECIFIED)
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn reconcile_ips(&self, desired: &[IpNet]) -> Result<(), TunError> {
+        *self.local_ips.lock().unwrap() = desired.to_vec();
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     /// Hot-reload the local TUN interface IPv4/IPv6 addresses without recreating the TUN fd.
     /// Handles prefix-only changes safely (remove old prefix before adding new prefix) and
     /// checks local interface conflicts before adding new addresses.
@@ -543,6 +552,7 @@ impl MeshTun {
         if *current == mtu {
             return Ok(());
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.owned_routes.is_some() {
             set_tun_mtu(&self.dev, &self.name, mtu)?;
         }
@@ -1018,13 +1028,13 @@ fn set_tun_mtu(dev: &AsyncDevice, iface: &str, mtu: u16) -> Result<(), TunError>
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
 fn set_tun_mtu(dev: &AsyncDevice, _iface: &str, mtu: u16) -> Result<(), TunError> {
     dev.set_mtu(mtu)
         .map_err(|e| TunError::Device(format!("set TUN MTU {mtu}: {e}")))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
 fn add_tun_address(dev: &AsyncDevice, _iface: &str, net: IpNet) -> Result<(), TunError> {
     let res = match net {
         IpNet::V4(v4) => dev.add_address_v4(v4.addr(), v4.prefix_len()),
@@ -1033,7 +1043,7 @@ fn add_tun_address(dev: &AsyncDevice, _iface: &str, net: IpNet) -> Result<(), Tu
     res.map_err(|e| TunError::Device(format!("add TUN address {net}: {e}")))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
 fn remove_tun_address(dev: &AsyncDevice, _iface: &str, net: IpNet) -> Result<(), TunError> {
     dev.remove_address(net.addr())
         .map_err(|e| TunError::Device(format!("remove TUN address {net}: {e}")))

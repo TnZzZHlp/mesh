@@ -5,7 +5,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use mesh_protocol::{
     IPV6_MIN_MTU, IpAssignmentConfig, Ipv4Pool, Ipv6Pool, NodeId, rfc4193_address, rfc4193_prefix,
 };
-use rand::RngExt;
+use rand::{RngExt, seq::SliceRandom};
 
 use crate::error::ControlError;
 
@@ -91,11 +91,6 @@ pub fn validate_and_normalize_ip_config(
         return Err(ControlError::BadRequest(format!(
             "IPv6 requires inner_mtu >= {IPV6_MIN_MTU} (got {inner_mtu})"
         )));
-    }
-    if cfg.ipv4_pools.is_empty() && !cfg.ipv6_rfc4193 && cfg.ipv6_pools.is_empty() {
-        return Err(ControlError::BadRequest(
-            "network must configure at least one IPv4 pool, IPv6 pool, or RFC4193".into(),
-        ));
     }
     if cfg.ipv4_pools.len() > 16 || cfg.ipv6_pools.len() > 16 {
         return Err(ControlError::BadRequest(
@@ -328,7 +323,9 @@ pub fn allocate_random_v4(
         return None;
     }
     let mut rng = rand::rng();
-    for pool in &cfg.ipv4_pools {
+    let mut pools: Vec<_> = cfg.ipv4_pools.iter().collect();
+    pools.shuffle(&mut rng);
+    for pool in pools {
         let Ok(net) = pool.cidr.parse::<Ipv4Net>() else {
             continue;
         };
@@ -370,7 +367,9 @@ pub fn allocate_random_v6(
         return None;
     }
     let mut rng = rand::rng();
-    for pool in &cfg.ipv6_pools {
+    let mut pools: Vec<_> = cfg.ipv6_pools.iter().collect();
+    pools.shuffle(&mut rng);
+    for pool in pools {
         let Ok(net) = pool.cidr.parse::<Ipv6Net>() else {
             continue;
         };

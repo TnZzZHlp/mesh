@@ -127,7 +127,6 @@ pub struct PreparedTunnel {
     pub prefix_len: u8,
     pub managed_ips: Vec<IpNet>,
     pub mtu: u16,
-    pub overlay_cidr: Option<Ipv4Net>,
     pub overlay_cidrs: Vec<IpNet>,
     pub approved_subnets: BTreeSet<IpNet>,
 }
@@ -279,16 +278,11 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
         state.save(&args.state_path)?;
     }
     let _ = virtual_ip;
-    let overlay_cidr = overlay_cidrs.iter().find_map(|n| match n {
-        IpNet::V4(v4) => Some(*v4),
-        IpNet::V6(_) => None,
-    });
     let tunnel = PreparedTunnel {
         virtual_ip: effective_v4,
         prefix_len: effective_prefix,
         managed_ips,
         mtu: initial_snapshot.inner_mtu,
-        overlay_cidr,
         overlay_cidrs,
         approved_subnets,
     };

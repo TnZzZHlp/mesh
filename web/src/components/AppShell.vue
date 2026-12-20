@@ -31,7 +31,7 @@ const navItems: NavItem[] = [
 const networkOptions = computed(() =>
   props.mesh.choices.value.map(n => ({
     value: n.network_uuid,
-    label: `${n.cidr || (n.ip_config?.ipv6_rfc4193 || n.ip_config?.ipv6_pools?.length ? '仅 IPv6' : '未配置')} · ${n.network_uuid.slice(0, 8)}`,
+    label: `${n.name || '未命名网络'} · ${n.network_uuid.slice(0, 8)}`,
     sub: `${n.active_members} 成员`,
   }))
 )
@@ -118,7 +118,7 @@ const networkOptions = computed(() =>
       <main class="content">
         <div v-if="mesh.initialized.value && !mesh.choices.value.length" class="empty-hero">
           <h2>还没有 Mesh 网络</h2>
-          <p>创建一个虚拟网段以生成 Network ID 并开始接入节点。</p>
+          <p>创建网络后即可获取 Network ID。</p>
           <button type="button" class="primary" @click="createOpen = true">创建第一个网络</button>
         </div>
         <slot v-else />

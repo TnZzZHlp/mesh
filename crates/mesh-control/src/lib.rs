@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(rev2, 2);
         let (cfg, mtu) = store.get_network_ip_config(uuid).unwrap();
         assert_eq!(mtu, 1280);
-        assert_eq!(cfg.primary_ipv4_cidr(), Some("10.70.0.0/24"));
+        assert_eq!(cfg.ipv4_pools[0].cidr, "10.70.0.0/24");
 
         // Enable IPv6 RFC4193 -> lowering MTU below 1280 MUST fail.
         let mut v6_cfg = cfg.clone();
