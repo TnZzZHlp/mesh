@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import type { MeshStore } from "@/composables/useMesh";
-import type { IpAssignmentConfig, PasskeySummary, Status } from "@/types/mesh";
+import type { IpAssignmentConfig, NetworkSummary, PasskeySummary, Status } from "@/types/mesh";
 import ModalDialog from "@/components/ModalDialog.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import CreateNetworkModal from "@/components/CreateNetworkModal.vue";
@@ -12,6 +12,8 @@ const addKeyOpen = ref(false);
 const keyLabel = ref("");
 const deletingKey = ref<PasskeySummary>();
 const createNetOpen = ref(false);
+const renamingNet = ref<NetworkSummary>();
+const renameInput = ref("");
 
 // Dynamic IP assignment & pool editor state
 const ipv4Auto = ref(true);
@@ -276,6 +278,27 @@ async function confirmDeleteKey() {
     if (await props.mesh.handleDeletePasskey(target.id, target.label)) {
         deletingKey.value = undefined;
     }
+}
+
+function openRenameNet(net: NetworkSummary) {
+    renamingNet.value = net;
+    renameInput.value = net.name ?? "";
+}
+
+function closeRenameNet() {
+    renamingNet.value = undefined;
+    renameInput.value = "";
+}
+
+async function submitRenameNet() {
+    const target = renamingNet.value;
+    if (!target) return;
+    const trimmed = renameInput.value.trim();
+    const ok = await props.mesh.run(
+        () => props.mesh.api.value.updateName(trimmed, target.network_uuid),
+        trimmed ? `已将网络重命名为「${trimmed}」` : "已清除网络名称",
+    );
+    if (ok) closeRenameNet();
 }
 </script>
 
@@ -617,6 +640,14 @@ async function confirmDeleteKey() {
                             <td class="mono">{{ n.inner_mtu }}</td>
                             <td class="mono">#{{ n.revision }}</td>
                             <td class="col-actions">
+                                <button
+                                    type="button"
+                                    class="btn-xs"
+                                    :disabled="mesh.busy.value"
+                                    @click="openRenameNet(n)"
+                                >
+                                    重命名
+                                </button>
                                 <span
                                     v-if="
                                         n.network_uuid === mesh.selected.value
@@ -639,6 +670,51 @@ async function confirmDeleteKey() {
                 </table>
             </div>
         </section>
+
+        <!-- Rename Network Modal -->
+        <ModalDialog
+            :open="!!renamingNet"
+            title="修改网络名称"
+            width="420px"
+            @close="closeRenameNet"
+        >
+            <form
+                v-if="renamingNet"
+                class="form-stack"
+                @submit.prevent="submitRenameNet"
+            >
+                <div class="info-box">
+                    <strong>{{ renamingNet.name || "未命名网络" }}</strong>
+                    <code class="mono">{{ renamingNet.network_uuid }}</code>
+                </div>
+                <label class="field">
+                    <span>网络名称（最多 80 字符，留空则清除名称）</span>
+                    <input
+                        v-model="renameInput"
+                        maxlength="80"
+                        placeholder="例如 家庭内网 / Production"
+                        :disabled="mesh.busy.value"
+                    />
+                    <small>仅修改展示名称，不影响 Network ID、密钥或已连接节点</small>
+                </label>
+                <div class="modal-actions">
+                    <button
+                        type="button"
+                        :disabled="mesh.busy.value"
+                        @click="closeRenameNet"
+                    >
+                        取消
+                    </button>
+                    <button
+                        type="submit"
+                        class="primary"
+                        :disabled="mesh.busy.value"
+                    >
+                        保存名称
+                    </button>
+                </div>
+            </form>
+        </ModalDialog>
 
         <!-- Add Passkey Modal -->
         <ModalDialog

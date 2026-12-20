@@ -28,13 +28,19 @@ pub(super) fn map_control_error(error: mesh_control::ControlError) -> ApiError {
         mesh_control::ControlError::NetworkNotFound(_) => {
             api_error(StatusCode::NOT_FOUND, "Network not found")
         }
+        mesh_control::ControlError::MemberNotFound(_) => {
+            api_error(StatusCode::NOT_FOUND, "Member not found")
+        }
         mesh_control::ControlError::BadRequest(msg) => api_error(StatusCode::BAD_REQUEST, msg),
         mesh_control::ControlError::Conflict(msg) => api_error(StatusCode::CONFLICT, msg),
+        mesh_control::ControlError::IpPoolExhausted(msg) => {
+            api_error(StatusCode::CONFLICT, &format!("IP pool exhausted: {msg}"))
+        }
         _ => internal(error),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(super) struct NetworkQuery {
     network: Option<String>,
 }
@@ -273,6 +279,38 @@ pub(super) async fn update_network_mtu(
         "inner_mtu": body.inner_mtu,
         "revision": rev
     })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct NetworkNameUpdate {
+    name: String,
+}
+
+fn rename_network_response(
+    store: &ControlStore,
+    uuid: &str,
+    name: &str,
+) -> Reply {
+    let saved = store
+        .update_network_name(uuid, name)
+        .map_err(map_control_error)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "network_uuid": uuid,
+        "name": saved
+    })))
+}
+
+pub(super) async fn update_network_name(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<NetworkQuery>,
+    Json(body): Json<NetworkNameUpdate>,
+) -> Reply {
+    st.require_auth(&headers)?;
+    let store = st.store()?;
+    let uuid = query.resolve_strict(&store)?;
+    rename_network_response(&store, &uuid, &body.name)
 }
 
 #[derive(Deserialize)]
@@ -676,6 +714,32 @@ mod tests {
         assert_eq!(query.resolve(&store).unwrap(), id);
         assert_eq!(
             resolve(Some("missing".into())).unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn rename_network_validates_and_updates_name() {
+        let store = ControlStore::open_in_memory().unwrap();
+        let net = store.create_network("10.10.0.0/24", None, [1; 32]).unwrap();
+        let uuid = &net.network_uuid_hex;
+
+        let ok = rename_network_response(&store, uuid, "  Prod Mesh  ")
+            .unwrap()
+            .0;
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["name"], "Prod Mesh");
+
+        assert_eq!(
+            rename_network_response(&store, uuid, &"x".repeat(81))
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            rename_network_response(&store, &"ee".repeat(16), "Ghost")
+                .unwrap_err()
+                .0,
             StatusCode::NOT_FOUND
         );
     }

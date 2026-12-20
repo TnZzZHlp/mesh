@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { MeshStore } from '@/composables/useMesh'
 import { useRouter } from '@/composables/useRouter'
 import type { Member, MemberRole } from '@/types/mesh'
@@ -19,6 +19,7 @@ async function raiseMtuForIpv6() {
 function goToMtuSettings() {
   approving.value = undefined
   editing.value = undefined
+  restoring.value = undefined
   navigate('settings')
 }
 
@@ -44,10 +45,22 @@ let editSessionToken = 0
 // Revoke confirm state
 const revoking = ref<Member>()
 
+// Restore modal state
+const restoring = ref<Member>()
+const restoreIpsInput = ref('')
+const restoreNetworkUuid = ref<string>()
+
+watch(() => props.mesh.selected.value, () => {
+  approving.value = undefined
+  closeEdit()
+  revoking.value = undefined
+  closeRestore()
+})
+
 const counts = computed(() => {
   const all = props.mesh.members.value
   return {
-    all: all.length,
+    all: all.filter(m => m.status !== 'revoked').length,
     pending: all.filter(m => m.status === 'pending').length,
     active: all.filter(m => m.status === 'active').length,
     revoked: all.filter(m => m.status === 'revoked').length,
@@ -57,7 +70,11 @@ const counts = computed(() => {
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
   return props.mesh.members.value.filter(m => {
-    if (tab.value !== 'all' && m.status !== tab.value) return false
+    if (tab.value === 'all') {
+      if (m.status === 'revoked') return false
+    } else if (m.status !== tab.value) {
+      return false
+    }
     if (!q) return true
     return (
       (m.nickname ?? '').toLowerCase().includes(q)
@@ -170,6 +187,36 @@ async function confirmRevoke() {
   )
   if (ok) revoking.value = undefined
 }
+
+function openRestore(m: Member) {
+  restoring.value = m
+  restoreIpsInput.value = ''
+  restoreNetworkUuid.value = props.mesh.selected.value
+}
+
+function closeRestore() {
+  restoring.value = undefined
+  restoreIpsInput.value = ''
+  restoreNetworkUuid.value = undefined
+}
+
+async function submitRestore() {
+  const target = restoring.value
+  if (!target) return
+  if (restoreNetworkUuid.value && restoreNetworkUuid.value !== props.mesh.selected.value) {
+    closeRestore()
+    return
+  }
+  const fixedIps = restoreIpsInput.value
+    .split(/[\s,]+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  const ok = await props.mesh.run(
+    () => props.mesh.api.value.restore(target.node_id, fixedIps.length ? fixedIps : undefined),
+    `已恢复 ${target.nickname || target.short_id}`
+  )
+  if (ok) closeRestore()
+}
 </script>
 
 <template>
@@ -185,7 +232,7 @@ async function confirmRevoke() {
       <div class="tabs" role="tablist">
         <button
           v-for="item in ([
-            ['all', '全部'],
+            ['all', '当前成员'],
             ['pending', '待审批'],
             ['active', '活跃'],
             ['revoked', '已撤销'],
@@ -243,6 +290,9 @@ async function confirmRevoke() {
                 <template v-else-if="m.status === 'active'">
                   <button type="button" class="btn-xs" :disabled="mesh.busy.value" @click="openEdit(m)">编辑</button>
                   <button type="button" class="btn-xs btn-danger-ghost" :disabled="mesh.busy.value" @click="revoking = m">撤销</button>
+                </template>
+                <template v-else-if="m.status === 'revoked'">
+                  <button type="button" class="primary btn-xs" :disabled="mesh.busy.value" @click="openRestore(m)">恢复</button>
                 </template>
                 <span v-else class="muted">—</span>
               </td>
@@ -358,6 +408,39 @@ async function confirmRevoke() {
         <div class="modal-actions">
           <button type="button" :disabled="mesh.busy.value" @click="closeEdit">取消</button>
           <button type="submit" class="primary" :disabled="mesh.busy.value || previewBusy">保存修改</button>
+        </div>
+      </form>
+    </ModalDialog>
+
+    <!-- Restore Modal -->
+    <ModalDialog :open="!!restoring" title="恢复已撤销成员" width="460px" @close="closeRestore">
+      <form v-if="restoring" class="form-stack" @submit.prevent="submitRestore">
+        <div class="info-box">
+          <strong>{{ restoring.nickname || '未命名节点' }}</strong>
+          <code class="mono">{{ restoring.node_id }}</code>
+        </div>
+        <div v-if="mesh.overview.value && mesh.overview.value.inner_mtu < 1280" class="callout callout-warn">
+          <div>
+            <strong>当前网络 Inner MTU 为 {{ mesh.overview.value.inner_mtu }} B</strong>
+            <span>分配 IPv6 地址前需先将网络 MTU 提升至 ≥ 1280 B。</span>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="primary btn-xs" :disabled="mesh.busy.value" @click="raiseMtuForIpv6">
+              一键设为 1280
+            </button>
+            <button type="button" class="btn-xs" :disabled="mesh.busy.value" @click="goToMtuSettings">
+              前往设置
+            </button>
+          </div>
+        </div>
+        <label class="field">
+          <span>固定 Managed IPs（可选，多个用逗号或空格分隔）</span>
+          <input v-model="restoreIpsInput" placeholder="留空自动恢复原 IP 或按地址池分配" :disabled="mesh.busy.value">
+          <small>将保留原昵称与角色，节点恢复后可重新接入并续期凭据</small>
+        </label>
+        <div class="modal-actions">
+          <button type="button" :disabled="mesh.busy.value" @click="closeRestore">取消</button>
+          <button type="submit" class="primary" :disabled="mesh.busy.value">确认恢复</button>
         </div>
       </form>
     </ModalDialog>

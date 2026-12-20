@@ -314,6 +314,50 @@ fn v6_usable_bounds(net: Ipv6Net) -> (Ipv6Addr, Ipv6Addr) {
     (Ipv6Addr::from(min), Ipv6Addr::from(max))
 }
 
+/// If `ip` falls inside an enabled IPv4 pool's usable `[start, end]` range and is not protected,
+/// returns that pool's prefix length.
+pub(crate) fn match_ipv4_pool_prefix(cfg: &IpAssignmentConfig, ip: Ipv4Addr) -> Option<u8> {
+    if is_protected_ip(IpAddr::V4(ip)) {
+        return None;
+    }
+    let ip_u32 = u32::from(ip);
+    for pool in &cfg.ipv4_pools {
+        let Ok(net) = pool.cidr.parse::<Ipv4Net>() else {
+            continue;
+        };
+        let trunc = net.trunc();
+        let (min_host, max_host) = v4_usable_bounds(trunc);
+        let start = u32::from(pool.start.unwrap_or(min_host)).max(u32::from(min_host));
+        let end = u32::from(pool.end.unwrap_or(max_host)).min(u32::from(max_host));
+        if start <= end && ip_u32 >= start && ip_u32 <= end {
+            return Some(trunc.prefix_len());
+        }
+    }
+    None
+}
+
+/// If `ip` falls inside an enabled custom IPv6 pool's usable `[start, end]` range and is not
+/// protected, returns that pool's prefix length.
+pub(crate) fn match_ipv6_pool_prefix(cfg: &IpAssignmentConfig, ip: Ipv6Addr) -> Option<u8> {
+    if is_protected_ip(IpAddr::V6(ip)) {
+        return None;
+    }
+    let ip_u128 = u128::from(ip);
+    for pool in &cfg.ipv6_pools {
+        let Ok(net) = pool.cidr.parse::<Ipv6Net>() else {
+            continue;
+        };
+        let trunc = net.trunc();
+        let (min_host, max_host) = v6_usable_bounds(trunc);
+        let start = u128::from(pool.start.unwrap_or(min_host)).max(u128::from(min_host));
+        let end = u128::from(pool.end.unwrap_or(max_host)).min(u128::from(max_host));
+        if start <= end && ip_u128 >= start && ip_u128 <= end {
+            return Some(trunc.prefix_len());
+        }
+    }
+    None
+}
+
 /// Randomly allocate one unused IPv4 from `cfg.ipv4_pools` (ZeroTier-style random allocation).
 pub fn allocate_random_v4(
     cfg: &IpAssignmentConfig,

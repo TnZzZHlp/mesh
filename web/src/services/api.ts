@@ -66,9 +66,16 @@ export function networkApi(uuid: string) {
       change('network/ip-config', { ip_config, inner_mtu }),
     updateMtu: (inner_mtu: number) =>
       change('network/mtu', { inner_mtu }),
+    updateName: (name: string, targetUuid?: string) =>
+      post<{ ok: boolean; network_uuid: string; name: string }>(
+        'network/name' + (targetUuid ? '?network=' + encodeURIComponent(targetUuid) : query),
+        { name }
+      ),
     approve: (id: string, fixed_ips?: string[]) =>
       change('members/' + id + '/approve', fixed_ips?.length ? { fixed_ips } : {}),
     revoke: (id: string) => change('members/' + id + '/revoke'),
+    restore: (id: string, fixed_ips?: string[]) =>
+      change('members/' + id + '/restore', fixed_ips?.length ? { fixed_ips } : {}),
     updateMember: (id: string, nickname: string, roles: MemberRole[], managed_ips?: string[]) =>
       change('members/' + id + '/update', { nickname, roles, managed_ips }),
     autoAssignMemberIps: (id: string, current_ips?: string[]) =>

@@ -160,6 +160,14 @@ enum Commands {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Shortcut: restore (un-revoke) a previously revoked member on this host's default network
+    Restore {
+        node_id: NodeId,
+        #[arg(long = "ip", alias = "fixed-ip")]
+        fixed_ips: Vec<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Manage this device's long-term Ed25519 identity
     Identity {
         #[command(subcommand)]
@@ -289,6 +297,15 @@ enum NetworkCmd {
         #[arg(long)]
         mtu: u16,
     },
+    /// Rename an existing network (empty name clears the display name)
+    Rename {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        network_uuid: Option<String>,
+        #[arg(long)]
+        name: String,
+    },
     /// Bootstrap and submit a signed join request to a network
     Join {
         #[arg(long)]
@@ -346,6 +363,16 @@ enum MemberCmd {
         network_uuid: Option<String>,
         #[arg(long)]
         node_id: NodeId,
+    },
+    Restore {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        network_uuid: Option<String>,
+        #[arg(long)]
+        node_id: NodeId,
+        #[arg(long = "ip", alias = "fixed-ip")]
+        fixed_ips: Vec<String>,
     },
 }
 
@@ -763,6 +790,25 @@ async fn main() -> Result<()> {
             let rev = store.revoke_member(&uuid, &node_id)?;
             println!("Revoked {node_id} (revision {rev})");
         }
+        Commands::Restore {
+            node_id,
+            fixed_ips,
+            data_dir,
+        } => {
+            let db = data_dir
+                .map(|d| d.join("control.db"))
+                .unwrap_or_else(default_db_path);
+            let store = ControlStore::open(&db)?;
+            let uuid = resolve_default_network_uuid(&store, None)?;
+            let fixed = (!fixed_ips.is_empty()).then_some(fixed_ips);
+            let (ips, rev) = store.restore_member(&uuid, &node_id, fixed)?;
+            let joined = ips
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("Restored {node_id} -> [{joined}] (revision {rev})");
+        }
         Commands::Identity { action } => match action {
             IdentityCmd::Init { path } => {
                 let p = path.unwrap_or_else(default_identity_path);
@@ -832,6 +878,21 @@ async fn main() -> Result<()> {
                     println!("Inner MTU:    {old_mtu} -> {mtu}");
                 }
                 println!("Revision:     {rev}");
+            }
+            NetworkCmd::Rename {
+                db,
+                network_uuid,
+                name,
+            } => {
+                let db_path = db.unwrap_or_else(default_db_path);
+                let store = ControlStore::open(&db_path)?;
+                let uuid = resolve_unique_network_uuid(&store, network_uuid)?;
+                let saved = store.update_network_name(&uuid, &name)?;
+                println!("Network UUID: {uuid}");
+                println!(
+                    "Name:         {}",
+                    if saved.is_empty() { "(cleared)" } else { &saved }
+                );
             }
             NetworkCmd::Join {
                 network_id,
@@ -925,6 +986,23 @@ async fn main() -> Result<()> {
                 let uuid = resolve_default_network_uuid(&store, network_uuid)?;
                 let rev = store.revoke_member(&uuid, &node_id)?;
                 println!("Revoked {node_id} (revision {rev})");
+            }
+            MemberCmd::Restore {
+                db,
+                network_uuid,
+                node_id,
+                fixed_ips,
+            } => {
+                let store = ControlStore::open(db.unwrap_or_else(default_db_path))?;
+                let uuid = resolve_default_network_uuid(&store, network_uuid)?;
+                let fixed = (!fixed_ips.is_empty()).then_some(fixed_ips);
+                let (ips, rev) = store.restore_member(&uuid, &node_id, fixed)?;
+                let joined = ips
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("Restored {node_id} -> [{joined}] (revision {rev})");
             }
         },
         Commands::Peer { action } => match action {

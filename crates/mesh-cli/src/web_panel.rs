@@ -227,6 +227,7 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
         .route("/api/networks", get(list_networks).post(create_network))
         .route("/api/network/ip-config", post(update_network_ip_config))
         .route("/api/network/mtu", post(update_network_mtu))
+        .route("/api/network/name", post(update_network_name))
         .route("/api/routes/update", post(update_route))
         .route("/api/peer-paths/set", post(set_peer_path))
         .route("/api/peer-paths/delete", post(delete_peer_path))
@@ -243,6 +244,7 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
         .route("/api/members", get(api_members))
         .route("/api/members/{node}/approve", post(api_member_approve))
         .route("/api/members/{node}/revoke", post(api_member_revoke))
+        .route("/api/members/{node}/restore", post(api_member_restore))
         .route("/api/peers", get(api_peers))
         .route("/api/topology", get(api_topology))
         .route("/api/routes/approve", post(api_route_approve))
@@ -654,36 +656,37 @@ struct ApproveBody {
     fixed_ips: Option<Vec<String>>,
 }
 
-async fn api_member_approve(
-    State(st): State<WebState>,
-    Query(query): Query<NetworkQuery>,
-    headers: HeaderMap,
-    AxumPath(node_hex): AxumPath<String>,
-    Json(body): Json<ApproveBody>,
+fn approve_member_response(
+    store: &ControlStore,
+    uuid: &str,
+    node_hex: &str,
+    body: ApproveBody,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    st.require_auth(&headers)?;
-    let (store, uuid) = st.open_store(query)?;
     let node_id: NodeId = node_hex.parse().map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": format!("invalid node_id: {e}") })),
         )
     })?;
-    let mut fixed = body.fixed_ips.unwrap_or_default();
-    if fixed.is_empty() {
-        if let Some(single) = body.fixed_ip.filter(|s| !s.trim().is_empty()) {
-            fixed.push(single);
-        }
-    }
-    let fixed_opt = (!fixed.is_empty()).then_some(fixed);
+    let fixed_opt = match body.fixed_ips {
+        Some(list) if !list.is_empty() => Some(list),
+        _ => match body.fixed_ip {
+            Some(single) => {
+                let s = single.trim().to_string();
+                if s.is_empty() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "fixed_ip cannot be empty" })),
+                    ));
+                }
+                Some(vec![s])
+            }
+            None => None,
+        },
+    };
     let (ips, rev) = store
-        .approve_member_with_ips(&uuid, &node_id, vec![MemberRole::Member], fixed_opt)
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .approve_member_with_ips(uuid, &node_id, vec![MemberRole::Member], fixed_opt)
+        .map_err(management::map_control_error)?;
     let primary = ips
         .iter()
         .find_map(|n| match n {
@@ -698,6 +701,18 @@ async fn api_member_approve(
         "managed_ips": ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "revision": rev
     })))
+}
+
+async fn api_member_approve(
+    State(st): State<WebState>,
+    Query(query): Query<NetworkQuery>,
+    headers: HeaderMap,
+    AxumPath(node_hex): AxumPath<String>,
+    Json(body): Json<ApproveBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    approve_member_response(&store, &uuid, &node_hex, body)
 }
 
 async fn api_member_revoke(
@@ -721,6 +736,65 @@ async fn api_member_revoke(
         )
     })?;
     Ok(Json(serde_json::json!({ "ok": true, "revision": rev })))
+}
+
+fn restore_member_response(
+    store: &ControlStore,
+    uuid: &str,
+    node_hex: &str,
+    body: ApproveBody,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let node_id: NodeId = node_hex.parse().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("invalid node_id: {e}") })),
+        )
+    })?;
+    let fixed_opt = match body.fixed_ips {
+        Some(list) if !list.is_empty() => Some(list),
+        _ => match body.fixed_ip {
+            Some(single) => {
+                let s = single.trim().to_string();
+                if s.is_empty() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "fixed_ip cannot be empty" })),
+                    ));
+                }
+                Some(vec![s])
+            }
+            None => None,
+        },
+    };
+    let (ips, rev) = store
+        .restore_member(uuid, &node_id, fixed_opt)
+        .map_err(management::map_control_error)?;
+    let primary = ips
+        .iter()
+        .find_map(|n| match n {
+            ipnet::IpNet::V4(v4) => Some(v4.addr().to_string()),
+            ipnet::IpNet::V6(_) => None,
+        })
+        .or_else(|| ips.first().map(|n| n.addr().to_string()))
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "virtual_ip": primary,
+        "managed_ips": ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "revision": rev
+    })))
+}
+
+async fn api_member_restore(
+    State(st): State<WebState>,
+    Query(query): Query<NetworkQuery>,
+    headers: HeaderMap,
+    AxumPath(node_hex): AxumPath<String>,
+    Json(body): Json<ApproveBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.require_auth(&headers)?;
+    let (store, uuid) = st.open_store(query)?;
+    restore_member_response(&store, &uuid, &node_hex, body)
 }
 
 async fn api_topology(
@@ -775,4 +849,247 @@ async fn api_route_approve(
             )
         })?;
     Ok(Json(serde_json::json!({ "ok": true, "revision": rev })))
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use mesh_protocol::{DeviceIdentity, IpAssignmentConfig};
+
+    #[tokio::test]
+    async fn restore_requires_session() {
+        let addr = "127.0.0.1:9999".parse().unwrap();
+        let data_dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let state = panel_state(&WebPanelArgs {
+            listen: addr,
+            daemon_admin: addr,
+            rp_id: "localhost".into(),
+            rp_origin: "http://localhost:9999".into(),
+            static_dir: None,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        let err = api_member_restore(
+            State(state),
+            Query(NetworkQuery::default()),
+            HeaderMap::new(),
+            AxumPath("00".repeat(32)),
+            Json(ApproveBody {
+                fixed_ip: None,
+                fixed_ips: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn restore_response_handles_revoked_active_and_missing_members() {
+        let store = ControlStore::open_in_memory().unwrap();
+        let mut cfg = IpAssignmentConfig::from_legacy_cidr("10.203.0.0/24");
+        cfg.ipv6_rfc4193 = true;
+        let net = store
+            .create_named_network("prod", cfg, Some(1280), [1; 32])
+            .unwrap();
+        let uuid = &net.network_uuid_hex;
+
+        let dev = DeviceIdentity::from_secret_bytes([9; 32]);
+        let node_hex = dev.node_id().to_hex();
+        store
+            .ensure_member_approved(uuid, &dev, Some("Phone".into()), vec![MemberRole::Member])
+            .unwrap();
+
+        let empty_body = || ApproveBody {
+            fixed_ip: None,
+            fixed_ips: None,
+        };
+
+        // Invalid node id -> 400
+        assert_eq!(
+            restore_member_response(&store, uuid, "not-hex", empty_body())
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Missing member -> 404
+        assert_eq!(
+            restore_member_response(&store, uuid, &"11".repeat(32), empty_body())
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Active member -> 400
+        assert_eq!(
+            restore_member_response(&store, uuid, &node_hex, empty_body())
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Revoke then restore -> 200 with both IPv4 & RFC4193 IPv6 restored
+        let rev = store.revoke_member(uuid, &dev.node_id()).unwrap();
+        // Whitespace-only fixed_ips must be rejected with 400 rather than silently auto-assigning.
+        assert_eq!(
+            restore_member_response(
+                &store,
+                uuid,
+                &node_hex,
+                ApproveBody {
+                    fixed_ip: None,
+                    fixed_ips: Some(vec![" ".into()]),
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            restore_member_response(
+                &store,
+                uuid,
+                &node_hex,
+                ApproveBody {
+                    fixed_ip: Some("  ".into()),
+                    fixed_ips: None,
+                }
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        let resp = restore_member_response(&store, uuid, &node_hex, empty_body())
+            .unwrap()
+            .0;
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["revision"], rev + 1);
+        assert_eq!(resp["managed_ips"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn restore_response_maps_ip_pool_exhausted_to_conflict() {
+        let store = ControlStore::open_in_memory().unwrap();
+        let cfg = IpAssignmentConfig {
+            ipv4_auto_assign: true,
+            ipv4_pools: vec![mesh_protocol::Ipv4Pool {
+                cidr: "10.99.0.0/24".into(),
+                start: Some("10.99.0.10".parse().unwrap()),
+                end: Some("10.99.0.11".parse().unwrap()),
+            }],
+            ipv6_rfc4193: false,
+            ipv6_auto_assign: false,
+            ipv6_pools: vec![],
+        };
+        let net = store
+            .create_named_network("tiny", cfg, Some(1280), [2; 32])
+            .unwrap();
+        let uuid = &net.network_uuid_hex;
+
+        let dev_a = DeviceIdentity::from_secret_bytes([10; 32]);
+        let dev_b = DeviceIdentity::from_secret_bytes([11; 32]);
+        let (ip_a, _) = store
+            .ensure_member_approved(uuid, &dev_a, Some("A".into()), vec![MemberRole::Member])
+            .unwrap();
+        let (ip_b, _) = store
+            .ensure_member_approved(uuid, &dev_b, Some("B".into()), vec![MemberRole::Member])
+            .unwrap();
+        assert_ne!(ip_a, ip_b);
+        store.revoke_member(uuid, &dev_a.node_id()).unwrap();
+
+        // Shrink pool to only B's active IP so A's old IP is outside the pool and the pool is full.
+        let shrunk = IpAssignmentConfig {
+            ipv4_auto_assign: true,
+            ipv4_pools: vec![mesh_protocol::Ipv4Pool {
+                cidr: "10.99.0.0/24".into(),
+                start: Some(ip_b),
+                end: Some(ip_b),
+            }],
+            ipv6_rfc4193: false,
+            ipv6_auto_assign: false,
+            ipv6_pools: vec![],
+        };
+        store.update_network_ip_config(uuid, shrunk, None).unwrap();
+
+        let err = restore_member_response(
+            &store,
+            uuid,
+            &dev_a.node_id().to_hex(),
+            ApproveBody {
+                fixed_ip: None,
+                fixed_ips: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn approve_response_rejects_blank_fixed_ips_and_maps_pool_exhausted_to_conflict() {
+        let store = ControlStore::open_in_memory().unwrap();
+        let cfg = IpAssignmentConfig {
+            ipv4_auto_assign: true,
+            ipv4_pools: vec![mesh_protocol::Ipv4Pool {
+                cidr: "10.98.0.0/24".into(),
+                start: Some("10.98.0.10".parse().unwrap()),
+                end: Some("10.98.0.10".parse().unwrap()),
+            }],
+            ipv6_rfc4193: false,
+            ipv6_auto_assign: false,
+            ipv6_pools: vec![],
+        };
+        let net = store
+            .create_named_network("tiny-approve", cfg, Some(1280), [3; 32])
+            .unwrap();
+        let uuid = &net.network_uuid_hex;
+
+        let dev_a = DeviceIdentity::from_secret_bytes([12; 32]);
+        let dev_b = DeviceIdentity::from_secret_bytes([13; 32]);
+        store
+            .ensure_member_approved(uuid, &dev_a, Some("A".into()), vec![MemberRole::Member])
+            .unwrap();
+
+        let challenge = store.issue_challenge(uuid).unwrap();
+        let sig = dev_b.sign_domain(
+            mesh_protocol::snapshot::JOIN_REQUEST_DOMAIN,
+            format!("{uuid}:{challenge}").as_bytes(),
+        );
+        store
+            .submit_join_request(
+                uuid,
+                dev_b.public_key_bytes(),
+                &challenge,
+                sig,
+                Some("B".into()),
+            )
+            .unwrap();
+
+        // Blank fixed_ips entry -> 400 Bad Request
+        let blank_err = approve_member_response(
+            &store,
+            uuid,
+            &dev_b.node_id().to_hex(),
+            ApproveBody {
+                fixed_ip: None,
+                fixed_ips: Some(vec!["   ".into()]),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(blank_err.0, StatusCode::BAD_REQUEST);
+
+        // Auto-assign when pool is exhausted -> 409 Conflict
+        let full_err = approve_member_response(
+            &store,
+            uuid,
+            &dev_b.node_id().to_hex(),
+            ApproveBody {
+                fixed_ip: None,
+                fixed_ips: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(full_err.0, StatusCode::CONFLICT);
+    }
 }

@@ -266,6 +266,7 @@ impl ControlStore {
                 status TEXT NOT NULL,
                 revoked_at INTEGER,
                 cooldown_until INTEGER,
+                revoked_ips_json TEXT,
                 PRIMARY KEY(network_uuid, node_id)
             );
 
@@ -285,6 +286,7 @@ impl ControlStore {
                 network_uuid TEXT NOT NULL,
                 ip TEXT NOT NULL,
                 cooldown_until INTEGER NOT NULL,
+                owner_node_id TEXT,
                 PRIMARY KEY(network_uuid, ip)
             );
 
@@ -362,6 +364,21 @@ impl ControlStore {
                 )?;
             }
 
+            // 2b. Add owner_node_id column to existing ip_cooldowns tables if missing.
+            let has_cooldown_owner: bool = {
+                let mut stmt = tx.prepare("PRAGMA table_info(ip_cooldowns)")?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<_, _>>()?;
+                cols.iter().any(|c| c == "owner_node_id")
+            };
+            if !has_cooldown_owner {
+                tx.execute(
+                    "ALTER TABLE ip_cooldowns ADD COLUMN owner_node_id TEXT",
+                    [],
+                )?;
+            }
+
             // 3. Drop legacy UNIQUE(network_uuid, virtual_ip) on members if present.
             let members_sql: Option<String> = tx
                 .query_row(
@@ -395,6 +412,18 @@ impl ControlStore {
                     ALTER TABLE members_new RENAME TO members;
                     ",
                 )?;
+            }
+
+            // 3b. Add revoked_ips_json column to existing members tables if missing.
+            let has_revoked_ips_json: bool = {
+                let mut stmt = tx.prepare("PRAGMA table_info(members)")?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<_, _>>()?;
+                cols.iter().any(|c| c == "revoked_ips_json")
+            };
+            if !has_revoked_ips_json {
+                tx.execute("ALTER TABLE members ADD COLUMN revoked_ips_json TEXT", [])?;
             }
 
             // 4. Backfill ip_config_json and member_ips / ip_cooldowns atomically.
@@ -538,10 +567,14 @@ impl ControlStore {
         ips: &[IpNet],
     ) -> Result<(), ControlError> {
         let mut stmt = tx.prepare("SELECT cidr FROM routes WHERE network_uuid = ?1")?;
-        let routes: Vec<IpNet> = stmt
-            .query_map(params![network_uuid_hex], |r| r.get::<_, String>(0))?
-            .filter_map(|r| r.ok().and_then(|s| s.parse::<IpNet>().ok()))
-            .collect();
+        let mut routes = Vec::new();
+        for row in stmt.query_map(params![network_uuid_hex], |r| r.get::<_, String>(0))? {
+            let cidr = row?;
+            let net = cidr.parse::<IpNet>().map_err(|e| {
+                ControlError::BadRequest(format!("corrupt route CIDR '{cidr}' in database: {e}"))
+            })?;
+            routes.push(net);
+        }
         for &ip in ips {
             for &route in &routes {
                 if ipam::nets_overlap(ip.trunc(), route.trunc()) {
@@ -796,6 +829,29 @@ impl ControlStore {
         Ok((old_mtu, rev))
     }
 
+    /// Update the display name of an existing network (trimmed, <= 80 chars, no control chars).
+    /// Empty string clears the name. Does not bump policy revision or affect node connectivity.
+    pub fn update_network_name(
+        &self,
+        network_uuid_hex: &str,
+        new_name: &str,
+    ) -> Result<String, ControlError> {
+        let _ = Self::decode_uuid(network_uuid_hex)?;
+        let name = new_name.trim();
+        if name.chars().count() > 80 || name.chars().any(char::is_control) {
+            return Err(ControlError::BadRequest("invalid network name".into()));
+        }
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE networks SET name = ?1 WHERE network_uuid = ?2",
+            params![name, network_uuid_hex],
+        )?;
+        if updated == 0 {
+            return Err(ControlError::NetworkNotFound(network_uuid_hex.to_string()));
+        }
+        Ok(name.to_string())
+    }
+
     pub fn get_network_ip_config(
         &self,
         network_uuid_hex: &str,
@@ -938,12 +994,22 @@ impl ControlStore {
             unavailable.remove(&existing.addr());
         }
 
-        let explicit_list: Vec<String> = fixed_ips
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let explicit_list: Vec<String> = match fixed_ips {
+            Some(list) if !list.is_empty() => {
+                let mut trimmed = Vec::with_capacity(list.len());
+                for raw in list {
+                    let s = raw.trim().to_string();
+                    if s.is_empty() {
+                        return Err(ControlError::BadRequest(
+                            "fixed_ips contains an empty entry".into(),
+                        ));
+                    }
+                    trimmed.push(s);
+                }
+                trimmed
+            }
+            _ => Vec::new(),
+        };
 
         let (assigned_ips, is_auto) = if !explicit_list.is_empty() {
             let mut parsed = Vec::with_capacity(explicit_list.len());
@@ -1011,10 +1077,17 @@ impl ControlStore {
         for old in &existing_ips {
             if !new_addr_set.contains(&old.addr()) {
                 tx.execute(
-                    "INSERT INTO ip_cooldowns (network_uuid, ip, cooldown_until)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(network_uuid, ip) DO UPDATE SET cooldown_until = excluded.cooldown_until",
-                    params![network_uuid_hex, old.addr().to_string(), cooldown_until],
+                    "INSERT INTO ip_cooldowns (network_uuid, ip, cooldown_until, owner_node_id)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(network_uuid, ip) DO UPDATE SET
+                        cooldown_until = excluded.cooldown_until,
+                        owner_node_id = excluded.owner_node_id",
+                    params![
+                        network_uuid_hex,
+                        old.addr().to_string(),
+                        cooldown_until,
+                        node_id.to_hex()
+                    ],
                 )?;
             }
         }
@@ -1031,14 +1104,15 @@ impl ControlStore {
             serde_json::to_string(&roles).map_err(|e| ControlError::BadRequest(e.to_string()))?;
 
         tx.execute(
-            "INSERT INTO members (network_uuid, node_id, ed25519_pubkey_hex, virtual_ip, roles_json, nickname, status, revoked_at, cooldown_until)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', NULL, NULL)
+            "INSERT INTO members (network_uuid, node_id, ed25519_pubkey_hex, virtual_ip, roles_json, nickname, status, revoked_at, cooldown_until, revoked_ips_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', NULL, NULL, NULL)
              ON CONFLICT(network_uuid, node_id) DO UPDATE SET
                 virtual_ip = excluded.virtual_ip,
                 roles_json = excluded.roles_json,
                 status = 'active',
                 revoked_at = NULL,
-                cooldown_until = NULL",
+                cooldown_until = NULL,
+                revoked_ips_json = NULL",
             params![
                 network_uuid_hex,
                 node_id.to_hex(),
@@ -1127,23 +1201,50 @@ impl ControlStore {
             .optional()?
             .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
 
-        let cooldown_until = now + policy_ttl.max(DEFAULT_REVOCATION_COOLDOWN_SECS);
-        let updated = tx.execute(
-            "UPDATE members SET status = 'revoked', revoked_at = ?1, cooldown_until = ?2
-             WHERE network_uuid = ?3 AND node_id = ?4",
-            params![now, cooldown_until, network_uuid_hex, node_id.to_hex()],
-        )?;
-        if updated == 0 {
-            return Err(ControlError::MemberNotFound(node_id.to_hex()));
+        let existing_status: String = tx
+            .query_row(
+                "SELECT status FROM members WHERE network_uuid = ?1 AND node_id = ?2",
+                params![network_uuid_hex, node_id.to_hex()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::MemberNotFound(node_id.to_hex()))?;
+        if existing_status == "revoked" {
+            return Ok(current_rev as u64);
         }
 
         let old_ips = Self::load_member_ips(&tx, network_uuid_hex, &node_id.to_hex())?;
+        let revoked_ips_json = serde_json::to_string(
+            &old_ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        )
+        .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+
+        let cooldown_until = now + policy_ttl.max(DEFAULT_REVOCATION_COOLDOWN_SECS);
+        tx.execute(
+            "UPDATE members SET status = 'revoked', revoked_at = ?1, cooldown_until = ?2, revoked_ips_json = ?3
+             WHERE network_uuid = ?4 AND node_id = ?5",
+            params![
+                now,
+                cooldown_until,
+                revoked_ips_json,
+                network_uuid_hex,
+                node_id.to_hex()
+            ],
+        )?;
+
         for net in old_ips {
             tx.execute(
-                "INSERT INTO ip_cooldowns (network_uuid, ip, cooldown_until)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(network_uuid, ip) DO UPDATE SET cooldown_until = excluded.cooldown_until",
-                params![network_uuid_hex, net.addr().to_string(), cooldown_until],
+                "INSERT INTO ip_cooldowns (network_uuid, ip, cooldown_until, owner_node_id)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(network_uuid, ip) DO UPDATE SET
+                    cooldown_until = excluded.cooldown_until,
+                    owner_node_id = excluded.owner_node_id",
+                params![
+                    network_uuid_hex,
+                    net.addr().to_string(),
+                    cooldown_until,
+                    node_id.to_hex()
+                ],
             )?;
         }
         tx.execute(
@@ -1172,6 +1273,328 @@ impl ControlStore {
         )?;
         tx.commit()?;
         Ok(new_rev)
+    }
+
+    /// Restore (un-revoke) a previously revoked member back to `active` status.
+    ///
+    /// Preserves the member's nickname and roles. When `fixed_ips` is `None` or empty, attempts to
+    /// restore the member's previous primary IPv4 (if still available in the configured IPv4 pools)
+    /// and auto-allocates any remaining enabled IP families (including deterministic RFC4193 IPv6,
+    /// bypassing the member's own revocation cooldown).
+    pub fn restore_member(
+        &self,
+        network_uuid_hex: &str,
+        node_id: &NodeId,
+        fixed_ips: Option<Vec<String>>,
+    ) -> Result<(Vec<IpNet>, u64), ControlError> {
+        let now = Utc::now().timestamp();
+        let uuid_bytes = Self::decode_uuid(network_uuid_hex)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let (cfg, inner_mtu) = Self::load_ip_config(&tx, network_uuid_hex)?;
+
+        let (status, prev_vip_str, revoked_ips_raw): (
+            String,
+            String,
+            Result<Option<String>, String>,
+        ) = tx
+            .query_row(
+                "SELECT status, virtual_ip, revoked_ips_json FROM members WHERE network_uuid = ?1 AND node_id = ?2",
+                params![network_uuid_hex, node_id.to_hex()],
+                |r| {
+                    let snap = match r.get_ref(2)? {
+                        rusqlite::types::ValueRef::Null => Ok(None),
+                        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                            .map(|s| Some(s.to_string()))
+                            .map_err(|e| format!("corrupt revoked_ips_json (invalid UTF-8): {e}")),
+                        other => Err(format!(
+                            "corrupt revoked_ips_json (unexpected SQLite type: {:?})",
+                            other.data_type()
+                        )),
+                    };
+                    Ok((r.get(0)?, r.get(1)?, snap))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::MemberNotFound(node_id.to_hex()))?;
+
+        if status != "revoked" {
+            return Err(ControlError::BadRequest(format!(
+                "member {} is not revoked (status: {status})",
+                node_id.to_hex()
+            )));
+        }
+
+        let revoked_ips_json = revoked_ips_raw.map_err(ControlError::BadRequest)?;
+
+        // Active IPs currently held by other members cannot be reused.
+        let active_ips: HashSet<IpAddr> = {
+            let mut stmt = tx.prepare("SELECT ip FROM member_ips WHERE network_uuid = ?1")?;
+            let mut set = HashSet::new();
+            for row in stmt.query_map(params![network_uuid_hex], |r| r.get::<_, String>(0))? {
+                if let Ok(ip) = row?.parse::<IpAddr>() {
+                    set.insert(ip);
+                }
+            }
+            set
+        };
+
+        let mut unavailable = Self::load_unavailable_ips(&tx, network_uuid_hex, now)?;
+
+        // Only cooldown records explicitly owned by this member are eligible for exemption
+        // (never bypass another member's cooldown or legacy unowned cooldown entries).
+        let own_cooldown_set: HashSet<IpAddr> = {
+            let mut stmt = tx.prepare(
+                "SELECT ip FROM ip_cooldowns
+                 WHERE network_uuid = ?1 AND owner_node_id = ?2 AND cooldown_until > ?3",
+            )?;
+            let mut set = HashSet::new();
+            for row in stmt.query_map(params![network_uuid_hex, node_id.to_hex(), now], |r| {
+                r.get::<_, String>(0)
+            })? {
+                if let Ok(ip) = row?.parse::<IpAddr>() {
+                    set.insert(ip);
+                }
+            }
+            set
+        };
+
+        // Validate and parse `revoked_ips_json` up front for BOTH explicit and automatic restore
+        // paths so corrupt persisted snapshots are never silently ignored or cleared.
+        // - `None` (SQL NULL): legacy revoked record without snapshot.
+        // - `Some(json)`: must be valid JSON array of valid IP/CIDR strings (empty/blank string is corrupt).
+        let snapshot_ips: Option<Vec<IpAddr>> = match revoked_ips_json.as_deref() {
+            None => None,
+            Some(json) => {
+                let recorded: Vec<String> = serde_json::from_str(json).map_err(|e| {
+                    ControlError::BadRequest(format!("corrupt revoked_ips_json: {e}"))
+                })?;
+                let mut parsed_snapshot = Vec::with_capacity(recorded.len());
+                let mut seen_snap = HashSet::new();
+                for raw in recorded {
+                    let ip = raw
+                        .parse::<IpNet>()
+                        .map(|n| n.addr())
+                        .or_else(|_| raw.parse::<IpAddr>())
+                        .map_err(|e| {
+                            ControlError::BadRequest(format!(
+                                "corrupt IP entry '{raw}' in revoked_ips_json: {e}"
+                            ))
+                        })?;
+                    if seen_snap.insert(ip) {
+                        parsed_snapshot.push(ip);
+                    }
+                }
+                Some(parsed_snapshot)
+            }
+        };
+
+        let explicit_list: Vec<String> = match fixed_ips {
+            Some(list) if !list.is_empty() => {
+                let mut trimmed = Vec::with_capacity(list.len());
+                for raw in list {
+                    let s = raw.trim().to_string();
+                    if s.is_empty() {
+                        return Err(ControlError::BadRequest(
+                            "fixed_ips contains an empty entry".into(),
+                        ));
+                    }
+                    trimmed.push(s);
+                }
+                trimmed
+            }
+            _ => Vec::new(),
+        };
+
+        let (assigned_ips, is_auto) = if !explicit_list.is_empty() {
+            // Explicit restore may reclaim any cooldown IP owned by this member.
+            for ip in &own_cooldown_set {
+                if !active_ips.contains(ip) {
+                    unavailable.remove(ip);
+                }
+            }
+            let mut parsed = Vec::with_capacity(explicit_list.len());
+            let mut seen = HashSet::new();
+            for raw in &explicit_list {
+                let net = ipam::parse_managed_ip(raw, &uuid_bytes, &cfg)?;
+                if matches!(net, IpNet::V6(_)) && inner_mtu < IPV6_MIN_MTU {
+                    return Err(ControlError::BadRequest(format!(
+                        "IPv6 address {} requires network inner_mtu >= {IPV6_MIN_MTU} (currently {inner_mtu})",
+                        net.addr()
+                    )));
+                }
+                if !seen.insert(net.addr()) {
+                    return Err(ControlError::BadRequest(format!(
+                        "duplicate IP {} in request",
+                        net.addr()
+                    )));
+                }
+                if unavailable.contains(&net.addr()) {
+                    return Err(ControlError::Conflict(format!(
+                        "IP {} is already allocated or in revocation cooldown",
+                        net.addr()
+                    )));
+                }
+                parsed.push(net);
+            }
+            if parsed.is_empty() {
+                return Err(ControlError::BadRequest(
+                    "active member must have at least one managed IP".into(),
+                ));
+            }
+            if parsed.len() > MAX_MANAGED_IPS_PER_MEMBER {
+                return Err(ControlError::BadRequest(format!(
+                    "at most {MAX_MANAGED_IPS_PER_MEMBER} managed IPs per member"
+                )));
+            }
+            Self::check_member_ips_against_routes(&tx, network_uuid_hex, &parsed)?;
+            (parsed, false)
+        } else {
+            let prev_v4 = prev_vip_str
+                .parse::<Ipv4Addr>()
+                .ok()
+                .filter(|ip| !ip.is_unspecified());
+            let rfc_v6 = cfg
+                .ipv6_rfc4193
+                .then(|| mesh_protocol::rfc4193_address(&uuid_bytes, node_id).addr());
+
+            // Collect candidate IPs strictly from the snapshot captured at revocation time
+            // (so IPs removed earlier via update_member are never resurrected). For legacy
+            // revoked records without `revoked_ips_json` (SQL NULL), fall back conservatively
+            // to `prev_v4`.
+            let candidates: Vec<IpAddr> = match snapshot_ips {
+                Some(ips) => ips,
+                None => prev_v4.into_iter().map(IpAddr::V4).collect(),
+            };
+
+            // In automatic restore mode, ONLY exempt cooldown entries that belong to the
+            // revocation snapshot (and are owned by this member). Previously removed IPs stay
+            // blocked in `unavailable` so `auto_allocate_for_member` cannot resurrect them.
+            for ip in &candidates {
+                if own_cooldown_set.contains(ip) && !active_ips.contains(ip) {
+                    unavailable.remove(ip);
+                }
+            }
+
+            let mut restored = Vec::new();
+            let mut restored_addrs = HashSet::new();
+            for ip in candidates {
+                if unavailable.contains(&ip) || active_ips.contains(&ip) {
+                    continue;
+                }
+                if restored.len() >= MAX_MANAGED_IPS_PER_MEMBER {
+                    break;
+                }
+                let candidate_net = match ip {
+                    IpAddr::V4(v4) => ipam::match_ipv4_pool_prefix(&cfg, v4)
+                        .and_then(|prefix_len| Ipv4Net::new(v4, prefix_len).ok())
+                        .map(IpNet::V4),
+                    IpAddr::V6(v6) => {
+                        if rfc_v6 == Some(v6) {
+                            // Let auto_allocate_for_member emit the deterministic RFC4193 address.
+                            None
+                        } else if inner_mtu >= IPV6_MIN_MTU {
+                            ipam::match_ipv6_pool_prefix(&cfg, v6)
+                                .and_then(|prefix_len| ipnet::Ipv6Net::new(v6, prefix_len).ok())
+                                .map(IpNet::V6)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(net) = candidate_net {
+                    match Self::check_member_ips_against_routes(&tx, network_uuid_hex, &[net]) {
+                        Ok(()) => {
+                            if restored_addrs.insert(net.addr()) {
+                                restored.push(net);
+                            }
+                        }
+                        Err(ControlError::Conflict(_)) => {
+                            // Route now overlaps this previous IP; fall back to fresh allocation.
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+
+            let alloc = ipam::auto_allocate_for_member(
+                &uuid_bytes,
+                node_id,
+                &cfg,
+                &unavailable,
+                &restored,
+            )?;
+            restored.extend(alloc);
+            if restored.is_empty() {
+                return Err(ControlError::BadRequest(
+                    "no IPs allocated: enable auto-assign in network IP config or provide fixed_ips".into(),
+                ));
+            }
+            if restored.len() > MAX_MANAGED_IPS_PER_MEMBER {
+                return Err(ControlError::BadRequest(format!(
+                    "at most {MAX_MANAGED_IPS_PER_MEMBER} managed IPs per member"
+                )));
+            }
+            if restored.iter().any(|n| matches!(n, IpNet::V6(_))) && inner_mtu < IPV6_MIN_MTU {
+                return Err(ControlError::BadRequest(format!(
+                    "IPv6 allocation requires network inner_mtu >= {IPV6_MIN_MTU} (currently {inner_mtu})"
+                )));
+            }
+            Self::check_member_ips_against_routes(&tx, network_uuid_hex, &restored)?;
+            (restored, true)
+        };
+
+        let primary_v4 = assigned_ips
+            .iter()
+            .find_map(|n| match n {
+                IpNet::V4(v4) => Some(v4.addr()),
+                IpNet::V6(_) => None,
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+
+        tx.execute(
+            "UPDATE members
+             SET status = 'active', virtual_ip = ?1, revoked_at = NULL, cooldown_until = NULL, revoked_ips_json = NULL
+             WHERE network_uuid = ?2 AND node_id = ?3",
+            params![primary_v4.to_string(), network_uuid_hex, node_id.to_hex()],
+        )?;
+
+        tx.execute(
+            "DELETE FROM member_ips WHERE network_uuid = ?1 AND node_id = ?2",
+            params![network_uuid_hex, node_id.to_hex()],
+        )?;
+        for (ord, net) in assigned_ips.iter().enumerate() {
+            let family = match net {
+                IpNet::V4(_) => "v4",
+                IpNet::V6(_) => "v6",
+            };
+            tx.execute(
+                "DELETE FROM ip_cooldowns WHERE network_uuid = ?1 AND ip = ?2",
+                params![network_uuid_hex, net.addr().to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO member_ips (network_uuid, node_id, ip, prefix_len, family, auto_assigned, ord)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    network_uuid_hex,
+                    node_id.to_hex(),
+                    net.addr().to_string(),
+                    i64::from(net.prefix_len()),
+                    family,
+                    if is_auto { 1 } else { 0 },
+                    ord as i64
+                ],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE join_requests SET status = 'approved' WHERE network_uuid = ?1 AND node_id = ?2",
+            params![network_uuid_hex, node_id.to_hex()],
+        )?;
+
+        let new_rev = Self::commit_revision(tx, network_uuid_hex)?;
+        Ok((assigned_ips, new_rev))
     }
 
     pub fn set_peer_path_override(
@@ -1411,10 +1834,12 @@ impl ControlStore {
             for old in old_ips {
                 if !new_addr_set.contains(&old.addr()) {
                     tx.execute(
-                        "INSERT INTO ip_cooldowns (network_uuid, ip, cooldown_until)
-                         VALUES (?1, ?2, ?3)
-                         ON CONFLICT(network_uuid, ip) DO UPDATE SET cooldown_until = excluded.cooldown_until",
-                        params![uuid, old.addr().to_string(), cooldown_until],
+                        "INSERT INTO ip_cooldowns (network_uuid, ip, cooldown_until, owner_node_id)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(network_uuid, ip) DO UPDATE SET
+                            cooldown_until = excluded.cooldown_until,
+                            owner_node_id = excluded.owner_node_id",
+                        params![uuid, old.addr().to_string(), cooldown_until, node],
                     )?;
                 }
             }
@@ -2511,6 +2936,549 @@ mod path_tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].src_node_id, b);
         assert!(set(vec![c]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_revoked_member_reclaims_ips_and_preserves_metadata() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let mut cfg = IpAssignmentConfig::from_legacy_cidr("10.203.0.0/24");
+        cfg.ipv6_rfc4193 = true;
+        let net = store.create_named_network("dual-stack", cfg, Some(1280), [1; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        let dev = DeviceIdentity::from_secret_bytes([7; 32]);
+        let node_id = dev.node_id();
+        store.ensure_member_approved(
+            uuid,
+            &dev,
+            Some("Phone".to_string()),
+            vec![MemberRole::Member, MemberRole::Admin],
+        )?;
+        let snap_before = store.build_signed_snapshot(uuid)?.verify(
+            &net.network_id.key(),
+            Utc::now().timestamp(),
+            None,
+        )?;
+        let before = snap_before
+            .members
+            .into_iter()
+            .find(|m| m.node_id == node_id)
+            .expect("member exists in snapshot");
+        assert_eq!(before.managed_ips.len(), 2);
+
+        // Restoring an active member must be rejected.
+        assert!(store.restore_member(uuid, &node_id, None).is_err());
+
+        let rev_after_revoke = store.revoke_member(uuid, &node_id)?;
+        let snap_revoked = store.build_signed_snapshot(uuid)?.verify(
+            &net.network_id.key(),
+            Utc::now().timestamp(),
+            None,
+        )?;
+        assert!(!snap_revoked.members.iter().any(|m| m.node_id == node_id));
+
+        // Immediate un-revoke bypasses own cooldown for both previous IPv4 and RFC4193 IPv6.
+        let (restored_ips, rev_after_restore) = store.restore_member(uuid, &node_id, None)?;
+        assert_eq!(rev_after_restore, rev_after_revoke + 1);
+        let restored_strs: Vec<String> = restored_ips.iter().map(ToString::to_string).collect();
+        assert_eq!(restored_strs, before.managed_ips);
+
+        let snap_after = store.build_signed_snapshot(uuid)?.verify(
+            &net.network_id.key(),
+            Utc::now().timestamp(),
+            None,
+        )?;
+        let after = snap_after
+            .members
+            .into_iter()
+            .find(|m| m.node_id == node_id)
+            .expect("restored member exists in snapshot");
+        assert_eq!(after.nickname.as_deref(), Some("Phone"));
+        assert_eq!(after.roles, before.roles);
+        assert_eq!(after.managed_ips, before.managed_ips);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_cannot_bypass_other_members_cooldown_or_unowned_cooldown() -> Result<(), ControlError>
+    {
+        let store = ControlStore::open_in_memory()?;
+        let cfg = IpAssignmentConfig {
+            ipv4_auto_assign: true,
+            ipv4_pools: vec![mesh_protocol::Ipv4Pool {
+                cidr: "10.10.0.0/24".into(),
+                start: Some("10.10.0.5".parse().unwrap()),
+                end: Some("10.10.0.7".parse().unwrap()),
+            }],
+            ipv6_rfc4193: false,
+            ipv6_auto_assign: false,
+            ipv6_pools: vec![],
+        };
+        let net = store.create_named_network("cooldown-owner", cfg, Some(1280), [2; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        let dev_a = DeviceIdentity::from_secret_bytes([21; 32]);
+        let dev_b = DeviceIdentity::from_secret_bytes([22; 32]);
+        store.ensure_member_approved(uuid, &dev_a, Some("A".into()), vec![MemberRole::Member])?;
+        store.update_member(uuid, &dev_a.node_id(), None, None, Some(vec!["10.10.0.5/24".into()]))?;
+        // 1. Revoke A -> 10.10.0.5 enters cooldown owned by A.
+        store.revoke_member(uuid, &dev_a.node_id())?;
+
+        // 2. Simulate cooldown expiry, then B claims 10.10.0.5 and is revoked -> cooldown owned by B.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE ip_cooldowns SET cooldown_until = 0 WHERE network_uuid = ?1",
+                params![uuid],
+            )?;
+        }
+        store.ensure_member_approved(uuid, &dev_b, Some("B".into()), vec![MemberRole::Member])?;
+        store.update_member(uuid, &dev_b.node_id(), None, None, Some(vec!["10.10.0.5/24".into()]))?;
+        store.revoke_member(uuid, &dev_b.node_id())?;
+
+        // 3. Restoring A must NOT reclaim 10.10.0.5 (owned by B's cooldown); it must allocate
+        //    another free IP in the pool and preserve B's cooldown row.
+        let (ips_a, _) = store.restore_member(uuid, &dev_a.node_id(), None)?;
+        assert_eq!(ips_a.len(), 1);
+        assert_ne!(ips_a[0].addr(), IpAddr::V4("10.10.0.5".parse().unwrap()));
+        let assigned_a_ip = ips_a[0].addr().to_string();
+        {
+            let conn = store.conn.lock().unwrap();
+            let owner: String = conn.query_row(
+                "SELECT owner_node_id FROM ip_cooldowns WHERE network_uuid = ?1 AND ip = '10.10.0.5'",
+                params![uuid],
+                |r| r.get(0),
+            )?;
+            assert_eq!(owner, dev_b.node_id().to_hex());
+        }
+
+        // 4. Legacy unowned cooldown (owner_node_id IS NULL) must NOT be bypassed either.
+        store.revoke_member(uuid, &dev_a.node_id())?;
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE ip_cooldowns SET owner_node_id = NULL WHERE network_uuid = ?1 AND ip = ?2",
+                params![uuid, assigned_a_ip],
+            )?;
+        }
+        let err = store
+            .restore_member(uuid, &dev_a.node_id(), Some(vec![format!("{assigned_a_ip}/24")]))
+            .unwrap_err();
+        assert!(matches!(err, ControlError::Conflict(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_respects_updated_pool_start_end_bounds() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let net = store.create_network("10.20.0.0/24", Some(1280), [3; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        let dev = DeviceIdentity::from_secret_bytes([31; 32]);
+        store.ensure_member_approved(uuid, &dev, Some("A".into()), vec![MemberRole::Member])?;
+        store.update_member(uuid, &dev.node_id(), None, None, Some(vec!["10.20.0.20/24".into()]))?;
+        store.revoke_member(uuid, &dev.node_id())?;
+
+        // Narrow pool to .100-.200; restoring A without fixed_ips must allocate inside .100-.200.
+        let narrowed = IpAssignmentConfig {
+            ipv4_auto_assign: true,
+            ipv4_pools: vec![mesh_protocol::Ipv4Pool {
+                cidr: "10.20.0.0/24".into(),
+                start: Some("10.20.0.100".parse().unwrap()),
+                end: Some("10.20.0.200".parse().unwrap()),
+            }],
+            ipv6_rfc4193: false,
+            ipv6_auto_assign: false,
+            ipv6_pools: vec![],
+        };
+        store.update_network_ip_config(uuid, narrowed, None)?;
+
+        let (ips, _) = store.restore_member(uuid, &dev.node_id(), None)?;
+        assert_eq!(ips.len(), 1);
+        match ips[0] {
+            IpNet::V4(v4) => {
+                let oct = v4.addr().octets();
+                assert_eq!(&oct[..3], &[10, 20, 0]);
+                assert!((100..=200).contains(&oct[3]), "unexpected ip: {}", v4.addr());
+            }
+            other => panic!("expected IPv4, got {other}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_single_ipv6_pool_and_dual_ipv6_modes() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        // Case 1: IPv6-only with a single-address custom pool (no IPv4, no RFC4193).
+        let cfg_v6_only = IpAssignmentConfig {
+            ipv4_auto_assign: false,
+            ipv4_pools: vec![],
+            ipv6_rfc4193: false,
+            ipv6_auto_assign: true,
+            ipv6_pools: vec![mesh_protocol::Ipv6Pool {
+                cidr: "fd12:3456::/120".into(),
+                start: Some("fd12:3456::10".parse().unwrap()),
+                end: Some("fd12:3456::10".parse().unwrap()),
+            }],
+        };
+        let net1 = store.create_named_network("v6-only", cfg_v6_only, Some(1280), [4; 32])?;
+        let dev1 = DeviceIdentity::from_secret_bytes([41; 32]);
+        store.ensure_member_approved(&net1.network_uuid_hex, &dev1, Some("V6".into()), vec![MemberRole::Member])?;
+        store.revoke_member(&net1.network_uuid_hex, &dev1.node_id())?;
+        let (ips1, _) = store.restore_member(&net1.network_uuid_hex, &dev1.node_id(), None)?;
+        assert_eq!(ips1, vec!["fd12:3456::10/120".parse::<IpNet>().unwrap()]);
+
+        // Case 2: RFC4193 + single-address custom IPv6 pool together.
+        let cfg_both_v6 = IpAssignmentConfig {
+            ipv4_auto_assign: false,
+            ipv4_pools: vec![],
+            ipv6_rfc4193: true,
+            ipv6_auto_assign: true,
+            ipv6_pools: vec![mesh_protocol::Ipv6Pool {
+                cidr: "fd12:7890::/120".into(),
+                start: Some("fd12:7890::20".parse().unwrap()),
+                end: Some("fd12:7890::20".parse().unwrap()),
+            }],
+        };
+        let net2 = store.create_named_network("both-v6", cfg_both_v6, Some(1280), [5; 32])?;
+        let dev2 = DeviceIdentity::from_secret_bytes([42; 32]);
+        store.ensure_member_approved(&net2.network_uuid_hex, &dev2, Some("BothV6".into()), vec![MemberRole::Member])?;
+        store.revoke_member(&net2.network_uuid_hex, &dev2.node_id())?;
+        let (ips2, _) = store.restore_member(&net2.network_uuid_hex, &dev2.node_id(), None)?;
+        assert_eq!(ips2.len(), 2);
+        assert!(ips2.contains(&"fd12:7890::20/120".parse::<IpNet>().unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_validation_rollback_and_cert_renewal() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let net = store.create_network("10.30.0.0/24", Some(1120), [6; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        let dev = DeviceIdentity::from_secret_bytes([51; 32]);
+        store.ensure_member_approved(uuid, &dev, Some("Node".into()), vec![MemberRole::Member])?;
+        let rev_after_revoke = store.revoke_member(uuid, &dev.node_id())?;
+
+        // Revoked member cannot issue cert.
+        assert!(store.issue_member_cert(uuid, &dev).is_err());
+
+        // Validation failures: empty entry, duplicate IP, IPv6 with MTU < 1280.
+        for bad in [
+            vec![" ".to_string()],
+            vec!["10.30.0.50/24".to_string(), "10.30.0.50/24".to_string()],
+            vec!["fd00::1/64".to_string()],
+        ] {
+            assert!(store.restore_member(uuid, &dev.node_id(), Some(bad)).is_err());
+        }
+
+        // Verify transaction rolled back cleanly: revision and revoked status unchanged.
+        let snap_still_revoked = store.build_signed_snapshot(uuid)?.verify(
+            &net.network_id.key(),
+            Utc::now().timestamp(),
+            None,
+        )?;
+        assert_eq!(snap_still_revoked.revision, rev_after_revoke);
+        assert!(!snap_still_revoked.members.iter().any(|m| m.node_id == dev.node_id()));
+
+        // Valid restore succeeds and allows cert issuance again.
+        let (_, rev_after_restore) = store.restore_member(uuid, &dev.node_id(), None)?;
+        assert_eq!(rev_after_restore, rev_after_revoke + 1);
+        let bundle = store.issue_member_cert(uuid, &dev)?;
+        assert!(!bundle.leaf_cert_der.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_does_not_resurrect_ips_removed_before_revoke() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let net = store.create_network("10.40.0.0/24", Some(1280), [7; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        let dev = DeviceIdentity::from_secret_bytes([61; 32]);
+        store.ensure_member_approved(uuid, &dev, Some("A".into()), vec![MemberRole::Member])?;
+        store.update_member(uuid, &dev.node_id(), None, None, Some(vec!["10.40.0.5/24".into()]))?;
+        // Replace .5 with .6; .5 enters A's cooldown.
+        store.update_member(uuid, &dev.node_id(), None, None, Some(vec!["10.40.0.6/24".into()]))?;
+        // Revoke A while .5 is still in cooldown; .6 also enters cooldown.
+        store.revoke_member(uuid, &dev.node_id())?;
+        // Immediate auto-restore must restore ONLY .6 (not the previously removed .5).
+        let (ips, _) = store.restore_member(uuid, &dev.node_id(), None)?;
+        assert_eq!(ips, vec!["10.40.0.6/24".parse::<IpNet>().unwrap()]);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_propagates_corrupt_route_cidr_and_rolls_back() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let net = store.create_network("10.50.0.0/24", Some(1280), [8; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        let dev = DeviceIdentity::from_secret_bytes([71; 32]);
+        store.ensure_member_approved(uuid, &dev, Some("A".into()), vec![MemberRole::Member])?;
+        let rev = store.revoke_member(uuid, &dev.node_id())?;
+
+        // Inject a corrupt route CIDR directly into SQLite.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO routes (network_uuid, cidr, gateway_node_id, snat_enabled)
+                 VALUES (?1, 'not-a-cidr', ?2, 0)",
+                params![uuid, dev.node_id().to_hex()],
+            )?;
+        }
+
+        let err = store.restore_member(uuid, &dev.node_id(), None).unwrap_err();
+        assert!(matches!(err, ControlError::BadRequest(_)));
+
+        let snap = store.build_signed_snapshot(uuid)?.verify(
+            &net.network_id.key(),
+            Utc::now().timestamp(),
+            None,
+        )?;
+        assert_eq!(snap.revision, rev);
+        assert!(!snap.members.iter().any(|m| m.node_id == dev.node_id()));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_db_migrates_cooldown_owner_and_revoked_ips_json() -> Result<(), ControlError> {
+        let mut b = [0u8; 8];
+        rand::rng().fill_bytes(&mut b);
+        let dir = std::env::temp_dir().join(format!("mesh-mig-{}", hex::encode(b)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("control.db");
+
+        // Create a legacy database lacking ip_cooldowns.owner_node_id and members.revoked_ips_json.
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "
+                CREATE TABLE networks (
+                    network_uuid TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    inner_mtu INTEGER NOT NULL,
+                    policy_ttl_secs INTEGER NOT NULL,
+                    revision INTEGER NOT NULL,
+                    root_key_hex TEXT NOT NULL,
+                    snapshot_key_hex TEXT NOT NULL,
+                    ca_cert_pem TEXT NOT NULL,
+                    ca_key_pem TEXT NOT NULL,
+                    bootstrap_endpoint_hex TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    ip_config_json TEXT
+                );
+                CREATE TABLE members (
+                    network_uuid TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    ed25519_pubkey_hex TEXT NOT NULL,
+                    virtual_ip TEXT NOT NULL,
+                    roles_json TEXT NOT NULL,
+                    nickname TEXT,
+                    status TEXT NOT NULL,
+                    revoked_at INTEGER,
+                    cooldown_until INTEGER,
+                    PRIMARY KEY(network_uuid, node_id)
+                );
+                CREATE TABLE member_ips (
+                    network_uuid TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    ip TEXT NOT NULL,
+                    prefix_len INTEGER NOT NULL,
+                    family TEXT NOT NULL,
+                    auto_assigned INTEGER NOT NULL DEFAULT 0,
+                    ord INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(network_uuid, node_id, ip),
+                    UNIQUE(network_uuid, ip)
+                );
+                CREATE TABLE ip_cooldowns (
+                    network_uuid TEXT NOT NULL,
+                    ip TEXT NOT NULL,
+                    cooldown_until INTEGER NOT NULL,
+                    PRIMARY KEY(network_uuid, ip)
+                );
+                ",
+            )?;
+        }
+
+        let store = ControlStore::open(&db_path)?;
+        let net = store.create_network("10.60.0.0/24", Some(1280), [9; 32])?;
+        let dev = DeviceIdentity::from_secret_bytes([81; 32]);
+        store.ensure_member_approved(
+            &net.network_uuid_hex,
+            &dev,
+            Some("Legacy".into()),
+            vec![MemberRole::Member],
+        )?;
+        store.revoke_member(&net.network_uuid_hex, &dev.node_id())?;
+        let (ips, _) = store.restore_member(&net.network_uuid_hex, &dev.node_id(), None)?;
+        assert_eq!(ips.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_auto_alloc_does_not_resurrect_removed_family_ip_in_cooldown(
+    ) -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let cfg = IpAssignmentConfig {
+            ipv4_auto_assign: true,
+            ipv4_pools: vec![mesh_protocol::Ipv4Pool {
+                cidr: "10.70.0.0/24".into(),
+                start: Some("10.70.0.5".parse().unwrap()),
+                end: Some("10.70.0.5".parse().unwrap()),
+            }],
+            ipv6_rfc4193: true,
+            ipv6_auto_assign: false,
+            ipv6_pools: vec![],
+        };
+        let net = store.create_named_network("no-resurrect-v4", cfg, Some(1280), [10; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        let dev = DeviceIdentity::from_secret_bytes([91; 32]);
+        store.ensure_member_approved(uuid, &dev, Some("A".into()), vec![MemberRole::Member])?;
+        let rfc_v6 = mesh_protocol::rfc4193_address(&net.network_id.network_uuid, &dev.node_id());
+        // Admin explicitly removes the IPv4, leaving only IPv6.
+        store.update_member(uuid, &dev.node_id(), None, None, Some(vec![rfc_v6.to_string()]))?;
+        // Revoke while 10.70.0.5 is still in A's cooldown.
+        store.revoke_member(uuid, &dev.node_id())?;
+        // Auto-restore tries to allocate an IPv4 from the 1-IP pool; 10.70.0.5 must remain
+        // blocked in cooldown and NOT be resurrected (resulting in IpPoolExhausted).
+        let err = store.restore_member(uuid, &dev.node_id(), None).unwrap_err();
+        assert!(matches!(err, ControlError::IpPoolExhausted(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_revoke_is_idempotent_and_preserves_revoked_ips_snapshot() -> Result<(), ControlError>
+    {
+        let store = ControlStore::open_in_memory()?;
+        let net = store.create_network("10.80.0.0/24", Some(1280), [11; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        let dev = DeviceIdentity::from_secret_bytes([92; 32]);
+        store.ensure_member_approved(uuid, &dev, Some("Multi".into()), vec![MemberRole::Member])?;
+        store.update_member(
+            uuid,
+            &dev.node_id(),
+            None,
+            None,
+            Some(vec!["10.80.0.5/24".into(), "10.80.0.6/24".into()]),
+        )?;
+
+        let rev1 = store.revoke_member(uuid, &dev.node_id())?;
+        let rev2 = store.revoke_member(uuid, &dev.node_id())?;
+        assert_eq!(rev1, rev2, "repeated revoke must be idempotent");
+
+        let (ips, rev3) = store.restore_member(uuid, &dev.node_id(), None)?;
+        assert_eq!(rev3, rev1 + 1);
+        assert_eq!(
+            ips,
+            vec![
+                "10.80.0.5/24".parse::<IpNet>().unwrap(),
+                "10.80.0.6/24".parse::<IpNet>().unwrap(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rejects_corrupt_entry_in_revoked_ips_json() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let net = store.create_network("10.81.0.0/24", Some(1280), [12; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        let dev = DeviceIdentity::from_secret_bytes([93; 32]);
+        store.ensure_member_approved(uuid, &dev, Some("Corrupt".into()), vec![MemberRole::Member])?;
+        let rev = store.revoke_member(uuid, &dev.node_id())?;
+
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE members SET revoked_ips_json = '[\"10.81.0.5/24\", \"not-an-ip\"]'
+                 WHERE network_uuid = ?1 AND node_id = ?2",
+                params![uuid, dev.node_id().to_hex()],
+            )?;
+        }
+
+        // Both automatic and explicit fixed_ips restore must reject the corrupt snapshot and roll back.
+        let err_auto = store.restore_member(uuid, &dev.node_id(), None).unwrap_err();
+        assert!(matches!(err_auto, ControlError::BadRequest(_)));
+        let err_explicit = store
+            .restore_member(uuid, &dev.node_id(), Some(vec!["10.81.0.8/24".into()]))
+            .unwrap_err();
+        assert!(matches!(err_explicit, ControlError::BadRequest(_)));
+
+        // Non-NULL blank snapshot must also be rejected rather than treated as NULL.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE members SET revoked_ips_json = '   '
+                 WHERE network_uuid = ?1 AND node_id = ?2",
+                params![uuid, dev.node_id().to_hex()],
+            )?;
+        }
+        let err_blank = store
+            .restore_member(uuid, &dev.node_id(), Some(vec!["10.81.0.8/24".into()]))
+            .unwrap_err();
+        assert!(matches!(err_blank, ControlError::BadRequest(_)));
+
+        // Non-UTF-8 / BLOB snapshot must also map to BadRequest rather than Db/500.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE members SET revoked_ips_json = X'FFFE'
+                 WHERE network_uuid = ?1 AND node_id = ?2",
+                params![uuid, dev.node_id().to_hex()],
+            )?;
+        }
+        let err_blob = store
+            .restore_member(uuid, &dev.node_id(), Some(vec!["10.81.0.8/24".into()]))
+            .unwrap_err();
+        assert!(matches!(err_blob, ControlError::BadRequest(_)));
+
+        let snap = store.build_signed_snapshot(uuid)?.verify(
+            &net.network_id.key(),
+            Utc::now().timestamp(),
+            None,
+        )?;
+        assert_eq!(snap.revision, rev);
+        assert!(!snap.members.iter().any(|m| m.node_id == dev.node_id()));
+        Ok(())
+    }
+
+    #[test]
+    fn update_network_name_validates_and_persists() -> Result<(), ControlError> {
+        let store = ControlStore::open_in_memory()?;
+        let net = store.create_network("10.82.0.0/24", Some(1280), [13; 32])?;
+        let uuid = &net.network_uuid_hex;
+
+        // Valid rename trims surrounding whitespace
+        let saved = store.update_network_name(uuid, "  Home Lab  ")?;
+        assert_eq!(saved, "Home Lab");
+        let list = store.list_networks()?;
+        assert_eq!(list[0].name, "Home Lab");
+
+        // Clearing name is allowed
+        let cleared = store.update_network_name(uuid, "   ")?;
+        assert_eq!(cleared, "");
+
+        // > 80 chars or control chars rejected
+        assert!(matches!(
+            store.update_network_name(uuid, &"a".repeat(81)),
+            Err(ControlError::BadRequest(_))
+        ));
+        assert!(matches!(
+            store.update_network_name(uuid, "bad\nname"),
+            Err(ControlError::BadRequest(_))
+        ));
+
+        // Unknown network UUID -> NetworkNotFound
+        assert!(matches!(
+            store.update_network_name(&"ff".repeat(16), "Ghost"),
+            Err(ControlError::NetworkNotFound(_))
+        ));
         Ok(())
     }
 }
