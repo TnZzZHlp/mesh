@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 #[cfg(target_os = "linux")]
 use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
@@ -186,7 +186,8 @@ pub struct MeshTun {
     name: String,
     local_ips: Mutex<Vec<IpNet>>,
     ips_dirty: AtomicBool,
-    mtu: Mutex<u16>,
+    mtu: AtomicU16,
+    mtu_lock: Mutex<()>,
     skip_conflict_check: bool,
     owned_routes: Option<Mutex<OwnedRouteTracker>>,
 }
@@ -293,7 +294,8 @@ impl MeshTun {
             name: actual_name,
             local_ips: Mutex::new(applied_ips),
             ips_dirty: AtomicBool::new(false),
-            mtu: Mutex::new(effective_mtu),
+            mtu: AtomicU16::new(effective_mtu),
+            mtu_lock: Mutex::new(()),
             skip_conflict_check: cfg.skip_conflict_check,
             owned_routes: Some(Mutex::new(OwnedRouteTracker::default())),
             #[cfg(target_os = "linux")]
@@ -344,7 +346,8 @@ impl MeshTun {
             name: "external".into(),
             local_ips: Mutex::new(ips),
             ips_dirty: AtomicBool::new(false),
-            mtu: Mutex::new(mtu),
+            mtu: AtomicU16::new(mtu),
+            mtu_lock: Mutex::new(()),
             skip_conflict_check: true,
             owned_routes: None,
             #[cfg(target_os = "linux")]
@@ -544,19 +547,20 @@ impl MeshTun {
     }
 
     pub fn mtu(&self) -> u16 {
-        *self.mtu.lock().unwrap()
+        self.mtu.load(Ordering::Acquire)
     }
 
     pub fn set_mtu(&self, mtu: u16) -> Result<(), TunError> {
-        let mut current = self.mtu.lock().unwrap();
-        if *current == mtu {
+        let _guard = self.mtu_lock.lock().unwrap();
+        let current = self.mtu.load(Ordering::Acquire);
+        if current == mtu {
             return Ok(());
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.owned_routes.is_some() {
             set_tun_mtu(&self.dev, &self.name, mtu)?;
         }
-        *current = mtu;
+        self.mtu.store(mtu, Ordering::Release);
         tracing::info!(iface = %self.name, mtu, "hot-updated TUN MTU");
         Ok(())
     }
@@ -582,10 +586,12 @@ impl MeshTun {
             if self.offload_enabled {
                 use mesh_protocol::gso::HEADROOM;
                 let mut end = 0;
+                let mut gso_accepted = 0usize;
+                let mut gso_bytes = 0usize;
                 for _ in 0..64 {
                     let n = if let Some(n) = batch.deferred.take() {
                         n
-                    } else if end == 0 {
+                    } else if end == 0 && gso_accepted == 0 {
                         self.dev.recv(&mut batch.original[HEADROOM..]).await?
                     } else if let Ok(n) = self.dev.try_recv(&mut batch.original[HEADROOM..]) {
                         n
@@ -600,7 +606,12 @@ impl MeshTun {
                             break;
                         }
                         if accept(&mut batch.original, n) {
-                            return Ok(reader);
+                            gso_accepted += 1;
+                            gso_bytes += n;
+                            if gso_accepted >= 16 || gso_bytes >= 512 * 1024 {
+                                return Ok(reader);
+                            }
+                            continue;
                         }
                     }
                     let count = split::unpack(
@@ -608,7 +619,7 @@ impl MeshTun {
                         &mut batch.buffers[end..],
                         &mut batch.sizes[end..],
                     )?;
-                    let cur_mtu = *self.mtu.lock().unwrap();
+                    let cur_mtu = self.mtu.load(Ordering::Relaxed);
                     if batch.sizes[end..end + count]
                         .iter()
                         .all(|&n| n <= usize::from(cur_mtu))
@@ -618,6 +629,9 @@ impl MeshTun {
                     if end >= 64 {
                         break;
                     }
+                }
+                if gso_accepted > 0 && end == 0 {
+                    return Ok(reader);
                 }
                 batch.pending = 0..end;
                 continue;
@@ -635,17 +649,86 @@ impl MeshTun {
         Ok(reader)
     }
 
+    /// Synchronously write leading TCP GSO packets directly to TUN without async/Box overhead.
+    /// Stops at the first non-GSO packet, `WouldBlock`, or hard error and always returns the
+    /// exact count of already-injected packets alongside any hard error so callers never
+    /// duplicate an already-delivered prefix.
+    #[inline]
+    pub fn try_send_gso_batch(&self, packets: &[bytes::Bytes]) -> (usize, Option<io::Error>) {
+        #[cfg(target_os = "linux")]
+        if self.offload_enabled {
+            let cur_mtu = self.mtu.load(Ordering::Relaxed);
+            let mut sent = 0;
+            for pkt in packets {
+                if pkt.first() != Some(&1) {
+                    break;
+                }
+                if !mesh_protocol::gso::valid(pkt, cur_mtu) {
+                    return (sent, Some(io::Error::other("invalid TCP GSO packet")));
+                }
+                match self.dev.try_send(pkt) {
+                    Ok(_) => sent += 1,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return (sent, Some(e)),
+                }
+            }
+            return (sent, None);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = packets;
+        (0, None)
+    }
+
     pub async fn send_batch(&self, packets: &[bytes::Bytes]) -> io::Result<()> {
+        match self.send_batch_counted(packets).await {
+            (_, None) => Ok(()),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    /// Write a batch of packets to TUN, returning `(delivered_packets, first_error)` so callers
+    /// can maintain exact drop telemetry even on mid-batch errors.
+    pub async fn send_batch_counted(&self, packets: &[bytes::Bytes]) -> (usize, Option<io::Error>) {
+        let mut delivered = 0usize;
         #[cfg(target_os = "linux")]
         if self.offload_enabled {
             let mut remaining = packets;
+            let mut stack = [0u8; VIRTIO_NET_HDR_LEN + 2048];
             while !remaining.is_empty() {
                 if remaining[0].first() == Some(&1) {
-                    let cur_mtu = *self.mtu.lock().unwrap();
+                    let cur_mtu = self.mtu.load(Ordering::Relaxed);
                     if !mesh_protocol::gso::valid(&remaining[0], cur_mtu) {
-                        return Err(io::Error::other("invalid TCP GSO packet"));
+                        return (delivered, Some(io::Error::other("invalid TCP GSO packet")));
                     }
-                    self.dev.send(&remaining[0]).await?;
+                    let res = match self.dev.try_send(&remaining[0]) {
+                        Ok(_) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            self.dev.send(&remaining[0]).await.map(|_| ())
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = res {
+                        return (delivered, Some(e));
+                    }
+                    delivered += 1;
+                    remaining = &remaining[1..];
+                    continue;
+                }
+                // Pure TCP ACKs / tiny control packets (<= 64B) cannot be GRO-coalesced;
+                // bypass GROTable lock and heap buffers.
+                if remaining[0].len() <= 64 {
+                    let frame = framed(&remaining[0], &mut stack);
+                    let res = match self.dev.try_send(&frame) {
+                        Ok(_) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            self.dev.send(&frame).await.map(|_| ())
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = res {
+                        return (delivered, Some(e));
+                    }
+                    delivered += 1;
                     remaining = &remaining[1..];
                     continue;
                 }
@@ -657,7 +740,7 @@ impl MeshTun {
                 let n = remaining
                     .iter()
                     .take(IDEAL_BATCH_SIZE)
-                    .take_while(|p| p.first() != Some(&1))
+                    .take_while(|p| p.first() != Some(&1) && p.len() > 64)
                     .count();
                 let chunk = &remaining[..n];
                 remaining = &remaining[n..];
@@ -672,7 +755,10 @@ impl MeshTun {
                     if count == 0 {
                         break;
                     }
-                    self.dev.send(&buffers[0]).await?;
+                    if let Err(e) = self.dev.send(&buffers[0]).await {
+                        return (delivered, Some(e));
+                    }
+                    delivered += count;
                     chunk = &chunk[count..];
                 }
                 if chunk.is_empty() {
@@ -683,16 +769,24 @@ impl MeshTun {
                     buf.resize(VIRTIO_NET_HDR_LEN, 0);
                     buf.extend_from_slice(pkt);
                 }
-                self.dev
+                if let Err(e) = self
+                    .dev
                     .send_multiple(table, &mut buffers[..chunk.len()], VIRTIO_NET_HDR_LEN)
-                    .await?;
+                    .await
+                {
+                    return (delivered, Some(e));
+                }
+                delivered += chunk.len();
             }
-            return Ok(());
+            return (delivered, None);
         }
         for pkt in packets {
-            self.dev.send(pkt).await?;
+            if let Err(e) = self.dev.send(pkt).await {
+                return (delivered, Some(e));
+            }
+            delivered += 1;
         }
-        Ok(())
+        (delivered, None)
     }
 
     pub async fn recv(&self, buf: &mut [u8]) -> Result<usize, TunError> {

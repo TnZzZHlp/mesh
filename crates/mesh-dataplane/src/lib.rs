@@ -854,4 +854,546 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn idle_probe_loop_wakes_all_paths_catches_cadence_race_and_checks_primary_quic_port() {
+        let ca = NetworkCa::generate("idle-test").unwrap();
+        let a_id = DeviceIdentity::generate();
+        let b_id = DeviceIdentity::generate();
+        let uuid = [0x44u8; 16];
+        let fp = RootKeyFingerprint([0x55u8; 32]);
+
+        let a_bundle = ca.issue_member_cert(&a_id).unwrap();
+        let b_bundle = ca.issue_member_cert(&b_id).unwrap();
+
+        let (a_in_tx, _a_in_rx) = mpsc::channel(64);
+        let (b_in_tx, _b_in_rx) = mpsc::channel(64);
+        let sess_a = PeerSession::new(
+            a_id.node_id(),
+            1,
+            b_id.node_id(),
+            uuid,
+            fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            a_in_tx,
+        );
+        let sess_b = PeerSession::new(
+            b_id.node_id(),
+            1,
+            a_id.node_id(),
+            uuid,
+            fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            b_in_tx,
+        );
+
+        // Attach a real TCP path first: TCP-only must NOT count as primary IPv4 QUIC.
+        let b_tcp = TcpPeerListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            build_server_config(&b_bundle, ALPN_MESH_DATA).unwrap(),
+            DEFAULT_INNER_MTU,
+        )
+        .await
+        .unwrap();
+        let b_tcp_addr = b_tcp.local_addr().unwrap();
+        let sess_b_t = sess_b.clone();
+        let b_t_task = tokio::spawn(async move {
+            let (conn, remote) = b_tcp.accept().await.unwrap();
+            sess_b_t
+                .attach_tcp_path(
+                    conn,
+                    PathIdentity {
+                        transport: TransportKind::Tcp,
+                        family: AddressFamily::from_addr(remote),
+                        local_addr: None,
+                        remote_addr: remote,
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        let a_t_conn = connect_tcp_peer(
+            b_tcp_addr,
+            b_id.node_id(),
+            build_client_config(&a_bundle, ALPN_MESH_DATA).unwrap(),
+            DEFAULT_INNER_MTU,
+        )
+        .await
+        .unwrap();
+        sess_a
+            .attach_tcp_path(
+                a_t_conn,
+                PathIdentity {
+                    transport: TransportKind::Tcp,
+                    family: AddressFamily::V4,
+                    local_addr: None,
+                    remote_addr: b_tcp_addr,
+                },
+            )
+            .await
+            .unwrap();
+        b_t_task.await.unwrap();
+
+        let a_quic = QuicTransport::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            build_server_config(&a_bundle, ALPN_MESH_DATA).unwrap(),
+            build_client_config(&a_bundle, ALPN_MESH_DATA).unwrap(),
+        )
+        .unwrap();
+        let a_quic_port = a_quic.local_addr().unwrap().port();
+        assert!(!sess_a.has_active_public_ipv4_quic_on_port(a_quic_port).await);
+
+        // Now attach a real IPv4 QUIC path bound to `a_quic_port`.
+        let b_quic = std::sync::Arc::new(
+            QuicTransport::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                build_server_config(&b_bundle, ALPN_MESH_DATA).unwrap(),
+                build_client_config(&b_bundle, ALPN_MESH_DATA).unwrap(),
+            )
+            .unwrap(),
+        );
+        let b_quic_addr = b_quic.local_addr().unwrap();
+        let sess_b_q = sess_b.clone();
+        let b_quic_1 = b_quic.clone();
+        let b_q_task = tokio::spawn(async move {
+            let conn = b_quic_1.accept(DEFAULT_INNER_MTU).await.unwrap();
+            let remote = conn.remote_addr();
+            sess_b_q
+                .attach_quic_path(
+                    conn,
+                    PathIdentity {
+                        transport: TransportKind::Quic,
+                        family: AddressFamily::from_addr(remote),
+                        local_addr: None,
+                        remote_addr: remote,
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        let a_q_conn = a_quic
+            .connect(b_quic_addr, b_id.node_id(), DEFAULT_INNER_MTU)
+            .await
+            .unwrap();
+        sess_a
+            .attach_quic_path(
+                a_q_conn,
+                PathIdentity {
+                    transport: TransportKind::Quic,
+                    family: AddressFamily::V4,
+                    local_addr: None,
+                    remote_addr: b_quic_addr,
+                },
+            )
+            .await
+            .unwrap();
+        b_q_task.await.unwrap();
+
+        // Loopback (127.0.0.1) QUIC path on primary port must NOT be treated as keeping a public
+        // IPv4 NAT mapping alive (Round 7 M1).
+        assert!(!sess_a.has_active_public_ipv4_quic_on_port(a_quic_port).await);
+        assert!(!sess_a.has_active_public_ipv4_quic_on_port(0).await);
+
+        // A public IPv4 remote QUIC path on `a_quic_port` DOES match, while a different port does not.
+        {
+            let sb_pub = sess_b.clone();
+            let bq_pub = b_quic.clone();
+            let pub_task = tokio::spawn(async move {
+                let conn = bq_pub.accept(DEFAULT_INNER_MTU).await.unwrap();
+                let _ = sb_pub
+                    .attach_quic_path(
+                        conn,
+                        PathIdentity {
+                            transport: TransportKind::Quic,
+                            family: AddressFamily::V4,
+                            local_addr: None,
+                            remote_addr: "1.1.1.1:443".parse().unwrap(),
+                        },
+                    )
+                    .await;
+            });
+            let a_pub_conn = a_quic
+                .connect(b_quic_addr, b_id.node_id(), DEFAULT_INNER_MTU)
+                .await
+                .unwrap();
+            let _ = sess_a
+                .attach_quic_path(
+                    a_pub_conn,
+                    PathIdentity {
+                        transport: TransportKind::Quic,
+                        family: AddressFamily::V4,
+                        local_addr: None,
+                        remote_addr: "1.1.1.1:443".parse().unwrap(),
+                    },
+                )
+                .await
+                .unwrap();
+            pub_task.await.unwrap();
+            assert!(sess_a.has_active_public_ipv4_quic_on_port(a_quic_port).await);
+            assert!(
+                !sess_a
+                    .has_active_public_ipv4_quic_on_port(a_quic_port.wrapping_add(1).max(1))
+                    .await
+            );
+        }
+
+        // 1. Fresh session (zero prior traffic): Active -> note_data_activity() right before
+        // cadence.changed() to Idle must NOT swallow the activity and enter 60s sleep (H1).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sess_a.note_data_activity();
+        sess_a.set_probe_interval(Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            sess_a.idle_waiter_count(),
+            0,
+            "activity right before entering Idle must keep probe loops in fast feedback"
+        );
+
+        // 2. On a fresh idle pair, both attached paths register as idle waiters (`idle_waiters == 2`),
+        // and `close_all_paths()` immediately wakes and exits both tasks (`2 -> 0`) while `sess_a`
+        // remains alive (M1).
+        sess_a.close_all_paths("phase-1-done").await;
+        sess_b.close_all_paths("phase-1-done").await;
+
+        let (a2_tx, _a2_rx) = mpsc::channel(64);
+        let (b2_tx, mut b2_rx) = mpsc::channel(64);
+        let sess_a2 = PeerSession::new(
+            a_id.node_id(),
+            2,
+            b_id.node_id(),
+            uuid,
+            fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            a2_tx,
+        );
+        let sess_b2 = PeerSession::new(
+            b_id.node_id(),
+            2,
+            a_id.node_id(),
+            uuid,
+            fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            b2_tx,
+        );
+        // Attach QUIC + TCP paths to sess_a2 / sess_b2
+        let b2_tcp = TcpPeerListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            build_server_config(&b_bundle, ALPN_MESH_DATA).unwrap(),
+            DEFAULT_INNER_MTU,
+        )
+        .await
+        .unwrap();
+        let b2_tcp_addr = b2_tcp.local_addr().unwrap();
+        let sb2_t = sess_b2.clone();
+        let b2_t_task = tokio::spawn(async move {
+            let (conn, remote) = b2_tcp.accept().await.unwrap();
+            sb2_t
+                .attach_tcp_path(
+                    conn,
+                    PathIdentity {
+                        transport: TransportKind::Tcp,
+                        family: AddressFamily::from_addr(remote),
+                        local_addr: None,
+                        remote_addr: remote,
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        let a2_t_conn = connect_tcp_peer(
+            b2_tcp_addr,
+            b_id.node_id(),
+            build_client_config(&a_bundle, ALPN_MESH_DATA).unwrap(),
+            DEFAULT_INNER_MTU,
+        )
+        .await
+        .unwrap();
+        sess_a2
+            .attach_tcp_path(
+                a2_t_conn,
+                PathIdentity {
+                    transport: TransportKind::Tcp,
+                    family: AddressFamily::V4,
+                    local_addr: None,
+                    remote_addr: b2_tcp_addr,
+                },
+            )
+            .await
+            .unwrap();
+        b2_t_task.await.unwrap();
+
+        let sb2_q = sess_b2.clone();
+        let b_quic_2 = b_quic.clone();
+        let b2_q_task = tokio::spawn(async move {
+            let conn = b_quic_2.accept(DEFAULT_INNER_MTU).await.unwrap();
+            let remote = conn.remote_addr();
+            sb2_q
+                .attach_quic_path(
+                    conn,
+                    PathIdentity {
+                        transport: TransportKind::Quic,
+                        family: AddressFamily::from_addr(remote),
+                        local_addr: None,
+                        remote_addr: remote,
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        let a2_q_conn = a_quic
+            .connect(b_quic_addr, b_id.node_id(), DEFAULT_INNER_MTU)
+            .await
+            .unwrap();
+        sess_a2
+            .attach_quic_path(
+                a2_q_conn,
+                PathIdentity {
+                    transport: TransportKind::Quic,
+                    family: AddressFamily::V4,
+                    local_addr: None,
+                    remote_addr: b_quic_addr,
+                },
+            )
+            .await
+            .unwrap();
+        b2_q_task.await.unwrap();
+
+        sess_a2.set_probe_interval(Duration::from_secs(60));
+        let wait_idle = tokio::time::timeout(Duration::from_secs(2), async {
+            while sess_a2.idle_waiter_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(wait_idle.is_ok(), "both probe loops must register as idle waiters");
+
+        // 3. Single real batch send immediately wakes BOTH idle probe loops (`2 -> 0`).
+        let mut pkt = vec![0u8; 64];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(64u16).to_be_bytes());
+        pkt[9] = 17;
+        let parsed = mesh_protocol::parse_ip(&pkt).unwrap();
+        assert_eq!(sess_a2.send_ip_batch(&[(&pkt[..], parsed)]), 1);
+        let _ = tokio::time::timeout(Duration::from_secs(2), b2_rx.recv())
+            .await
+            .expect("batch packet delivered");
+        let woke_all = tokio::time::timeout(Duration::from_millis(500), async {
+            while sess_a2.idle_waiter_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(woke_all.is_ok(), "single batch send must wake both idle probe loops");
+
+        // 4. Verify `2 -> close_all_paths() -> 0` on a fresh idle session while session stays alive.
+        sess_a2.close_all_paths("phase-2-done").await;
+        sess_b2.close_all_paths("phase-2-done").await;
+
+        let (a3_tx, _a3_rx) = mpsc::channel(64);
+        let (b3_tx, _b3_rx) = mpsc::channel(64);
+        let sess_a3 = PeerSession::new(
+            a_id.node_id(),
+            3,
+            b_id.node_id(),
+            uuid,
+            fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            a3_tx,
+        );
+        let sess_b3 = PeerSession::new(
+            b_id.node_id(),
+            3,
+            a_id.node_id(),
+            uuid,
+            fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            b3_tx,
+        );
+        let b3_tcp = TcpPeerListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            build_server_config(&b_bundle, ALPN_MESH_DATA).unwrap(),
+            DEFAULT_INNER_MTU,
+        )
+        .await
+        .unwrap();
+        let b3_tcp_addr = b3_tcp.local_addr().unwrap();
+        let sb3_t = sess_b3.clone();
+        let b3_t_task = tokio::spawn(async move {
+            let (conn, remote) = b3_tcp.accept().await.unwrap();
+            sb3_t
+                .attach_tcp_path(
+                    conn,
+                    PathIdentity {
+                        transport: TransportKind::Tcp,
+                        family: AddressFamily::from_addr(remote),
+                        local_addr: None,
+                        remote_addr: remote,
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        let a3_t_conn = connect_tcp_peer(
+            b3_tcp_addr,
+            b_id.node_id(),
+            build_client_config(&a_bundle, ALPN_MESH_DATA).unwrap(),
+            DEFAULT_INNER_MTU,
+        )
+        .await
+        .unwrap();
+        sess_a3
+            .attach_tcp_path(
+                a3_t_conn,
+                PathIdentity {
+                    transport: TransportKind::Tcp,
+                    family: AddressFamily::V4,
+                    local_addr: None,
+                    remote_addr: b3_tcp_addr,
+                },
+            )
+            .await
+            .unwrap();
+        b3_t_task.await.unwrap();
+
+        let sb3_q = sess_b3.clone();
+        let b_quic_3 = b_quic.clone();
+        let b3_q_task = tokio::spawn(async move {
+            let conn = b_quic_3.accept(DEFAULT_INNER_MTU).await.unwrap();
+            let remote = conn.remote_addr();
+            sb3_q
+                .attach_quic_path(
+                    conn,
+                    PathIdentity {
+                        transport: TransportKind::Quic,
+                        family: AddressFamily::from_addr(remote),
+                        local_addr: None,
+                        remote_addr: remote,
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        let a3_q_conn = a_quic
+            .connect(b_quic_addr, b_id.node_id(), DEFAULT_INNER_MTU)
+            .await
+            .unwrap();
+        sess_a3
+            .attach_quic_path(
+                a3_q_conn,
+                PathIdentity {
+                    transport: TransportKind::Quic,
+                    family: AddressFamily::V4,
+                    local_addr: None,
+                    remote_addr: b_quic_addr,
+                },
+            )
+            .await
+            .unwrap();
+        b3_q_task.await.unwrap();
+
+        sess_a3.set_probe_interval(Duration::from_secs(60));
+        let wait_idle_3 = tokio::time::timeout(Duration::from_secs(2), async {
+            while sess_a3.idle_waiter_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(wait_idle_3.is_ok(), "both probe loops must be idle (2) before close");
+        assert_eq!(sess_a3.idle_waiter_count(), 2);
+
+        sess_a3.close_all_paths("test-close-while-idle").await;
+        assert!(!sess_a3.has_active_public_ipv4_quic_on_port(a_quic_port).await);
+        let drained = tokio::time::timeout(Duration::from_millis(500), async {
+            while sess_a3.idle_waiter_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            drained.is_ok(),
+            "close_all_paths() must drop idle_waiters from 2 to 0 while session is alive"
+        );
+        sess_b3.close_all_paths("test-done").await;
+
+        // 5. Session already in Idle (60s) when path attaches, and a packet is sent IMMEDIATELY
+        // (zero sleep before probe loop's first poll): `initial_activity_seq` captured before path
+        // registration must prevent swallowing the first packet (Round 6 M1).
+        let (a4_tx, _a4_rx) = mpsc::channel(64);
+        let (b4_tx, mut b4_rx) = mpsc::channel(64);
+        let sess_a4 = PeerSession::new(
+            a_id.node_id(),
+            4,
+            b_id.node_id(),
+            uuid,
+            fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            a4_tx,
+        );
+        let sess_b4 = PeerSession::new(
+            b_id.node_id(),
+            4,
+            a_id.node_id(),
+            uuid,
+            fp,
+            DEFAULT_INNER_MTU,
+            default_scheduler_config(),
+            b4_tx,
+        );
+        sess_a4.set_probe_interval(Duration::from_secs(60));
+        let sb4_q = sess_b4.clone();
+        let b_quic_4 = b_quic.clone();
+        let b4_q_task = tokio::spawn(async move {
+            let conn = b_quic_4.accept(DEFAULT_INNER_MTU).await.unwrap();
+            let remote = conn.remote_addr();
+            sb4_q
+                .attach_quic_path(
+                    conn,
+                    PathIdentity {
+                        transport: TransportKind::Quic,
+                        family: AddressFamily::from_addr(remote),
+                        local_addr: None,
+                        remote_addr: remote,
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        let a4_q_conn = a_quic
+            .connect(b_quic_addr, b_id.node_id(), DEFAULT_INNER_MTU)
+            .await
+            .unwrap();
+        sess_a4
+            .attach_quic_path(
+                a4_q_conn,
+                PathIdentity {
+                    transport: TransportKind::Quic,
+                    family: AddressFamily::V4,
+                    local_addr: None,
+                    remote_addr: b_quic_addr,
+                },
+            )
+            .await
+            .unwrap();
+        // Zero sleep: immediately send a packet right after path registration.
+        assert_eq!(sess_a4.send_ip_batch(&[(&pkt[..], parsed)]), 1);
+        b4_q_task.await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), b4_rx.recv())
+            .await
+            .expect("immediate packet delivered");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            sess_a4.idle_waiter_count(),
+            0,
+            "packet sent immediately after attach in Idle mode must keep probe loop in fast feedback"
+        );
+        sess_a4.close_all_paths("test-done").await;
+        sess_b4.close_all_paths("test-done").await;
+    }
 }

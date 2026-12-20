@@ -113,9 +113,22 @@ impl NodeRuntimeHandle {
             if let Err(e) = self.refresh_rules(false).await {
                 warn!("refresh bypass: {e}");
             }
-            tokio::select! {
-                _ = self.refresh_signal.notified() => {},
-                _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {},
+            let has_auto_sources = self
+                .exit_policy
+                .rules
+                .read()
+                .await
+                .config
+                .rule_urls
+                .iter()
+                .any(|u| u.enabled && u.refresh_hours > 0);
+            if has_auto_sources {
+                tokio::select! {
+                    _ = self.refresh_signal.notified() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {},
+                }
+            } else {
+                self.refresh_signal.notified().await;
             }
         }
     }

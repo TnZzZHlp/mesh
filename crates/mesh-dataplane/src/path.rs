@@ -96,6 +96,8 @@ pub struct PathStats {
     drain_sample: Option<(Instant, u64, usize)>,
     slow_window: bool,
     pub(crate) shared_underlay: bool,
+    /// Last power state (`CAP_PEER_IDLE`) this peer advertised on *this* path.
+    pub(crate) peer_idle: bool,
 }
 
 impl PathStats {
@@ -150,6 +152,7 @@ impl PathStats {
             drain_sample: None,
             slow_window: false,
             shared_underlay: false,
+            peer_idle: false,
         }
     }
 

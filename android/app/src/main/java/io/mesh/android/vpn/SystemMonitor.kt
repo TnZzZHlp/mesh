@@ -20,7 +20,8 @@ internal class SystemMonitor(
     private val context: Context,
     private val handle: MeshAndroidHandle,
     private val enqueue: (() -> Unit) -> Unit,
-    private val onSsidChanged: (String?) -> Unit = {}
+    private val onSsidChanged: (String?) -> Unit = {},
+    private val onPowerModeChanged: (Boolean) -> Unit = {}
 ) : AutoCloseable {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)!!
     private val power = context.getSystemService(PowerManager::class.java)!!
@@ -33,9 +34,22 @@ internal class SystemMonitor(
     private var defaultNetwork: Network? = null
     private var defaultIsWifi = false
     private val wifiSsids = LinkedHashMap<Network, String?>()
+    private val wifiDedup = WifiCallbackDedup<Network>()
+    private val defaultCallbackLock = Any()
+    private var lastDefaultTransport: Pair<Network, Int>? = null
     private var lastReportedSsid: String? = null
     private var ssidInitialized = false
+    private var powerInitialized = false
     private val refresh = Runnable { enqueue { if (listening) updateNetwork() } }
+
+    private fun transportMask(caps: NetworkCapabilities): Int {
+        var mask = 0
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask = mask or 1
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask = mask or 2
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) mask = mask or 4
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask = mask or 8
+        return mask
+    }
 
     private fun scheduleRefresh() {
         if (!listening) return
@@ -84,25 +98,43 @@ internal class SystemMonitor(
         private set
 
     private fun updatePower() {
-        idle = idleMode(power.isInteractive, power.isDeviceIdleMode)
-        handle.setPowerMode(idle)
+        val next = idleMode(power.isInteractive, power.isDeviceIdleMode)
+        if (!powerInitialized || next != idle) {
+            powerInitialized = true
+            idle = next
+            onPowerModeChanged(next)
+        }
     }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = enqueue(::scheduleRefresh)
-        override fun onLost(network: Network) = enqueue(::scheduleRefresh)
-        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = enqueue(::scheduleRefresh)
-        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = enqueue(::scheduleRefresh)
+        override fun onAvailable(network: Network) {
+            synchronized(defaultCallbackLock) { lastDefaultTransport = null }
+            enqueue(::scheduleRefresh)
+        }
+
+        override fun onLost(network: Network) {
+            synchronized(defaultCallbackLock) { lastDefaultTransport = null }
+            enqueue(::scheduleRefresh)
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) =
+            enqueue(::scheduleRefresh)
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            val current = network to transportMask(networkCapabilities)
+            synchronized(defaultCallbackLock) {
+                if (lastDefaultTransport == current) return
+                lastDefaultTransport = current
+            }
+            enqueue(::scheduleRefresh)
+        }
     }
 
-    private fun handleWifiCapabilities(network: Network, caps: NetworkCapabilities) {
+    private fun handleWifiSsid(network: Network, callbackSsid: String?) {
         if (!wifiListening) return
-        val ssid = if (Build.VERSION.SDK_INT >= 29) {
-            normalizeWifiSsid((caps.transportInfo as? WifiInfo)?.ssid)
-        } else {
-            null
-        }
-        wifiSsids[network] = ssid ?: readCurrentWifiSsid(context)
+        val resolved = callbackSsid ?: readCurrentWifiSsid(context)
+        if (wifiSsids.containsKey(network) && wifiSsids[network] == resolved) return
+        wifiSsids[network] = resolved
         evaluateSsid()
     }
 
@@ -112,22 +144,36 @@ internal class SystemMonitor(
         evaluateSsid()
     }
 
+    private fun onWifiCapsCallback(network: Network, caps: NetworkCapabilities) {
+        val ssid = if (Build.VERSION.SDK_INT >= 29) {
+            normalizeWifiSsid((caps.transportInfo as? WifiInfo)?.ssid)
+        } else {
+            null
+        }
+        if (!wifiDedup.shouldDispatch(network, ssid)) return
+        enqueue { handleWifiSsid(network, ssid) }
+    }
+
     private val wifiCallback: ConnectivityManager.NetworkCallback =
         if (Build.VERSION.SDK_INT >= 31) {
             object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
-                    enqueue { handleWifiCapabilities(network, caps) }
+                    onWifiCapsCallback(network, caps)
 
-                override fun onLost(network: Network) =
+                override fun onLost(network: Network) {
+                    wifiDedup.clear(network)
                     enqueue { handleWifiLost(network) }
+                }
             }
         } else {
             object : ConnectivityManager.NetworkCallback() {
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
-                    enqueue { handleWifiCapabilities(network, caps) }
+                    onWifiCapsCallback(network, caps)
 
-                override fun onLost(network: Network) =
+                override fun onLost(network: Network) {
+                    wifiDedup.clear(network)
                     enqueue { handleWifiLost(network) }
+                }
             }
         }
 

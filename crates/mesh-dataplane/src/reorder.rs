@@ -141,6 +141,47 @@ impl ReorderBuffer {
         self.max_hold = DEFAULT_REORDER_MAX_HOLD + jitter.min(Duration::from_millis(60));
     }
 
+    pub(crate) fn has_pending_work(&self) -> bool {
+        !self.flows.is_empty()
+    }
+
+    pub(crate) fn has_buffered_or_arrivals(&self) -> bool {
+        self.current_bytes > 0 || self.flows.values().any(|fb| fb.arrivals > 0)
+    }
+
+    /// Returns how long the background flusher should sleep before calling `flush_expired`,
+    /// or `None` when the reorder buffer has no tracked flows and can sleep until notified.
+    pub(crate) fn next_flush_delay(&self, now: Instant) -> Option<Duration> {
+        if self.flows.is_empty() {
+            return None;
+        }
+        const ACTIVE_TICK: Duration = Duration::from_millis(5);
+        const STALE_FLOW_TTL: Duration = Duration::from_millis(250);
+        let mut soonest: Option<Duration> = None;
+        for fb in self.flows.values() {
+            let delay = if let Some((_, inserted_at)) = fb.buffered.values().next() {
+                let remaining = self
+                    .max_hold
+                    .saturating_sub(now.saturating_duration_since(*inserted_at));
+                remaining.min(ACTIVE_TICK)
+            } else if fb.arrivals > 0 {
+                ACTIVE_TICK
+            } else if let Some(last) = fb.last_active {
+                STALE_FLOW_TTL.saturating_sub(now.saturating_duration_since(last))
+            } else {
+                STALE_FLOW_TTL
+            };
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(delay),
+                None => delay,
+            });
+            if soonest == Some(Duration::ZERO) {
+                break;
+            }
+        }
+        soonest
+    }
+
     pub fn flush_expired(&mut self, now: Instant) -> Vec<Bytes> {
         let mut ready = Vec::new();
         let mut stale_flows = Vec::new();
@@ -165,7 +206,7 @@ impl ReorderBuffer {
             }
             if fb.buffered.is_empty()
                 && now.saturating_duration_since(*fb.last_active.get_or_insert(now))
-                    > Duration::from_millis(250)
+                    >= Duration::from_millis(250)
             {
                 stale_flows.push(flow_id);
             }
@@ -195,4 +236,44 @@ fn fast_flow_holds_one_burst_across_a_gap() {
     buffer.push_into(1, 1024, packet, None, &mut ready);
     assert_eq!(ready.len(), 576);
     assert_eq!(buffer.gap_skips, 0);
+}
+
+#[test]
+fn stale_flow_is_evicted_exactly_at_ttl_without_zero_delay_spin() {
+    let mut buffer = ReorderBuffer::default();
+    let t0 = Instant::now();
+    let mut ready = Vec::new();
+    buffer.push_into(1, 0, Bytes::from_static(b"a"), Some(t0), &mut ready);
+    let at_ttl = t0 + Duration::from_millis(250);
+    assert_eq!(buffer.next_flush_delay(at_ttl), Some(Duration::ZERO));
+    buffer.flush_expired(at_ttl);
+    // The flow must be gone after the flush at the exact TTL, so the flusher goes back to sleep.
+    assert_eq!(buffer.next_flush_delay(at_ttl), None);
+}
+
+#[test]
+fn next_flush_delay_sleeps_indefinitely_when_idle() {
+    let mut buffer = ReorderBuffer::default();
+    let t0 = Instant::now();
+    assert_eq!(buffer.next_flush_delay(t0), None);
+    assert!(!buffer.has_pending_work());
+
+    let mut ready = Vec::new();
+    buffer.push_into(1, 0, Bytes::from_static(b"a"), Some(t0), &mut ready);
+    assert_eq!(ready.len(), 1);
+    assert!(buffer.has_pending_work());
+    let stale_delay = buffer.next_flush_delay(t0).expect("active flow tracked");
+    assert!(stale_delay <= Duration::from_millis(250));
+
+    // Out-of-order packet tightens delay to <= 5ms
+    buffer.push_into(1, 2, Bytes::from_static(b"c"), Some(t0), &mut ready);
+    let ooo_delay = buffer.next_flush_delay(t0).expect("buffered packet");
+    assert!(ooo_delay <= Duration::from_millis(5));
+
+    // After max_hold + stale TTL, flushing evicts flow and returns None
+    let t1 = t0 + Duration::from_millis(300);
+    let flushed = buffer.flush_expired(t1);
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(buffer.next_flush_delay(t1), None);
+    assert!(!buffer.has_pending_work());
 }

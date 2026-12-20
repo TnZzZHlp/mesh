@@ -4,13 +4,13 @@ use mesh_dataplane::{AddressFamily, PathIdentity, TransportKind};
 use mesh_protocol::{CandidateTransport, EndpointCandidate, NodeId};
 use mesh_transport::{QuicTransport, TcpPeerListener, connect_tcp_peer_from};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicU16, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
@@ -115,6 +115,14 @@ type DialKey = (NodeId, Option<IpAddr>, SocketAddr, TransportKind);
 pub(crate) struct Dials {
     tasks: JoinSet<()>,
     active: HashMap<DialKey, tokio::task::AbortHandle>,
+    retry_backoff: HashMap<NodeId, (u32, Instant)>,
+    last_candidates: HashMap<NodeId, HashSet<(SocketAddr, CandidateTransport)>>,
+}
+
+impl Dials {
+    pub fn reset_backoff(&mut self) {
+        self.retry_backoff.clear();
+    }
 }
 
 pub(crate) struct Discovery<'a> {
@@ -131,13 +139,38 @@ impl Discovery<'_> {
         pending: &mut Dials,
         endpoints: &Endpoints,
         reason: DialReason,
+        idle: bool,
         quic: &Arc<QuicTransport>,
         local_phys_ips: &[IpAddr],
     ) {
         let local_node_id = self.local_node_id;
         let inner_mtu = self.inner_mtu.load(Ordering::Acquire);
+        let now = Instant::now();
         while pending.tasks.try_join_next().is_some() {}
         pending.active.retain(|_, task| !task.is_finished());
+        match reason {
+            DialReason::NetworkChange => {
+                pending.retry_backoff.clear();
+            }
+            DialReason::Refresh => {
+                for (&peer_id, cands) in endpoints {
+                    let cur: HashSet<(SocketAddr, CandidateTransport)> =
+                        cands.iter().map(|c| (c.addr, c.transport)).collect();
+                    let changed = pending.last_candidates.get(&peer_id) != Some(&cur);
+                    if changed {
+                        pending.retry_backoff.remove(&peer_id);
+                        pending.last_candidates.insert(peer_id, cur);
+                    }
+                }
+            }
+            DialReason::Retry => {}
+        }
+        pending
+            .retry_backoff
+            .retain(|peer, _| endpoints.contains_key(peer));
+        pending
+            .last_candidates
+            .retain(|peer, _| endpoints.contains_key(peer));
         for (&peer_id, cands) in endpoints {
             if peer_id == local_node_id {
                 continue;
@@ -146,8 +179,36 @@ impl Discovery<'_> {
                 continue;
             };
             let active = sess.active_path_count().await;
-            if active >= 6 || (active > 0 && matches!(reason, DialReason::Retry)) {
+            if active > 0 {
+                pending.retry_backoff.remove(&peer_id);
+            }
+            if active >= 6
+                || (active > 0 && matches!(reason, DialReason::Retry))
+                || (idle && active > 0 && matches!(reason, DialReason::Refresh))
+            {
                 continue;
+            }
+            if !matches!(reason, DialReason::NetworkChange) && active == 0 {
+                if let Some(&(_, next_allowed)) = pending.retry_backoff.get(&peer_id)
+                    && now < next_allowed
+                {
+                    continue;
+                }
+                let attempts = pending
+                    .retry_backoff
+                    .get(&peer_id)
+                    .map_or(0, |(a, _)| *a)
+                    .saturating_add(1);
+                let delay_ms = match attempts {
+                    1 => 1_500,
+                    2 => 3_000,
+                    3 => 6_000,
+                    4 => 15_000,
+                    _ => 30_000,
+                };
+                pending
+                    .retry_backoff
+                    .insert(peer_id, (attempts, now + Duration::from_millis(delay_ms)));
             }
             for cand in cands {
                 let kind = match cand.transport {

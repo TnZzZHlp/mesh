@@ -13,9 +13,9 @@ mod topology;
 pub use topology::{LinkMetric, NodeLinkReport};
 
 pub use control::{
-    CAP_FORWARD_V2, CAP_MESH_PING, CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM, CAP_TCP_DATA_LANE,
-    CAP_TCP_FRAMED, CAP_TCP_MULTI_LANE, ControlMessage, DeliveryReport, PeerHello, ProbePing,
-    ProbePong,
+    CAP_FORWARD_V2, CAP_MESH_PING, CAP_PEER_IDLE, CAP_PER_PACKET_SCHED, CAP_QUIC_DATAGRAM,
+    CAP_TCP_DATA_LANE, CAP_TCP_FRAMED, CAP_TCP_MULTI_LANE, ControlMessage, DeliveryReport,
+    PeerHello, ProbePing, ProbePong,
 };
 pub use error::ProtocolError;
 pub use frame::{

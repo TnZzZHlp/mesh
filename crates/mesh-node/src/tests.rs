@@ -20,8 +20,13 @@ fn idle_slows_polling_and_probing() {
     assert_eq!(active.poll_interval(1), Duration::from_secs(2));
     assert_eq!(active.poll_interval(5), Duration::from_secs(5));
     assert_eq!(active.probe_interval(), Duration::from_secs(1));
-    assert!(PowerMode::Idle.poll_interval(5) > active.poll_interval(5));
-    assert!(PowerMode::Idle.probe_interval() > active.probe_interval());
+    assert_eq!(active.reconnect_interval(), Duration::from_millis(1500));
+    assert_eq!(PowerMode::Idle.poll_interval(5), Duration::from_secs(120));
+    assert_eq!(PowerMode::Idle.probe_interval(), Duration::from_secs(60));
+    assert_eq!(
+        PowerMode::Idle.reconnect_interval(),
+        Duration::from_secs(120)
+    );
 }
 
 #[tokio::test]

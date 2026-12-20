@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import io.mesh.android.ui.MeshApp
 import io.mesh.android.ui.theme.MeshTheme
+import io.mesh.android.vpn.TunnelStateHolder
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -26,6 +27,16 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
         enableEdgeToEdge()
         setContent { MeshTheme { MeshApp(vm, autoConnectTrigger = autoConnectTrigger) } }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        TunnelStateHolder.setUiForeground(true)
+    }
+
+    override fun onStop() {
+        TunnelStateHolder.setUiForeground(false)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

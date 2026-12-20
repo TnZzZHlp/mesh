@@ -46,6 +46,7 @@ pub async fn refresh_topology(
     allow_relay: bool,
     relay_up_mbps: Option<f32>,
     relay_down_mbps: Option<f32>,
+    ttl_secs: u32,
     sessions: &Sessions,
     vip_to_node: &RwLock<VipMap>,
     tag_to_node: &RwLock<TagMap>,
@@ -67,7 +68,7 @@ pub async fn refresh_topology(
             relay_up_mbps,
             relay_down_mbps,
             links.clone(),
-            90,
+            ttl_secs,
         )
         .await
     {

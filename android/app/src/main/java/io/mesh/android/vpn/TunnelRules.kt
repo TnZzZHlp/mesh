@@ -60,6 +60,45 @@ fun dnsServers(dnsIp: String, dnsEnabled: Boolean, exitNode: Boolean): List<Stri
 
 fun idleMode(interactive: Boolean, dozing: Boolean) = !interactive || dozing
 
+fun effectivePowerIdle(deviceIdle: Boolean, vpnPaused: Boolean): Boolean = deviceIdle || vpnPaused
+
+const val FOREGROUND_REFRESH_INTERVAL_MS = 5_000L
+const val BACKGROUND_REFRESH_INTERVAL_MS = 30_000L
+
+fun refreshIntervalMs(
+    deviceIdle: Boolean,
+    uiForeground: Boolean,
+    vpnPaused: Boolean = false
+): Long? = when {
+    deviceIdle -> null
+    vpnPaused && !uiForeground -> null
+    uiForeground -> FOREGROUND_REFRESH_INTERVAL_MS
+    else -> BACKGROUND_REFRESH_INTERVAL_MS
+}
+
+fun reconcileRetryDelayMs(attempt: Int): Long = when {
+    attempt <= 1 -> 5_000L
+    attempt == 2 -> 15_000L
+    attempt == 3 -> 30_000L
+    else -> 60_000L
+}
+
+internal class WifiCallbackDedup<K> {
+    private val last = HashMap<K, String?>()
+
+    @Synchronized
+    fun shouldDispatch(key: K, ssid: String?): Boolean {
+        if (ssid != null && last.containsKey(key) && last[key] == ssid) return false
+        last[key] = ssid
+        return true
+    }
+
+    @Synchronized
+    fun clear(key: K) {
+        last.remove(key)
+    }
+}
+
 fun linkIps(addresses: List<InetAddress>): List<String> = addresses
     .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress || it.isMulticastAddress }
     .mapNotNull { it.hostAddress?.substringBefore('%') }

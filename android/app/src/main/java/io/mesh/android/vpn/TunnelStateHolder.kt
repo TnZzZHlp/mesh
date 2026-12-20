@@ -26,6 +26,22 @@ data class TunnelState(
     val reachability = "${members.count { it.online }}/${members.size} 节点可达"
 }
 
+data class TileSyncKey(
+    val status: TunnelStatus,
+    val profileId: String?,
+    val profileName: String?,
+    val vpnPaused: Boolean,
+    val pausedSsid: String?
+)
+
+fun TunnelState.tileSyncKey() = TileSyncKey(
+    status = status,
+    profileId = profile?.id,
+    profileName = profile?.name,
+    vpnPaused = vpnPaused,
+    pausedSsid = pausedSsid
+)
+
 data class ApplyResult(val id: Long, val profileId: String, val error: String? = null)
 
 object TunnelStateHolder {
@@ -34,6 +50,17 @@ object TunnelStateHolder {
     private val applySeq = AtomicLong(0L)
     private val applyMutable = MutableStateFlow<ApplyResult?>(null)
     val applyResult = applyMutable.asStateFlow()
+    @Volatile
+    var isUiForeground: Boolean = false
+        private set
+    @Volatile
+    internal var onUiForegroundChanged: ((Boolean) -> Unit)? = null
+
+    fun setUiForeground(foreground: Boolean) {
+        if (isUiForeground == foreground) return
+        isUiForeground = foreground
+        onUiForegroundChanged?.invoke(foreground)
+    }
 
     fun nextApplyId(): Long = applySeq.incrementAndGet()
 

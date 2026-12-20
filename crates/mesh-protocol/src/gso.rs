@@ -13,6 +13,51 @@ pub fn ip_payload(packet: &[u8]) -> &[u8] {
     }
 }
 
+/// Proof that `buffer[HEADROOM..HEADROOM + len]` is a valid TCP GSO frame for `mtu`.
+/// Holding `&mut Vec<u8>` prevents callers from substituting or mutating another buffer
+/// between validation and enqueue.
+#[derive(Debug)]
+pub struct ValidatedGso<'a> {
+    buffer: &'a mut Vec<u8>,
+    mtu: u16,
+    len: usize,
+}
+
+impl<'a> ValidatedGso<'a> {
+    #[inline]
+    pub fn new(buffer: &'a mut Vec<u8>, n: usize, mtu: u16) -> Option<Self> {
+        let raw = buffer.get(HEADROOM..).and_then(|b| b.get(..n))?;
+        if buffer.len() != BUFFER_LEN || !valid(raw, mtu) {
+            return None;
+        }
+        Some(Self {
+            buffer,
+            mtu,
+            len: n,
+        })
+    }
+
+    #[inline]
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn into_parts(self) -> (&'a mut Vec<u8>, usize, u16) {
+        (self.buffer, self.len, self.mtu)
+    }
+}
+
 pub fn valid(packet: &[u8], mtu: u16) -> bool {
     if packet.len() < VNET_LEN + 40 || packet[..2] != [1, 1] {
         return false;

@@ -40,6 +40,7 @@ pub struct QuicPathStats {
 pub struct QuicPeerConn {
     conn: Connection,
     peer_node_id: NodeId,
+    local_port: u16,
     ctrl_send: Arc<Mutex<quinn::SendStream>>,
     ctrl_recv: Arc<Mutex<quinn::RecvStream>>,
 }
@@ -47,6 +48,10 @@ pub struct QuicPeerConn {
 impl QuicPeerConn {
     pub fn peer_node_id(&self) -> NodeId {
         self.peer_node_id
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.local_port
     }
 
     pub fn local_ip(&self) -> Option<std::net::IpAddr> {
@@ -144,6 +149,7 @@ impl QuicPeerConn {
         Self {
             conn: self.conn.clone(),
             peer_node_id: self.peer_node_id,
+            local_port: self.local_port,
             ctrl_send: self.ctrl_send.clone(),
             ctrl_recv: self.ctrl_recv.clone(),
         }
@@ -312,9 +318,11 @@ impl QuicTransport {
             .await
             .map_err(|e| TransportError::Closed(format!("quic open control stream: {e}")))?;
 
+        let local_port = self.endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
         Ok(QuicPeerConn {
             conn,
             peer_node_id: actual_node_id,
+            local_port,
             ctrl_send: Arc::new(Mutex::new(ctrl_send)),
             ctrl_recv: Arc::new(Mutex::new(ctrl_recv)),
         })
@@ -349,9 +357,11 @@ impl QuicTransport {
             .await
             .map_err(|e| TransportError::Closed(format!("quic accept control stream: {e}")))?;
 
+        let local_port = self.endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
         Ok(QuicPeerConn {
             conn,
             peer_node_id,
+            local_port,
             ctrl_send: Arc::new(Mutex::new(ctrl_send)),
             ctrl_recv: Arc::new(Mutex::new(ctrl_recv)),
         })
@@ -360,8 +370,10 @@ impl QuicTransport {
 
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
-    cfg.max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()));
-    cfg.keep_alive_interval(Some(Duration::from_secs(4)));
+    // Allow power-aware dataplane probes (up to 60s in Idle mode) to govern keepalive cadence
+    // instead of waking mobile radios every few seconds with transport-level QUIC PINGs.
+    cfg.max_idle_timeout(Some(Duration::from_secs(180).try_into().unwrap()));
+    cfg.keep_alive_interval(None);
     cfg.initial_rtt(Duration::from_millis(80));
     cfg.datagram_receive_buffer_size(Some(QUIC_DGRAM_BUF_BYTES));
     cfg.datagram_send_buffer_size(QUIC_DGRAM_BUF_BYTES);

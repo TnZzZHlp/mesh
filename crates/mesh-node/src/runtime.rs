@@ -519,6 +519,8 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
 
     let (power, mut modes) = watch::channel(PowerMode::Active);
     let mut probe_modes = modes.clone();
+    let reconnect_modes = modes.clone();
+    let stun_modes = modes.clone();
     let (expiry, mut deadlines) = watch::channel(initial_snapshot.expires_at);
     let (network, mut changes) = watch::channel(());
     let (stop, mut stopped) = watch::channel(false);
@@ -570,8 +572,10 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             let probes = async {
                 while probe_modes.changed().await.is_ok() {
                     let mode = *probe_modes.borrow_and_update();
+                    let idle = mode == PowerMode::Idle;
                     for session in sessions.read().await.values() {
                         session.set_probe_interval(mode.probe_interval());
+                        session.set_power_idle(idle);
                     }
                 }
             };
@@ -624,7 +628,10 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             let mut control = async |actual_quic_port: u16, actual_tcp_port: u16, tcp_listener: &TcpPeerListener, mut reflected: tokio::sync::watch::Receiver<Option<SocketAddrV4>>| -> Result<()> {
                 let mut cached_topology_reports = Vec::<mesh_protocol::NodeLinkReport>::new();
                 let mut last_overlay_cidrs = current_snapshot.read().await.overlay_cidrs();
-                let mut interval = tokio::time::interval(modes.borrow_and_update().poll_interval(args.poll_secs));
+                let mut state_dirty = false;
+                let mut current_mode = *modes.borrow_and_update();
+                let mut interval = tokio::time::interval(current_mode.poll_interval(args.poll_secs));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
                         _ = interval.tick() => {},
@@ -633,12 +640,13 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                             if changed.is_err() {
                                 return Ok(());
                             }
-                            let mode = *modes.borrow_and_update();
-                            interval = tokio::time::interval(mode.poll_interval(args.poll_secs));
-                            if mode == PowerMode::Idle {
-                                interval.reset();
-                            }
-                            continue;
+                            current_mode = *modes.borrow_and_update();
+                            interval = tokio::time::interval(current_mode.poll_interval(args.poll_secs));
+                            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            // Reset the next periodic tick and immediately execute one publish/poll
+                            // so transitioning Active -> Idle renews endpoint/topology leases with
+                            // long Idle TTLs before sleeping 120s (H1).
+                            interval.reset();
                         }
                         Ok(()) = publish_changes.changed() => {},
                     }
@@ -682,11 +690,14 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                     let advertised = adv_ip.map(|ip| vec![ip]).unwrap_or_else(|| local_phys_ips.clone());
                     let mapped = *reflected.borrow_and_update();
                     let now = Utc::now().timestamp();
+                    let effective_poll_secs = current_mode.poll_interval(args.poll_secs).as_secs();
+                    let endpoint_ttl = (effective_poll_secs.saturating_mul(3)).clamp(60, 600) as u32;
+                    let topology_ttl = (effective_poll_secs.saturating_mul(3)).clamp(90, 300) as u32;
 
                     // 1. Publish own local physical candidates (excluding loopback & own TUN)
                     let own_cands =
                         discover_local_candidates(advertised, mapped, filter, actual_quic_port, actual_tcp_port, now);
-                    if let Err(e) = client.put_endpoints(&uuid_hex, local_node_id, own_cands, 60).await {
+                    if let Err(e) = client.put_endpoints(&uuid_hex, local_node_id, own_cands, endpoint_ttl).await {
                         debug!(error = %e, "put_endpoints failed (controller may be offline)");
                     }
 
@@ -728,11 +739,28 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                 policy_expired.store(false, Ordering::Relaxed);
                                 {
                                     let mut state = saved_state.lock().await;
+                                    let prev_rev = state.max_revision;
+                                    let prev_addr = state.control_addr;
+                                    let prev_alts = state.control_alternatives.clone();
+                                    let snap_changed = state.cached_snapshot.as_ref() != Some(&signed);
                                     state.max_revision = verifier.max_revision;
                                     state.cached_snapshot = Some(signed);
                                     state.remember_controller(&client);
-                                    if let Err(e) = state.save(&args.state_path) {
-                                        warn!(error = %e, "saving network state failed");
+                                    let state_changed = snap_changed
+                                        || state.max_revision != prev_rev
+                                        || state.control_addr != prev_addr
+                                        || state.control_alternatives != prev_alts;
+                                    if state_changed {
+                                        state_dirty = true;
+                                    }
+                                    if state_dirty {
+                                        match state.save(&args.state_path) {
+                                            Ok(()) => {
+                                                state_dirty = false;
+                                                exit_policy.routes.on_state_persisted();
+                                            }
+                                            Err(e) => warn!(error = %e, "saving network state failed"),
+                                        }
                                     }
                                 }
 
@@ -831,7 +859,16 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                         let desired_v4 = (!new_v4.is_unspecified()).then_some(new_v4);
                                         if state.virtual_ip != desired_v4 {
                                             state.virtual_ip = desired_v4;
-                                            let _ = state.save(&args.state_path);
+                                            state_dirty = true;
+                                        }
+                                        if state_dirty {
+                                            match state.save(&args.state_path) {
+                                                Ok(()) => {
+                                                    state_dirty = false;
+                                                    exit_policy.routes.on_state_persisted();
+                                                }
+                                                Err(e) => warn!(error = %e, "saving network state failed"),
+                                            }
                                         }
                                         local_cfg_changed = true;
                                     }
@@ -928,8 +965,10 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                 let cur_ips = local_ips.read().await.clone();
                                 reconcile(current.as_deref(), &cur_ips, &routing_snap);
                                 let mode = *modes.borrow();
+                                let idle = mode == PowerMode::Idle;
                                 for session in sessions.read().await.values() {
                                     session.set_probe_interval(mode.probe_interval());
+                                    session.set_power_idle(idle);
                                 }
                             }
                             Err(e) => warn!(error = %e, "rejected invalid/rollback snapshot"),
@@ -941,12 +980,23 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                     let latest = client.get_endpoints(&uuid_hex).await;
                     {
                         let sessions = sessions.read().await;
-                        endpoints.send_modify(|cache| {
-                            let cache = Arc::make_mut(cache);
-                            cache.retain(|peer, _| sessions.contains_key(peer));
-                            if let Ok(all) = latest {
-                                cache.extend(all.into_iter().filter(|(peer, _)| sessions.contains_key(peer)));
-                            }
+                        endpoints.send_if_modified(|cache| {
+                            let next: crate::discovery::Endpoints = match latest {
+                                // Authoritative controller snapshot: prune expired/offline peers immediately (M3).
+                                Ok(all) => all
+                                    .into_iter()
+                                    .filter(|(peer, _)| sessions.contains_key(peer))
+                                    .collect(),
+                                // Controller unreachable: keep cached endpoints for active members.
+                                Err(_) => (**cache)
+                                    .iter()
+                                    .filter(|(peer, _)| sessions.contains_key(peer))
+                                    .map(|(peer, cands)| (*peer, cands.clone()))
+                                    .collect(),
+                            };
+                            let changed = !endpoints_addresses_equal(cache, &next);
+                            *cache = Arc::new(next);
+                            changed
                         });
                     }
 
@@ -955,6 +1005,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         &uuid_hex,
                         local_node_id,
                         allow_relay, relay_up_mbps, relay_down_mbps,
+                        topology_ttl,
                         &sessions,
                         &vip_to_node,
                         &tag_to_node,
@@ -970,16 +1021,43 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 let actual_quic_port = quic_ep.local_addr()?.port();
                 let actual_tcp_port = tcp_listener.local_addr()?.port();
                 let (tx, reflected) = watch::channel(None);
+                let mut reconnect_modes = reconnect_modes;
+                let stun_changes = changes.clone();
                 let reconnect = async {
                     use crate::discovery::DialReason;
                     let mut pending = crate::discovery::Dials::default();
-                    let mut retry = tokio::time::interval(std::time::Duration::from_millis(1500));
+                    let mut cur_mode = *reconnect_modes.borrow_and_update();
+                    let mut retry = tokio::time::interval(cur_mode.reconnect_interval());
                     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    // Low-frequency active-only multipath recovery so a peer that lost one path
+                    // (e.g. QUIC) while keeping another (e.g. TCP) still heals even when endpoint
+                    // addresses did not change; completely disabled in Idle mode (M2).
+                    let mut multipath_heal = tokio::time::interval(std::time::Duration::from_secs(30));
+                    multipath_heal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    multipath_heal.reset();
                     let mut ips = physical_ips();
                     loop {
                         let reason = tokio::select! {
                             _ = retry.tick() => DialReason::Retry,
+                            _ = multipath_heal.tick(), if cur_mode == PowerMode::Active => {
+                                ips = physical_ips();
+                                DialReason::Refresh
+                            },
                             Ok(()) = cached.changed() => {
+                                ips = physical_ips();
+                                DialReason::Refresh
+                            },
+                            changed = reconnect_modes.changed() => {
+                                if changed.is_err() { return; }
+                                cur_mode = *reconnect_modes.borrow_and_update();
+                                retry = tokio::time::interval(cur_mode.reconnect_interval());
+                                retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                if cur_mode == PowerMode::Idle {
+                                    retry.reset();
+                                    continue;
+                                }
+                                multipath_heal.reset();
+                                pending.reset_backoff();
                                 ips = physical_ips();
                                 DialReason::Refresh
                             },
@@ -994,12 +1072,21 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                             }
                         };
                         let candidates = cached.borrow().clone();
-                        discovery.direct(&mut pending, &candidates, reason, &quic_ep, &ips).await;
+                        discovery
+                            .direct(
+                                &mut pending,
+                                &candidates,
+                                reason,
+                                cur_mode == PowerMode::Idle,
+                                &quic_ep,
+                                &ips,
+                            )
+                            .await;
                     }
                 };
                 tokio::select! {
                     _ = crate::discovery::accept(&quic_ep, &tcp_listener, &sessions, &current_mtu, filter) => unreachable!(),
-                    _ = refresh_mapping(&quic_ep, tx), if adv_ip.is_none() => unreachable!(),
+                    _ = refresh_mapping(&quic_ep, tx, stun_modes, stun_changes, &sessions), if adv_ip.is_none() => unreachable!(),
                     result = control(actual_quic_port, actual_tcp_port, &tcp_listener, reflected) => result,
                     _ = reconnect => Ok(()),
                 }
@@ -1271,9 +1358,30 @@ fn extract_desired_routes(
     routes
 }
 
+fn endpoints_addresses_equal(
+    old: &crate::discovery::Endpoints,
+    new: &crate::discovery::Endpoints,
+) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    old.iter().all(|(peer, old_cands)| {
+        new.get(peer).is_some_and(|new_cands| {
+            let old_set: HashSet<(SocketAddr, CandidateTransport)> =
+                old_cands.iter().map(|c| (c.addr, c.transport)).collect();
+            let new_set: HashSet<(SocketAddr, CandidateTransport)> =
+                new_cands.iter().map(|c| (c.addr, c.transport)).collect();
+            old_set == new_set
+        })
+    })
+}
+
 async fn refresh_mapping(
     endpoint: &QuicTransport,
     tx: tokio::sync::watch::Sender<Option<SocketAddrV4>>,
+    mut modes: watch::Receiver<PowerMode>,
+    mut changes: watch::Receiver<()>,
+    sessions: &crate::forwarding::Sessions,
 ) {
     use std::time::Duration;
 
@@ -1284,11 +1392,87 @@ async fn refresh_mapping(
     ];
     let mut interval = tokio::time::interval(Duration::from_secs(25));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.reset();
+    let mut cur_mode = *modes.borrow_and_update();
+    let mut initial_probe = true;
+    // Track both monotonic Instant and wall-clock timestamp: Android/Linux CLOCK_MONOTONIC pauses
+    // during deep suspend, so checking wall-clock elapsed time as well ensures mappings older than
+    // 10 minutes of real time (including suspend) are always revalidated.
+    let mut last_good_probe: Option<(tokio::time::Instant, i64)> = None;
+    const IDLE_MAX_STUN_AGE: Duration = Duration::from_secs(600);
+    const IDLE_MAX_STUN_AGE_SECS: i64 = 600;
     loop {
-        interval.tick().await;
+        if initial_probe {
+            // Always run one initial STUN discovery immediately even if we boot directly into Idle.
+            initial_probe = false;
+        } else if cur_mode == PowerMode::Idle {
+            tokio::select! {
+                res = modes.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    cur_mode = *modes.borrow_and_update();
+                    if cur_mode == PowerMode::Idle {
+                        continue;
+                    }
+                    interval.reset();
+                }
+                res = changes.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(120)) => {
+                    // While Idle the primary IPv4 UDP NAT mapping is only kept warm by live
+                    // *public* IPv4 QUIC paths bound to the primary QUIC endpoint port (LAN /
+                    // loopback / TCP-only / IPv6-only / secondary-port paths do not traverse or
+                    // refresh the public IPv4 NAT binding). Only skip STUN when we already have a
+                    // recent successful mapping (< 10 min including suspend); failed probes retry
+                    // every 120s.
+                    let primary_port = endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
+                    let peers: Vec<_> = sessions.read().await.values().cloned().collect();
+                    let mut any_primary_public_v4_quic = false;
+                    if primary_port != 0 {
+                        for peer in peers {
+                            if peer.has_active_public_ipv4_quic_on_port(primary_port).await {
+                                any_primary_public_v4_quic = true;
+                                break;
+                            }
+                        }
+                    }
+                    let now_wall = Utc::now().timestamp();
+                    let mapping_fresh = last_good_probe.is_some_and(|(mono, wall)| {
+                        mono.elapsed() < IDLE_MAX_STUN_AGE
+                            && now_wall >= wall
+                            && (now_wall - wall) < IDLE_MAX_STUN_AGE_SECS
+                    });
+                    if any_primary_public_v4_quic && mapping_fresh {
+                        continue;
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = interval.tick() => {},
+                res = modes.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    cur_mode = *modes.borrow_and_update();
+                    continue;
+                }
+                res = changes.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    interval.reset();
+                }
+            }
+        }
         let mapped = endpoint
             .probe_stun_ipv4(&servers, Duration::from_secs(3))
             .await;
+        last_good_probe = mapped.map(|_| (tokio::time::Instant::now(), Utc::now().timestamp()));
         tx.send_if_modified(|old| {
             if *old == mapped {
                 return false;

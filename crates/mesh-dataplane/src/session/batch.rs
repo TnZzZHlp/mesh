@@ -98,20 +98,13 @@ impl PeerSession {
     }
 
     pub fn try_send_gso(&self, buffer: &mut Vec<u8>, n: usize, parsed: &ParsedIp) -> bool {
-        let Some(raw) = buffer
-            .get(mesh_protocol::gso::HEADROOM..)
-            .and_then(|b| b.get(..n))
-        else {
-            return false;
-        };
         let mut st = self.tx.lock().unwrap();
         let mtu = usize::from(st.inner_mtu);
         let Some(key) = parsed.flow_key else {
             return false;
         };
-        if raw.len() <= mtu
+        if n <= mtu
             || parsed.is_interactive_hint
-            || !mesh_protocol::gso::valid(raw, st.inner_mtu)
             || !st
                 .path_stats
                 .iter()
@@ -119,6 +112,9 @@ impl PeerSession {
         {
             return false;
         }
+        let Some(validated) = mesh_protocol::gso::ValidatedGso::new(buffer, n, st.inner_mtu) else {
+            return false;
+        };
         let fid = st.flow_ids.get(&key).map_or(st.next_flow_id, |p| p.0);
         let now = Instant::now();
         Self::sample_queues(&mut st, now, 64, false);
@@ -131,33 +127,38 @@ impl PeerSession {
         let Some(decision) = scheduler.select_gso(
             path_stats,
             wire,
-            raw.len() + mesh_protocol::DATA_HEADER_LEN,
+            n + mesh_protocol::DATA_HEADER_LEN,
             fid,
             now,
         ) else {
             return false;
         };
+        let mut header = Self::next_ip_header(&mut st, parsed);
+        if decision.recent_multipath {
+            header.flags |= mesh_protocol::FLAG_REORDER_ELIGIBLE;
+        }
         let io = &mut st.path_senders[decision.path_idx];
         if let Some(lanes) = &mut io.lanes {
             lanes.bulk_flow(fid);
         }
         let (lane, sender) = io.lane(fid);
-        let PathSender::Tcp(sender) = sender.clone() else {
+        let PathSender::Tcp(sender) = sender else {
             unreachable!()
         };
-        let mut header = Self::next_ip_header(&mut st, parsed);
-        if decision.recent_multipath {
-            header.flags |= mesh_protocol::FLAG_REORDER_ELIGIBLE;
-        }
-        if let Err(err) = sender.try_send_gso(header, buffer, n) {
+        if let Err(err) = sender.try_send_gso_validated(header, validated) {
             Self::record_failure(&mut st, decision.path_id, lane, &err, now);
             st.flow_ids.get_mut(&key).unwrap().1 -= 1;
             return false;
         }
+        drop(st);
+        self.note_data_activity();
         true
     }
 
     pub fn send_ip_batch(&self, packets: &[(&[u8], ParsedIp)]) -> usize {
+        if !packets.is_empty() {
+            self.note_data_activity();
+        }
         let mut sent = 0;
         for chunk in packets.chunks(64) {
             let mut groups: Vec<((u64, usize), Burst<'_>)> = Vec::new();

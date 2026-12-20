@@ -320,6 +320,9 @@ pub fn start_tunnel(
             self.events.send(Event::Routes(subnets))?;
             Ok(())
         }
+        fn on_state_persisted(&self) {
+            let _ = self.events.send(Event::State("persisted", String::new()));
+        }
         fn on_local_config_changed(&self, ips: &[IpNet], overlay_cidrs: &[IpNet], mtu: u16) {
             {
                 let mut guard = self.tun.lock().unwrap_or_else(|e| e.into_inner());

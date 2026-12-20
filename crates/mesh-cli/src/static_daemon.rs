@@ -142,6 +142,21 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                 mesh_protocol::parse_ipv4_source(mesh_protocol::gso::ip_payload(pkt))
                     .is_ok_and(|ip| rt_batch.is_source_authorized(&peer, ip))
             });
+            if packets.is_empty() {
+                return None;
+            }
+            let (sent, err) = tun_batch.try_send_gso_batch(packets);
+            if sent > 0 {
+                packets.drain(..sent);
+            }
+            if let Some(e) = err {
+                debug!(error = %e, remaining = packets.len(), "tun gso batch send error");
+                packets.clear();
+                return None;
+            }
+            if packets.is_empty() {
+                return None;
+            }
             let tun = tun_batch.clone();
             Some(Box::pin(async move {
                 if let Err(e) = tun.send_batch(packets).await {
@@ -435,11 +450,19 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                 let Ok(ip) = parse_ip(mesh_protocol::gso::ip_payload(raw)) else {
                     return false;
                 };
+                if let Some((dst, sess)) = &cached_dst
+                    && *dst == ip.dst_ip
+                {
+                    return sess.try_send_gso(buffer, n, &ip);
+                }
                 routing_table
                     .lookup(ip.dst_ip)
                     .filter(|nh| *nh != local_node_id)
                     .and_then(|nh| static_sessions.get(&nh))
-                    .is_some_and(|s| s.try_send_gso(buffer, n, &ip))
+                    .is_some_and(|s| {
+                        cached_dst = Some((ip.dst_ip, s.clone()));
+                        s.try_send_gso(buffer, n, &ip)
+                    })
             })
             .await?;
         let packets = received.packets();

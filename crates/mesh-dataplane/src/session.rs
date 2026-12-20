@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -277,6 +277,32 @@ pub type FastRxBatchSink =
 pub type FastRxSink = Arc<dyn Fn(NodeId, &[u8]) -> bool + Send + Sync>;
 pub type ForwardRxHandler = Arc<dyn Fn(NodeId, Bytes) + Send + Sync>;
 
+struct ProbeCadence {
+    local_interval: Duration,
+    peer_idle: bool,
+}
+
+impl ProbeCadence {
+    fn effective(&self) -> Duration {
+        const PEER_IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+        if self.peer_idle {
+            self.local_interval.max(PEER_IDLE_PROBE_INTERVAL)
+        } else {
+            self.local_interval
+        }
+    }
+}
+
+const FLUSHER_SLEEPING: u8 = 0;
+const FLUSHER_SLOW_TIMER: u8 = 1;
+const FLUSHER_FAST_TIMER: u8 = 2;
+
+/// `ProbePing.tx_mono_us` is otherwise unused (always echoed verbatim); in-band anti-entropy for the
+/// peer's power state rides in it so any ordering race between per-path `PeerHello`s self-heals on
+/// the very next probe. Legacy senders emit 0 (= "unknown").
+const PING_POWER_KNOWN: u64 = 1 << 62;
+const PING_POWER_IDLE: u64 = 1;
+
 /// Logical session with a single peer across multiple heterogeneous paths (QUIC, TCP).
 /// Split TX/RX locks (`std::sync::Mutex`) eliminate async mutex overhead and TX/RX contention.
 pub struct PeerSession {
@@ -285,6 +311,11 @@ pub struct PeerSession {
     local_boot_epoch: u64,
     network_uuid: [u8; 16],
     root_fingerprint: RootKeyFingerprint,
+    probe_cadence: StdMutex<ProbeCadence>,
+    local_idle: watch::Sender<bool>,
+    activity: watch::Sender<u64>,
+    activity_seq: Arc<AtomicU64>,
+    idle_waiters: Arc<AtomicUsize>,
     probe_interval: watch::Sender<Duration>,
     paths_closed: watch::Sender<()>,
     next_path_id: AtomicU64,
@@ -295,6 +326,8 @@ pub struct PeerSession {
     probe_waiters: Arc<probe::Waiters>,
     tx: Arc<StdMutex<TxState>>,
     rx: StdMutex<ReorderBuffer>,
+    rx_notify: Arc<tokio::sync::Notify>,
+    rx_flusher_state: Arc<std::sync::atomic::AtomicU8>,
     ordered_delivery: tokio::sync::Mutex<()>,
     probes: Arc<StdMutex<HashMap<u64, HashMap<u64, Instant>>>>,
     handlers: watch::Sender<RxHandlers>,
@@ -375,11 +408,21 @@ impl PeerSession {
         scheduler_cfg: SchedulerConfig,
         inbound_ip_tx: mpsc::Sender<(NodeId, Bytes)>,
     ) -> Arc<Self> {
+        let rx_notify = Arc::new(tokio::sync::Notify::new());
+        let rx_flusher_state = Arc::new(std::sync::atomic::AtomicU8::new(FLUSHER_SLEEPING));
         let session = Arc::new(Self {
             local_node_id,
             local_boot_epoch,
             network_uuid,
             root_fingerprint,
+            probe_cadence: StdMutex::new(ProbeCadence {
+                local_interval: Duration::from_secs(1),
+                peer_idle: false,
+            }),
+            local_idle: watch::Sender::new(false),
+            activity: watch::Sender::new(0),
+            activity_seq: Arc::new(AtomicU64::new(0)),
+            idle_waiters: Arc::new(AtomicUsize::new(0)),
             probe_interval: watch::Sender::new(Duration::from_secs(1)),
             paths_closed: watch::Sender::new(()),
             peer_node_id,
@@ -408,18 +451,54 @@ impl PeerSession {
                 path_senders: Vec::with_capacity(8),
             })),
             rx: StdMutex::new(ReorderBuffer::default()),
+            rx_notify: rx_notify.clone(),
+            rx_flusher_state: rx_flusher_state.clone(),
             ordered_delivery: tokio::sync::Mutex::new(()),
             probes: Arc::new(StdMutex::new(HashMap::new())),
             handlers: watch::channel(RxHandlers::default()).0,
             inbound_ip_tx,
         });
 
-        // Periodic reorder-buffer expiry flusher (every 5ms)
+        // Event-driven reorder-buffer expiry flusher (0 wakeups when idle, <=200Hz under active traffic)
         let weak = Arc::downgrade(&session);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(5));
             loop {
-                interval.tick().await;
+                let notified = rx_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let delay = {
+                    let Some(sess) = weak.upgrade() else { break };
+                    let rb = sess.rx.lock().unwrap();
+                    let delay = rb.next_flush_delay(Instant::now());
+                    // Publish the flusher state while still holding the `rx` lock: a receiver that
+                    // pushes after this critical section necessarily observes the new state (and
+                    // notifies if the timer is too slow), and one that pushed before it is already
+                    // accounted for in `delay` (M1).
+                    let state = match delay {
+                        None => FLUSHER_SLEEPING,
+                        Some(d) if d <= Duration::from_millis(5) => FLUSHER_FAST_TIMER,
+                        Some(_) => FLUSHER_SLOW_TIMER,
+                    };
+                    rx_flusher_state.store(state, Ordering::Release);
+                    delay
+                };
+                match delay {
+                    None => {
+                        notified.await;
+                        continue;
+                    }
+                    Some(d) if d.is_zero() => {}
+                    Some(d) => {
+                        let woken_early = tokio::select! {
+                            _ = tokio::time::sleep(d) => false,
+                            _ = notified => true,
+                        };
+                        if woken_early {
+                            // Recompute exact deadline instead of prematurely flushing on every batch.
+                            continue;
+                        }
+                    }
+                }
                 let Some(sess) = weak.upgrade() else { break };
                 let _order = sess.ordered_delivery.lock().await;
                 let mut flushed = sess.rx.lock().unwrap().flush_expired(Instant::now());
@@ -495,13 +574,19 @@ impl PeerSession {
         }
 
         let hello = self.build_peer_hello(inner_mtu);
+        let handshake_idle = hello.capabilities & mesh_protocol::CAP_PEER_IDLE != 0;
         conn.send_control(&ControlMessage::PeerHello(hello)).await?;
         let remote_msg = conn.recv_control().await?;
+        let remote_idle = matches!(
+            &remote_msg,
+            ControlMessage::PeerHello(h) if h.capabilities & mesh_protocol::CAP_PEER_IDLE != 0
+        );
         self.validate_peer_hello(remote_msg, peer_id)?;
 
         let mut removed_ids = Vec::new();
         let mut removed_senders = Vec::new();
         let path_id;
+        let initial_activity_seq;
         let rx = Arc::new(PathRxCounters::default());
         let conn = Arc::new(conn);
         {
@@ -516,10 +601,12 @@ impl PeerSession {
                     "paths reset during handshake".into(),
                 ));
             }
+            initial_activity_seq = self.activity_seq.load(Ordering::SeqCst);
             path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
             let now = Instant::now();
             let mut stats = PathStats::new(path_id, identity.clone(), max_payload, now);
             stats.record_probe_rtt(conn.rtt().max(Duration::from_micros(200)), now);
+            stats.peer_idle = remote_idle;
             st.remove_down_matching(
                 TransportKind::Quic,
                 identity.local_addr.map(|a| a.ip()),
@@ -545,11 +632,19 @@ impl PeerSession {
                 mtu_tx: None,
             });
             st.refresh_underlays();
+            self.recompute_peer_idle_locked(&st);
         }
         self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
         info!(%peer_id, path_id, ?identity, "attached QUIC path to PeerSession");
 
-        self.spawn_quic_path_loops(path_id, conn, rx);
+        self.spawn_quic_path_loops(
+            path_id,
+            conn,
+            rx,
+            handshake_idle,
+            generation,
+            initial_activity_seq,
+        );
         Ok(path_id)
     }
 
@@ -583,6 +678,7 @@ impl PeerSession {
         }
 
         let mut hello = self.build_peer_hello(inner_mtu);
+        let handshake_idle = hello.capabilities & mesh_protocol::CAP_PEER_IDLE != 0;
         let local = self.local_gso.load(Ordering::Relaxed);
         if local {
             hello.capabilities |=
@@ -591,6 +687,10 @@ impl PeerSession {
         let nonce = hello.conn_nonce;
         conn.send_control(&ControlMessage::PeerHello(hello)).await?;
         let remote_msg = conn.recv_control().await?;
+        let remote_idle = matches!(
+            &remote_msg,
+            ControlMessage::PeerHello(h) if h.capabilities & mesh_protocol::CAP_PEER_IDLE != 0
+        );
         let (remote_mtu, remote_gso) = match &remote_msg {
             ControlMessage::PeerHello(h) => (
                 h.max_recv_payload,
@@ -618,6 +718,7 @@ impl PeerSession {
         let mut removed_ids = Vec::new();
         let mut removed_senders = Vec::new();
         let path_id;
+        let initial_activity_seq;
         let rx = Arc::new(PathRxCounters::default());
         let (sender, receiver) = conn.split();
         let (mtu_tx, mtu_rx) = watch::channel(inner_mtu);
@@ -635,6 +736,7 @@ impl PeerSession {
                     "paths reset during handshake".into(),
                 ));
             }
+            initial_activity_seq = self.activity_seq.load(Ordering::SeqCst);
             tx_mtu = st.inner_mtu;
             effective_gso = local && remote_gso && remote_mtu == tx_mtu;
             let gso_rx_allowed = local && remote_gso;
@@ -650,6 +752,7 @@ impl PeerSession {
                 + mesh_protocol::MAX_FORWARD_V2_HEADER_LEN.saturating_sub(DATA_HEADER_LEN);
             let mut stats = PathStats::new(path_id, identity.clone(), tcp_cap, now);
             stats.tcp_gso = effective_gso;
+            stats.peer_idle = remote_idle;
             stats.state = PathState::Healthy;
             st.remove_down_matching(
                 identity.transport,
@@ -676,12 +779,21 @@ impl PeerSession {
                 mtu_tx: Some(mtu_tx),
             });
             st.refresh_underlays();
+            self.recompute_peer_idle_locked(&st);
         }
         self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
         info!(%peer_id, path_id, ?identity, "attached TCP/TLS path to PeerSession");
 
         self.spawn_tcp_path_loops(
-            path_id, generation, sender, receiver, rx, tcp_gso_rx, mtu_rx,
+            path_id,
+            generation,
+            sender,
+            receiver,
+            rx,
+            tcp_gso_rx,
+            mtu_rx,
+            handshake_idle,
+            initial_activity_seq,
         );
         Ok(path_id)
     }
@@ -844,10 +956,24 @@ impl PeerSession {
         self.send_scheduled(|_| Ok(Prepared::Raw(frame, is_interactive)))
     }
 
+    #[inline]
+    pub(crate) fn note_data_activity(&self) {
+        let seq = self
+            .activity_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        if self.idle_waiters.load(Ordering::SeqCst) > 0 {
+            // First data after a slow idle cadence: wake sleeping probe loops so feedback and
+            // loss detection resume immediately instead of after up to a full idle period (H1).
+            self.activity.send_replace(seq);
+        }
+    }
+
     fn send_scheduled<'a>(
         &self,
         prepare: impl FnOnce(&mut TxState) -> Result<Prepared<'a>, TransportError>,
     ) -> Result<u64, TransportError> {
+        self.note_data_activity();
         let now = Instant::now();
         let (id, copy) = {
             let mut st = self.tx.lock().unwrap();
@@ -1125,6 +1251,7 @@ impl PeerSession {
                 &mut removed_ids,
                 &mut removed_senders,
             );
+            self.recompute_peer_idle_locked(&st);
         }
         self.probes.lock().unwrap().remove(&path_id);
         self.probe_waiters.cancel_path(path_id);
@@ -1138,11 +1265,30 @@ impl PeerSession {
         self.probe_interval.send_modify(|_| {});
     }
 
+    fn update_probe_cadence(&self, mutate: impl FnOnce(&mut ProbeCadence)) {
+        let mut cadence = self.probe_cadence.lock().unwrap();
+        mutate(&mut cadence);
+        let effective = cadence.effective();
+        self.probe_interval.send_if_modified(|old| {
+            let changed = *old != effective;
+            *old = effective;
+            changed
+        });
+    }
+
+    pub fn current_probe_interval(&self) -> Duration {
+        *self.probe_interval.borrow()
+    }
+
     pub fn set_probe_interval(&self, interval: Duration) {
         let interval = interval.max(Duration::from_millis(5));
-        self.probe_interval.send_if_modified(|old| {
-            let changed = *old != interval;
-            *old = interval;
+        self.update_probe_cadence(|c| c.local_interval = interval);
+    }
+
+    pub fn set_power_idle(&self, idle: bool) {
+        self.local_idle.send_if_modified(|old| {
+            let changed = *old != idle;
+            *old = idle;
             changed
         });
     }
@@ -1213,7 +1359,57 @@ impl PeerSession {
             .count()
     }
 
+    pub async fn has_active_public_ipv4_quic_on_port(&self, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        let st = self.tx.lock().unwrap();
+        st.path_stats.iter().zip(&st.path_senders).any(|(p, io)| {
+            p.state != PathState::Down
+                && p.identity.transport == TransportKind::Quic
+                && p.identity.family == crate::path::AddressFamily::V4
+                && is_public_ipv4(p.identity.remote_addr.ip())
+                && matches!(&io.sender, PathSender::Quic(q) if q.local_port() == port)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_waiter_count(&self) -> usize {
+        self.idle_waiters.load(Ordering::SeqCst)
+    }
+
     fn build_peer_hello(&self, inner_mtu: u16) -> PeerHello {
+        self.build_peer_hello_with_idle(inner_mtu, *self.local_idle.borrow())
+    }
+
+    /// Effective peer power state = every live path last advertised Idle (per-path tracking avoids
+    /// cross-path message reordering from latching a stale state).
+    fn recompute_peer_idle_locked(&self, st: &TxState) {
+        let mut live = st
+            .path_stats
+            .iter()
+            .filter(|p| p.state != PathState::Down)
+            .peekable();
+        let idle = live.peek().is_some() && live.all(|p| p.peer_idle);
+        self.update_probe_cadence(|c| c.peer_idle = idle);
+    }
+
+    fn set_path_peer_idle_locked(&self, st: &mut TxState, path_id: u64, idle: bool) {
+        if let Some(p) = st.path_stats.iter_mut().find(|p| p.path_id == path_id) {
+            p.peer_idle = idle;
+        }
+        self.recompute_peer_idle_locked(st);
+    }
+
+    fn build_peer_hello_with_idle(&self, inner_mtu: u16, idle: bool) -> PeerHello {
+        let mut capabilities = CAP_QUIC_DATAGRAM
+            | CAP_TCP_FRAMED
+            | CAP_PER_PACKET_SCHED
+            | mesh_protocol::CAP_FORWARD_V2
+            | mesh_protocol::CAP_MESH_PING;
+        if idle {
+            capabilities |= mesh_protocol::CAP_PEER_IDLE;
+        }
         PeerHello {
             protocol_version: PROTOCOL_VERSION,
             network_uuid: self.network_uuid,
@@ -1221,11 +1417,7 @@ impl PeerSession {
             node_id: self.local_node_id,
             boot_epoch: self.local_boot_epoch,
             conn_nonce: rand::random(),
-            capabilities: CAP_QUIC_DATAGRAM
-                | CAP_TCP_FRAMED
-                | CAP_PER_PACKET_SCHED
-                | mesh_protocol::CAP_FORWARD_V2
-                | mesh_protocol::CAP_MESH_PING,
+            capabilities,
             max_recv_payload: inner_mtu,
         }
     }
@@ -1279,6 +1471,9 @@ impl PeerSession {
         path_id: u64,
         conn: Arc<QuicPeerConn>,
         rx: Arc<PathRxCounters>,
+        handshake_idle: bool,
+        generation: watch::Receiver<()>,
+        initial_activity_seq: u64,
     ) {
         let mut state = RxLoop::new(self.handlers.subscribe());
         let sess = self.clone();
@@ -1335,7 +1530,7 @@ impl PeerSession {
             }
         });
 
-        self.spawn_probe_and_report_loop(path_id);
+        self.spawn_probe_and_report_loop(path_id, handshake_idle, generation, initial_activity_seq);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1348,7 +1543,10 @@ impl PeerSession {
         rx: Arc<PathRxCounters>,
         tcp_gso: Arc<AtomicBool>,
         mtu_rx: watch::Receiver<u16>,
+        handshake_idle: bool,
+        initial_activity_seq: u64,
     ) {
+        let probe_generation = generation.clone();
         let sess = self.clone();
         tokio::spawn(async move {
             let mesh_transport::TcpPeerReceiver {
@@ -1370,7 +1568,12 @@ impl PeerSession {
             .await;
         });
 
-        self.spawn_probe_and_report_loop(path_id);
+        self.spawn_probe_and_report_loop(
+            path_id,
+            handshake_idle,
+            probe_generation,
+            initial_activity_seq,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1442,12 +1645,98 @@ impl PeerSession {
         }
     }
 
-    /// 200ms receiver delivery feedback + 1s active RTT probe loop.
-    fn spawn_probe_and_report_loop(self: &Arc<Self>, path_id: u64) {
+    fn pending_verify_deadline(&self, path_id: u64) -> Option<tokio::time::Instant> {
+        let earliest = {
+            let pm = self.probes.lock().unwrap();
+            pm.get(&path_id)?.values().copied().min()?
+        };
+        let timeout = {
+            let st = self.tx.lock().unwrap();
+            st.path_stats
+                .iter()
+                .find(|p| p.path_id == path_id)?
+                .probe_timeout()
+        };
+        let remaining = timeout.saturating_sub(Instant::now().saturating_duration_since(earliest));
+        Some(tokio::time::Instant::now() + remaining)
+    }
+
+    /// 200ms receiver delivery feedback + active RTT probe loop (power-aware in Idle mode,
+    /// serialized per-path `CAP_PEER_IDLE` advertisement, and automatic fast-feedback when data flows).
+    fn spawn_probe_and_report_loop(
+        self: &Arc<Self>,
+        path_id: u64,
+        handshake_idle: bool,
+        mut generation: watch::Receiver<()>,
+        initial_activity_seq: u64,
+    ) {
         let weak = Arc::downgrade(self);
         let mut cadence = self.probe_interval.subscribe();
+        let mut idle_rx = self.local_idle.subscribe();
+        let mut act_rx = self.activity.subscribe();
+        let activity_seq = self.activity_seq.clone();
+        let idle_waiters = self.idle_waiters.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(*cadence.borrow_and_update() / 5);
+            if generation.has_changed().unwrap_or(true) {
+                return;
+            }
+            struct IdleWaiterGuard<'a>(&'a AtomicUsize);
+            impl Drop for IdleWaiterGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let send_power_hello = |sess: &PeerSession, idle: bool| -> Option<(PathSender, ControlMessage)> {
+                let st = sess.tx.lock().unwrap();
+                let idx = st.path_stats.iter().position(|p| p.path_id == path_id)?;
+                if st.path_stats[idx].state == PathState::Down {
+                    return None;
+                }
+                let sender = st.path_senders[idx].sender.clone();
+                let is_tcp = matches!(sender, PathSender::Tcp(_));
+                let inner_mtu = st.inner_mtu;
+                drop(st);
+                let mut hello = sess.build_peer_hello_with_idle(inner_mtu, idle);
+                if is_tcp && sess.local_gso.load(Ordering::Relaxed) {
+                    hello.capabilities |=
+                        mesh_protocol::gso::CAP_TCP_GSO | mesh_protocol::CAP_TCP_MULTI_LANE;
+                }
+                Some((sender, ControlMessage::PeerHello(hello)))
+            };
+            let make_interval = |probe_every: Duration, traffic_active: bool| {
+                let idle_cadence = !traffic_active && probe_every >= Duration::from_secs(10);
+                let step = if idle_cadence {
+                    probe_every
+                } else {
+                    (probe_every.min(Duration::from_secs(1)) / 5).max(Duration::from_millis(5))
+                };
+                let mut iv = tokio::time::interval(step);
+                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                (iv, idle_cadence)
+            };
+            // Reconcile any power-mode transition that occurred while this path was handshaking (H3).
+            {
+                let latest_idle = *idle_rx.borrow_and_update();
+                if latest_idle != handshake_idle {
+                    let Some(sess) = weak.upgrade() else { return };
+                    if let Some((sender, msg)) = send_power_hello(&sess, latest_idle) {
+                        if sender.send_control(&msg).await.is_err() {
+                            sess.mark_path_down(path_id).await;
+                            return;
+                        }
+                    }
+                }
+            }
+            let mut current_probe_every = *cadence.borrow_and_update();
+            let mut traffic_active = false;
+            let mut verify_at: Option<tokio::time::Instant> = None;
+            let mut last_data_at: Option<Instant> = None;
+            let (mut interval, mut idle_cadence) =
+                make_interval(current_probe_every, traffic_active);
+            // Anchor to the sequence captured before this path became visible to senders/receivers,
+            // so a first packet arriving before this task's initial poll is never swallowed (M1).
+            let mut seen_activity_seq = initial_activity_seq;
+            act_rx.borrow_and_update();
             let mut tick_count: u64 = 0;
             let mut probe_seq: u64 = 1;
             let mut previous_quic = None;
@@ -1455,11 +1744,61 @@ impl PeerSession {
             let mut recovery_index = 0;
             let mut last_rx_bytes: u64 = 0;
             let mut last_rx_pkts: u64 = 0;
+            let mut last_tx_bytes: u64 = 0;
             let mut last_report_time = Instant::now();
 
             loop {
+                let mut forced_probe = false;
+                let _idle_waiter = if idle_cadence {
+                    act_rx.borrow_and_update();
+                    idle_waiters.fetch_add(1, Ordering::SeqCst);
+                    let guard = IdleWaiterGuard(&idle_waiters);
+                    // Dekker handshake: after registering as an idle waiter, re-check activity_seq
+                    // so any packet that arrived during the transition to Idle cannot be lost (M1).
+                    let cur_seq = activity_seq.load(Ordering::SeqCst);
+                    if cur_seq != seen_activity_seq {
+                        seen_activity_seq = cur_seq;
+                        drop(guard);
+                        last_data_at = Some(Instant::now());
+                        traffic_active = true;
+                        let (iv, idle) = make_interval(current_probe_every, true);
+                        interval = iv;
+                        idle_cadence = idle;
+                        tick_count = 0;
+                        continue;
+                    }
+                    Some(guard)
+                } else {
+                    None
+                };
                 tokio::select! {
+                    _ = generation.changed() => break,
                     _ = interval.tick() => {},
+                    changed = act_rx.changed(), if idle_cadence => {
+                        if changed.is_err() { break; }
+                        seen_activity_seq = *act_rx.borrow_and_update();
+                        last_data_at = Some(Instant::now());
+                        traffic_active = true;
+                        let (iv, idle) = make_interval(current_probe_every, true);
+                        interval = iv;
+                        idle_cadence = idle;
+                        tick_count = 0;
+                        continue;
+                    }
+                    _ = tokio::time::sleep_until(verify_at.unwrap_or_else(tokio::time::Instant::now)), if verify_at.is_some() => {
+                        // Idle cadence: verify the outstanding probe as soon as its timeout elapses
+                        // instead of waiting a whole idle period (M8).
+                        verify_at = None;
+                        let Some(sess) = weak.upgrade() else { break };
+                        let pending = sess
+                            .probes
+                            .lock()
+                            .unwrap()
+                            .get(&path_id)
+                            .is_some_and(|m| !m.is_empty());
+                        if !pending { continue; }
+                        forced_probe = true;
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(20)), if recovering => {
                         let Some(sess)=weak.upgrade() else {break};
                         let st=sess.tx.lock().unwrap();
@@ -1478,19 +1817,57 @@ impl PeerSession {
                         }
                         continue;
                     }
+                    changed = idle_rx.changed() => {
+                        if changed.is_err() { break; }
+                        // Always advertise the latest observed state; the watch channel already
+                        // coalesces identical values, and any ordering race on other paths or
+                        // MTU-update hellos self-heals via the in-band ping marker.
+                        let latest_idle = *idle_rx.borrow_and_update();
+                        let Some(sess) = weak.upgrade() else { break };
+                        if let Some((sender, msg)) = send_power_hello(&sess, latest_idle) {
+                            if sender.send_control(&msg).await.is_err() {
+                                sess.mark_path_down(path_id).await;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     changed = cadence.changed() => {
                         if changed.is_err() { break; }
-                        interval = tokio::time::interval(*cadence.borrow_and_update() / 5);
+                        let next_probe_every = *cadence.borrow_and_update();
+                        let entering_idle =
+                            next_probe_every >= Duration::from_secs(10) && next_probe_every > current_probe_every;
+                        current_probe_every = next_probe_every;
+                        let (mut next_iv, next_idle) =
+                            make_interval(current_probe_every, traffic_active);
+                        if entering_idle && next_idle {
+                            next_iv.reset();
+                            // Keep `seen_activity_seq` anchored to the last *sampled* sequence
+                            // (do NOT advance it to current `activity_seq`), so any packet that
+                            // arrived between the last sample and `cadence.changed()` is caught
+                            // by the Dekker check on the next loop iteration (H1).
+                            act_rx.borrow_and_update();
+                            if let Some(sess) = weak.upgrade() {
+                                verify_at = sess.pending_verify_deadline(path_id);
+                            }
+                        } else if !next_idle {
+                            verify_at = None;
+                        }
+                        interval = next_iv;
+                        idle_cadence = next_idle;
                         tick_count = 0;
                         continue;
                     }
                 }
+                drop(_idle_waiter);
                 tick_count += 1;
                 let Some(sess) = weak.upgrade() else { break };
                 let now = Instant::now();
-                let do_probe = tick_count % 5 == 1;
+                let seq_before_sample = activity_seq.load(Ordering::SeqCst);
+                let do_probe = forced_probe || idle_cadence || tick_count % 5 == 1;
+                let tick_was_idle = idle_cadence;
 
-                let (sender, report_opt, is_down, recovery_probe) = {
+                let (sender, report_opt, is_down, recovery_probe, had_data, probe_timeout, is_suspect) = {
                     let mut st = sess.tx.lock().unwrap();
                     let Some(idx) = st.path_stats.iter().position(|p| p.path_id == path_id) else {
                         break;
@@ -1506,6 +1883,7 @@ impl PeerSession {
                     }
                     let rx_b = st.path_senders[idx].rx.bytes.load(Ordering::Relaxed);
                     let rx_p = st.path_senders[idx].rx.packets.load(Ordering::Relaxed);
+                    let tx_b = st.path_stats[idx].tx_bytes;
                     let path = &mut st.path_stats[idx];
                     if do_probe {
                         let mut probes_map = sess.probes.lock().unwrap();
@@ -1527,8 +1905,10 @@ impl PeerSession {
                     let down = path.state == PathState::Down;
                     let delta_bytes = rx_b.saturating_sub(last_rx_bytes);
                     let delta_pkts = rx_p.saturating_sub(last_rx_pkts);
+                    let delta_tx = tx_b.saturating_sub(last_tx_bytes);
                     last_rx_bytes = rx_b;
                     last_rx_pkts = rx_p;
+                    last_tx_bytes = tx_b;
                     let win_us = now.saturating_duration_since(last_report_time).as_micros() as u64;
                     last_report_time = now;
 
@@ -1545,10 +1925,12 @@ impl PeerSession {
                     };
                     let io = &mut st.path_senders[idx];
                     if let Some(lanes) = &mut io.lanes {
-                        lanes.observe(delta_bytes, win_us);
+                        lanes.observe_rx(delta_bytes, win_us);
                         let incoming = io.rx.bulk_flows.swap(0, Ordering::Relaxed);
                         lanes.tick(&sess, path_id, now, incoming);
-                        st.path_stats[idx].fast_tcp = lanes.fast(now);
+                        let fast_tx = lanes.fast_tx(now);
+                        io.set_fast_mode(fast_tx);
+                        st.path_stats[idx].fast_tcp = fast_tx;
                     }
                     let sender = &st.path_senders[idx].sender;
                     let recovery_probe = if !recovering && !sender.is_congested() {
@@ -1557,8 +1939,42 @@ impl PeerSession {
                         None
                     };
                     recovering = protection::Tails::probing(&st.path_stats[idx], now);
-                    (sender.clone(), report, down, recovery_probe)
+                    let probe_timeout = st.path_stats[idx].probe_timeout();
+                    let is_suspect = st.path_stats[idx].consecutive_probe_failures > 0;
+                    (
+                        sender.clone(),
+                        report,
+                        down,
+                        recovery_probe,
+                        delta_pkts > 0 || delta_tx > 0,
+                        probe_timeout,
+                        is_suspect,
+                    )
                 };
+
+                let seq_advanced = seq_before_sample != seen_activity_seq;
+                if seq_advanced || (had_data && !tick_was_idle) {
+                    last_data_at = Some(now);
+                }
+                seen_activity_seq = seq_before_sample;
+                let next_traffic_active = is_suspect
+                    || last_data_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(5));
+                if next_traffic_active != traffic_active {
+                    traffic_active = next_traffic_active;
+                    let (mut next_iv, next_idle) =
+                        make_interval(current_probe_every, traffic_active);
+                    if next_idle {
+                        next_iv.reset();
+                        act_rx.borrow_and_update();
+                        verify_at = sess.pending_verify_deadline(path_id);
+                    } else {
+                        verify_at = None;
+                    }
+                    interval = next_iv;
+                    idle_cadence = next_idle;
+                    tick_count = 0;
+                }
 
                 if is_down {
                     sess.mark_path_down(path_id).await;
@@ -1570,15 +1986,23 @@ impl PeerSession {
                     }
                 }
                 if do_probe {
+                    let power = PING_POWER_KNOWN
+                        | if *idle_rx.borrow() { PING_POWER_IDLE } else { 0 };
                     let ping = ControlMessage::ProbePing(ProbePing {
                         probe_id: probe_seq,
-                        tx_mono_us: 0,
+                        tx_mono_us: power,
                     });
                     probe_seq = (probe_seq + 1) & !probe::ON_DEMAND;
                     if sender.send_control(&ping).await.is_err() {
                         sess.mark_path_down(path_id).await;
                         break;
                     }
+                    verify_at = if idle_cadence && !traffic_active {
+                        sess.pending_verify_deadline(path_id)
+                            .or_else(|| Some(tokio::time::Instant::now() + probe_timeout))
+                    } else {
+                        None
+                    };
                 }
                 if let Some(rep) = report_opt {
                     let _ = sender
@@ -1664,12 +2088,15 @@ impl PeerSession {
             }
         }
         rx.record(bytes, packets);
+        if packets > 0 {
+            self.note_data_activity();
+        }
         let _order = if reorder {
             Some(self.ordered_delivery.lock().await)
         } else {
             None
         };
-        {
+        let (has_work, needs_fast) = {
             let mut buffer = reorder.then(|| self.rx.lock().unwrap());
             for (key, payload) in state.decoded.drain(..) {
                 if let (Some((flow, seq)), Some(rb)) = (key, buffer.as_mut()) {
@@ -1677,6 +2104,17 @@ impl PeerSession {
                 } else {
                     state.ready.push(payload);
                 }
+            }
+            buffer.as_ref().map_or((false, false), |rb| {
+                (rb.has_pending_work(), rb.has_buffered_or_arrivals())
+            })
+        };
+        if has_work {
+            let flusher_state = self.rx_flusher_state.load(Ordering::Acquire);
+            if flusher_state == FLUSHER_SLEEPING
+                || (flusher_state == FLUSHER_SLOW_TIMER && needs_fast)
+            {
+                self.rx_notify.notify_one();
             }
         }
         self.deliver_ready(&state.handlers, &mut state.ready).await;
@@ -1729,6 +2167,14 @@ impl PeerSession {
         }
         match msg {
             ControlMessage::ProbePing(ping) => {
+                if ping.tx_mono_us & PING_POWER_KNOWN != 0 {
+                    let mut st = self.tx.lock().unwrap();
+                    self.set_path_peer_idle_locked(
+                        &mut st,
+                        path_id,
+                        ping.tx_mono_us & PING_POWER_IDLE != 0,
+                    );
+                }
                 let sender = {
                     let st = self.tx.lock().unwrap();
                     st.path_stats
@@ -1765,7 +2211,10 @@ impl PeerSession {
                 let mut st = self.tx.lock().unwrap();
                 if let Some(i) = st.path_stats.iter().position(|p| p.path_id == path_id) {
                     if let Some(lanes) = &mut st.path_senders[i].lanes {
-                        lanes.observe(rep.delivered_bytes, rep.window_us);
+                        lanes.observe_tx(rep.delivered_bytes, rep.window_us);
+                        let fast_tx = lanes.fast_tx(now);
+                        st.path_senders[i].set_fast_mode(fast_tx);
+                        st.path_stats[i].fast_tcp = fast_tx;
                     }
                     st.path_stats[i].apply_delivery_report(
                         rep.window_us,
@@ -1803,7 +2252,11 @@ impl PeerSession {
                     && hello.network_uuid == self.network_uuid
                     && hello.node_id == self.peer_node_id
                 {
+                    self.peer_capabilities
+                        .store(hello.capabilities, Ordering::Relaxed);
+                    let peer_idle = hello.capabilities & mesh_protocol::CAP_PEER_IDLE != 0;
                     let mut st = self.tx.lock().unwrap();
+                    self.set_path_peer_idle_locked(&mut st, path_id, peer_idle);
                     let cur_mtu = st.inner_mtu;
                     let remote_gso = hello.capabilities & mesh_protocol::gso::CAP_TCP_GSO != 0;
                     let local_gso = self.local_gso.load(Ordering::Relaxed);
@@ -1828,6 +2281,38 @@ impl PeerSession {
             }
             _ => {}
         }
+    }
+}
+
+impl Drop for PeerSession {
+    fn drop(&mut self) {
+        self.rx_notify.notify_waiters();
+    }
+}
+
+fn is_public_ipv4(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            let is_this_network = a == 0;
+            let is_cgnat = a == 100 && (b & 0xc0) == 64;
+            let is_ietf_protocol = a == 192 && b == 0 && c == 0;
+            let is_benchmark = a == 198 && (b == 18 || b == 19);
+            let is_reserved = a >= 240;
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !is_this_network
+                && !is_cgnat
+                && !is_ietf_protocol
+                && !is_benchmark
+                && !is_reserved
+        }
+        std::net::IpAddr::V6(_) => false,
     }
 }
 
@@ -2010,4 +2495,211 @@ async fn tcp_path_loop_drains_buffered_data_when_ctrl_closed_and_mtu_send_fails(
     assert_eq!(&got1[..], &pkt1[..]);
     assert_eq!(&got2[..], &pkt2[..]);
     assert!(in_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn local_idle_state_is_latest_value_and_advertised_in_new_hellos() {
+    let (in_tx, _in_rx) = mpsc::channel(8);
+    let peer = PeerSession::new(
+        NodeId([1u8; 32]),
+        1,
+        NodeId([2u8; 32]),
+        [3u8; 16],
+        RootKeyFingerprint([4u8; 32]),
+        1280,
+        default_scheduler_config(),
+        in_tx,
+    );
+    let idle_bit = mesh_protocol::CAP_PEER_IDLE;
+    assert_eq!(peer.build_peer_hello(1280).capabilities & idle_bit, 0);
+    // Rapid Idle -> Active -> Idle flapping must converge on the last value (H2/H3):
+    // a handshake started now always reads the latest state, never a stale snapshot.
+    peer.set_power_idle(true);
+    peer.set_power_idle(false);
+    peer.set_power_idle(true);
+    assert!(*peer.local_idle.borrow());
+    assert_ne!(peer.build_peer_hello(1280).capabilities & idle_bit, 0);
+    peer.set_power_idle(false);
+    assert_eq!(peer.build_peer_hello(1280).capabilities & idle_bit, 0);
+}
+
+#[tokio::test]
+async fn concurrent_cadence_updates_never_publish_a_stale_interval() {
+    let (in_tx, _in_rx) = mpsc::channel(8);
+    let peer = PeerSession::new(
+        NodeId([1u8; 32]),
+        1,
+        NodeId([2u8; 32]),
+        [3u8; 16],
+        RootKeyFingerprint([4u8; 32]),
+        1280,
+        default_scheduler_config(),
+        in_tx,
+    );
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let p = peer.clone();
+        handles.push(std::thread::spawn(move || {
+            for n in 0..500 {
+                p.set_probe_interval(Duration::from_secs(if (n + i) % 2 == 0 { 1 } else { 60 }));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    // Verify published watch value strictly matches the locked cadence state right after concurrent writes.
+    let expected = peer.probe_cadence.lock().unwrap().effective();
+    assert_eq!(peer.current_probe_interval(), expected);
+}
+
+#[tokio::test]
+async fn peer_idle_capability_slows_and_restores_probe_interval() {
+    let (in_tx, _in_rx) = mpsc::channel(8);
+    let local = NodeId([1u8; 32]);
+    let remote = NodeId([2u8; 32]);
+    let net_uuid = [3u8; 16];
+    let fp = RootKeyFingerprint([4u8; 32]);
+    let peer = PeerSession::new(
+        local,
+        1,
+        remote,
+        net_uuid,
+        fp,
+        1280,
+        default_scheduler_config(),
+        in_tx,
+    );
+
+    assert_eq!(peer.current_probe_interval(), Duration::from_secs(1));
+
+    // Two live paths: the peer is only considered idle once *every* path last advertised Idle,
+    // so a stale Idle hello arriving late on one path can never latch the whole session (H2).
+    let now = Instant::now();
+    let mk = |id: u64| {
+        let mut p = PathStats::new(
+            id,
+            PathIdentity {
+                transport: TransportKind::Quic,
+                family: crate::path::AddressFamily::V4,
+                local_addr: None,
+                remote_addr: format!("127.0.0.1:{}", 1000 + id).parse().unwrap(),
+            },
+            1200,
+            now,
+        );
+        p.state = PathState::Healthy;
+        p
+    };
+    {
+        let mut st = peer.tx.lock().unwrap();
+        st.path_stats.push(mk(1));
+        st.path_stats.push(mk(2));
+        peer.set_path_peer_idle_locked(&mut st, 1, true);
+    }
+    assert_eq!(peer.current_probe_interval(), Duration::from_secs(1), "one idle path of two");
+    {
+        let mut st = peer.tx.lock().unwrap();
+        peer.set_path_peer_idle_locked(&mut st, 2, true);
+    }
+    assert_eq!(peer.current_probe_interval(), Duration::from_secs(60));
+    {
+        // Path 2 reports Active (newer), then a delayed Idle on path 1 arrives: still Active overall.
+        let mut st = peer.tx.lock().unwrap();
+        peer.set_path_peer_idle_locked(&mut st, 2, false);
+        peer.set_path_peer_idle_locked(&mut st, 1, true);
+    }
+    assert_eq!(peer.current_probe_interval(), Duration::from_secs(1));
+    {
+        // Active path goes down: remaining all-idle live paths make the peer idle again.
+        let mut st = peer.tx.lock().unwrap();
+        st.path_stats[1].state = PathState::Down;
+        peer.recompute_peer_idle_locked(&st);
+    }
+    assert_eq!(peer.current_probe_interval(), Duration::from_secs(60));
+    {
+        // No live paths at all -> never idle.
+        let mut st = peer.tx.lock().unwrap();
+        st.path_stats[0].state = PathState::Down;
+        peer.recompute_peer_idle_locked(&st);
+    }
+    assert_eq!(peer.current_probe_interval(), Duration::from_secs(1));
+    {
+        let mut st = peer.tx.lock().unwrap();
+        st.path_stats[0].state = PathState::Healthy;
+        peer.set_path_peer_idle_locked(&mut st, 1, true);
+    }
+    assert_eq!(peer.current_probe_interval(), Duration::from_secs(60));
+
+    // Local idle overrides active peer
+    peer.set_probe_interval(Duration::from_secs(60));
+    assert_eq!(peer.current_probe_interval(), Duration::from_secs(60));
+}
+
+#[test]
+fn public_ipv4_filter_excludes_lan_loopback_link_local_and_cgnat() {
+    assert!(!is_public_ipv4("0.1.2.3".parse().unwrap()));
+    assert!(!is_public_ipv4("127.0.0.1".parse().unwrap()));
+    assert!(!is_public_ipv4("192.168.1.10".parse().unwrap()));
+    assert!(!is_public_ipv4("10.0.0.5".parse().unwrap()));
+    assert!(!is_public_ipv4("172.16.0.1".parse().unwrap()));
+    assert!(!is_public_ipv4("169.254.1.1".parse().unwrap()));
+    assert!(!is_public_ipv4("100.64.0.1".parse().unwrap()));
+    assert!(!is_public_ipv4("192.0.0.1".parse().unwrap()));
+    assert!(!is_public_ipv4("198.18.0.1".parse().unwrap()));
+    assert!(!is_public_ipv4("198.19.255.254".parse().unwrap()));
+    assert!(!is_public_ipv4("240.0.0.1".parse().unwrap()));
+    assert!(!is_public_ipv4("2001:db8::1".parse().unwrap()));
+    assert!(is_public_ipv4("1.1.1.1".parse().unwrap()));
+    assert!(is_public_ipv4("8.8.8.8".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn entering_idle_with_unacked_probe_arms_verify_deadline() {
+    let (in_tx, _in_rx) = mpsc::channel(8);
+    let peer = PeerSession::new(
+        NodeId([1u8; 32]),
+        1,
+        NodeId([2u8; 32]),
+        [3u8; 16],
+        RootKeyFingerprint([4u8; 32]),
+        1280,
+        default_scheduler_config(),
+        in_tx,
+    );
+    let now = Instant::now();
+    let mut p = PathStats::new(
+        1,
+        PathIdentity {
+            transport: TransportKind::Quic,
+            family: crate::path::AddressFamily::V4,
+            local_addr: None,
+            remote_addr: "1.1.1.1:443".parse().unwrap(),
+        },
+        1280,
+        now,
+    );
+    p.state = PathState::Healthy;
+    peer.tx.lock().unwrap().path_stats.push(p);
+
+    // No pending probes -> None
+    assert!(peer.pending_verify_deadline(1).is_none());
+
+    // Multiple unacked probes: an older probe sent 3s ago AND a brand-new probe sent now
+    // (simulating do_probe == true on the exact tick entering Idle). Production
+    // `pending_verify_deadline` must pick the EARLIEST probe (~1s remaining, not 4s).
+    {
+        let mut pm = peer.probes.lock().unwrap();
+        let entry = pm.entry(1).or_default();
+        entry.insert(41, now - Duration::from_secs(3));
+        entry.insert(42, now);
+    }
+    let deadline = peer
+        .pending_verify_deadline(1)
+        .expect("pending probes must arm verify deadline");
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    assert!(
+        remaining <= Duration::from_millis(1200),
+        "must preserve earliest probe deadline (~1s), got {remaining:?}"
+    );
 }

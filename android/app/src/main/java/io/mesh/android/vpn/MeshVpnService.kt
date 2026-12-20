@@ -39,10 +39,15 @@ class MeshVpnService : VpnService() {
     }
 
     private var current: Connection? = null
+    private var lastTileKey: TileSyncKey? = null
 
     private fun publishState(state: TunnelState) {
         TunnelStateHolder.publish(state)
-        MeshTileService.requestSync(applicationContext)
+        val key = state.tileSyncKey()
+        if (key != lastTileKey) {
+            lastTileKey = key
+            MeshTileService.requestSync(applicationContext)
+        }
     }
 
     private fun buildNotification(state: TunnelState? = null): Notification {
@@ -234,6 +239,76 @@ class MeshVpnService : VpnService() {
         private var vpnPaused = false
         private var pausedSsid: String? = null
         private var pendingSsidPolicy: Runnable? = null
+        private var reconcileRetry: Runnable? = null
+        private var reconcileAttempts = 0
+        private var lastPowerIdle: Boolean? = null
+        private var started = false
+        private val foregroundListener: (Boolean) -> Unit = { foreground ->
+            enqueue {
+                if (!started) return@enqueue
+                if (foreground) {
+                    refresh()
+                } else {
+                    scheduleNextRefresh()
+                }
+            }
+        }
+
+        private fun syncPowerMode() {
+            val effective = effectivePowerIdle(monitor?.idle == true, vpnPaused)
+            if (effective != lastPowerIdle) {
+                lastPowerIdle = effective
+                handle.setPowerMode(effective)
+            }
+        }
+
+        private fun scheduleNextRefresh() {
+            worker.removeCallbacks(tick)
+            if (current !== this) return
+            val delay = refreshIntervalMs(
+                deviceIdle = monitor?.idle == true,
+                uiForeground = TunnelStateHolder.isUiForeground,
+                vpnPaused = vpnPaused
+            )
+            if (delay != null) {
+                worker.postDelayed(tick, delay)
+            }
+        }
+
+        private fun cancelReconcileRetry() {
+            reconcileRetry?.let(worker::removeCallbacks)
+            reconcileRetry = null
+            reconcileAttempts = 0
+        }
+
+        private fun scheduleReconcileRetry() {
+            if (current !== this || reconcileRetry != null) return
+            reconcileAttempts = (reconcileAttempts + 1).coerceAtMost(4)
+            val delay = reconcileRetryDelayMs(reconcileAttempts)
+            val task = Runnable {
+                reconcileRetry = null
+                if (current !== this) return@Runnable
+                if (pendingVpnReconcile || desiredSubnets.toSet() != appliedSubnets.toSet()) {
+                    reconcileVpn(refreshAfter = monitor?.idle != true)
+                }
+            }
+            reconcileRetry = task
+            worker.postDelayed(task, delay)
+        }
+
+        private fun onPowerModeChanged(deviceIdle: Boolean) {
+            syncPowerMode()
+            if (!started) return
+            if (deviceIdle) {
+                worker.removeCallbacks(tick)
+                val prev = TunnelStateHolder.state.value
+                if (prev.status == TunnelStatus.RUNNING && !prev.idle) {
+                    publishState(prev.copy(idle = true))
+                }
+            } else {
+                refresh()
+            }
+        }
 
         fun start() {
             publishState(TunnelState(TunnelStatus.STARTING, profile))
@@ -258,9 +333,17 @@ class MeshVpnService : VpnService() {
             vpnPaused = shouldPause
             pausedSsid = if (shouldPause) currentSsid else null
             session.identityLoaded()
-            val system = SystemMonitor(applicationContext, handle, ::enqueue, ::onSsidChanged)
+            val system = SystemMonitor(
+                applicationContext,
+                handle,
+                ::enqueue,
+                ::onSsidChanged,
+                ::onPowerModeChanged
+            )
             monitor = system
+            TunnelStateHolder.onUiForegroundChanged = foregroundListener
             system.start()
+            syncPowerMode()
             if (stageExit) {
                 val live = handle.currentTunnelConfig()
                 config = live
@@ -271,6 +354,7 @@ class MeshVpnService : VpnService() {
                 handle.setExitNode(profile.exitNodeId)
                 handle.replaceTunFd(establishFd(profile, config, subnets, bypass))
             }
+            started = true
             refresh()
         }
 
@@ -327,6 +411,7 @@ class MeshVpnService : VpnService() {
                 handle.detachTun()
                 vpnPaused = true
                 pausedSsid = currentSsid
+                syncPowerMode()
                 refresh()
             } else if (!shouldPause && vpnPaused) {
                 check(prepare(this@MeshVpnService) == null) {
@@ -341,6 +426,7 @@ class MeshVpnService : VpnService() {
                 pendingVpnReconcile = false
                 vpnPaused = false
                 pausedSsid = null
+                syncPowerMode()
                 refresh()
             } else if (vpnPaused && pausedSsid != currentSsid) {
                 pausedSsid = currentSsid
@@ -482,7 +568,7 @@ class MeshVpnService : VpnService() {
                     lastNotification = summary
                 }
             } finally {
-                if (current === this) worker.postDelayed(tick, 5000)
+                scheduleNextRefresh()
             }
         }
 
@@ -533,16 +619,22 @@ class MeshVpnService : VpnService() {
                 subnets = targetSubnets
                 appliedSubnets = targetSubnets
                 pendingVpnReconcile = false
+                cancelReconcileRetry()
                 if (refreshAfter) refresh()
             }.onFailure { err ->
                 pendingVpnReconcile = true
+                scheduleReconcileRetry()
                 android.util.Log.w("MeshVpnService", "VPN reconcile failed (will retry): ${err.message}")
             }
         }
 
         override fun close() {
+            if (TunnelStateHolder.onUiForegroundChanged === foregroundListener) {
+                TunnelStateHolder.onUiForegroundChanged = null
+            }
             downloads.cancel()
             worker.removeCallbacks(tick)
+            cancelReconcileRetry()
             cancelPendingSsidPolicy()
             session.use {
                 try {

@@ -48,6 +48,51 @@ class TunnelRulesTest {
         assertTrue(idleMode(false, true))
     }
 
+    @Test fun powerIdleAndAdaptiveRefreshRespectDeviceAndForegroundState() {
+        assertFalse(effectivePowerIdle(deviceIdle = false, vpnPaused = false))
+        assertTrue(effectivePowerIdle(deviceIdle = true, vpnPaused = false))
+        assertTrue(effectivePowerIdle(deviceIdle = false, vpnPaused = true))
+        assertTrue(effectivePowerIdle(deviceIdle = true, vpnPaused = true))
+
+        assertNull(refreshIntervalMs(deviceIdle = true, uiForeground = true))
+        assertNull(refreshIntervalMs(deviceIdle = true, uiForeground = false))
+        assertEquals(FOREGROUND_REFRESH_INTERVAL_MS, refreshIntervalMs(deviceIdle = false, uiForeground = true))
+        assertEquals(BACKGROUND_REFRESH_INTERVAL_MS, refreshIntervalMs(deviceIdle = false, uiForeground = false))
+    }
+
+    @Test fun pausedVpnStopsBackgroundPollingButForegroundStillRefreshes() {
+        assertNull(refreshIntervalMs(deviceIdle = false, uiForeground = false, vpnPaused = true))
+        assertEquals(FOREGROUND_REFRESH_INTERVAL_MS,
+            refreshIntervalMs(deviceIdle = false, uiForeground = true, vpnPaused = true))
+        assertEquals(BACKGROUND_REFRESH_INTERVAL_MS,
+            refreshIntervalMs(deviceIdle = false, uiForeground = false, vpnPaused = false))
+    }
+
+    @Test fun reconcileRetryBacksOffAndCaps() {
+        assertEquals(listOf(5_000L, 5_000L, 15_000L, 30_000L, 60_000L, 60_000L),
+            listOf(0, 1, 2, 3, 4, 9).map(::reconcileRetryDelayMs))
+    }
+
+    @Test fun wifiDedupNeverDropsAReturnToPreviousSsid() {
+        val dedup = WifiCallbackDedup<String>()
+        assertTrue(dedup.shouldDispatch("net", "A"))
+        assertFalse(dedup.shouldDispatch("net", "A"))
+        // A -> B -> A: the dedup state tracks the latest *callback* value, so the final A is delivered.
+        assertTrue(dedup.shouldDispatch("net", "B"))
+        assertTrue(dedup.shouldDispatch("net", "A"))
+        assertTrue(dedup.shouldDispatch("net", null))
+        assertTrue(dedup.shouldDispatch("net", null))
+        dedup.clear("net")
+        assertTrue(dedup.shouldDispatch("net", "A"))
+    }
+
+    @Test fun tileSyncKeyIgnoresDiagnosticsChanges() {
+        val base = TunnelState(status = TunnelStatus.RUNNING, diagnostics = """{"local_ip":"10.0.0.1"}""")
+        val updatedDiag = base.copy(diagnostics = """{"local_ip":"10.0.0.1","rtt":12}""")
+        assertEquals(base.tileSyncKey(), updatedDiag.tileSyncKey())
+        assertNotEquals(base.tileSyncKey(), base.copy(vpnPaused = true, pausedSsid = "Home").tileSyncKey())
+    }
+
     @Test fun linkAddressesKeepRoutableV4AndV6() {
         val local = listOf("127.0.0.1", "::1", "169.254.1.1", "fe80::1")
         val valid = listOf("192.168.1.5", "2001:db8::5").map(InetAddress::getByName)

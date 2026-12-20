@@ -67,6 +67,9 @@ pub trait RouteReconciler: Send + Sync {
     }
     fn reconcile(&self, tun: Option<&MeshTun>, desired: &BTreeSet<IpNet>) -> Result<()>;
     fn on_local_config_changed(&self, _ips: &[IpNet], _overlay_cidrs: &[IpNet], _mtu: u16) {}
+    /// Called after the node successfully persisted a changed `network.json` (snapshot, revision,
+    /// controller addresses or virtual IP) so embedders can checkpoint without polling.
+    fn on_state_persisted(&self) {}
 }
 pub struct SystemRoutes;
 impl RouteReconciler for SystemRoutes {
@@ -133,14 +136,20 @@ impl PowerMode {
     pub fn poll_interval(self, secs: u64) -> Duration {
         Duration::from_secs(secs.max(match self {
             Self::Active => 2,
-            Self::Idle => 20,
+            Self::Idle => 120,
         }))
     }
     pub fn probe_interval(self) -> Duration {
         Duration::from_secs(match self {
             Self::Active => 1,
-            Self::Idle => 5,
+            Self::Idle => 60,
         })
+    }
+    pub fn reconnect_interval(self) -> Duration {
+        match self {
+            Self::Active => Duration::from_millis(1500),
+            Self::Idle => Duration::from_secs(120),
+        }
     }
 }
 

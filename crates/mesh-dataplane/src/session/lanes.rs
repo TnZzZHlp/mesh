@@ -17,7 +17,8 @@ pub(super) struct Lanes {
     nonce: u64,
     slots: [Option<Lane>; EXTRA],
     gates: [watch::Sender<u64>; EXTRA],
-    fast: Option<Instant>,
+    fast_rx: Option<Instant>,
+    fast_tx: Option<Instant>,
     retry: Option<Instant>,
     outgoing: u64,
     delivered: bool,
@@ -33,17 +34,25 @@ impl Lanes {
             dial,
             slots: Default::default(),
             gates: std::array::from_fn(|_| watch::channel(0).0),
-            fast: None,
+            fast_rx: None,
+            fast_tx: None,
             retry: None,
             outgoing: 0,
             delivered: false,
         }
     }
 
-    pub(super) fn observe(&mut self, bytes: u64, us: u64) {
+    pub(super) fn observe_rx(&mut self, bytes: u64, us: u64) {
         self.delivered |= bytes != 0;
         if us >= 10_000 && bytes > us.saturating_mul(63) {
-            self.fast = Some(Instant::now());
+            self.fast_rx = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn observe_tx(&mut self, bytes: u64, us: u64) {
+        self.delivered |= bytes != 0;
+        if us >= 10_000 && bytes > us.saturating_mul(63) {
+            self.fast_tx = Some(Instant::now());
         }
     }
 
@@ -55,13 +64,28 @@ impl Lanes {
         }
     }
 
+    pub(super) fn set_fast_mode(&self, fast: bool) {
+        for lane in self.slots.iter().flatten() {
+            if let PathSender::Tcp(sender) = &lane.sender {
+                sender.set_fast_mode(fast);
+            }
+        }
+    }
+
     pub(super) fn bulk_flow(&mut self, id: u32) {
         self.outgoing |= 1 << (id % 64);
     }
 
-    pub(super) fn fast(&self, now: Instant) -> bool {
-        self.fast
+    pub(super) fn fast_tx(&self, now: Instant) -> bool {
+        self.fast_tx
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(280))
+    }
+
+    pub(super) fn fast(&self, now: Instant) -> bool {
+        self.fast_tx(now)
+            || self
+                .fast_rx
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(280))
     }
 
     fn active(&self) -> bool {
@@ -79,7 +103,7 @@ impl Lanes {
         let outgoing = std::mem::take(&mut self.outgoing);
         let Some(dial) = &self.dial else { return };
         let delivered = std::mem::take(&mut self.delivered);
-        if self.fast.is_none() {
+        if self.fast_rx.is_none() && self.fast_tx.is_none() {
             return;
         }
         if !self.fast(now) {
@@ -89,7 +113,8 @@ impl Lanes {
                 return;
             }
             self.slots = Default::default();
-            self.fast = None;
+            self.fast_rx = None;
+            self.fast_tx = None;
             self.retry = None;
             return;
         }
@@ -122,6 +147,15 @@ impl Lanes {
 }
 
 impl PathIo {
+    pub(super) fn set_fast_mode(&self, fast: bool) {
+        if let PathSender::Tcp(t) = &self.sender {
+            t.set_fast_mode(fast);
+        }
+        if let Some(lanes) = &self.lanes {
+            lanes.set_fast_mode(fast);
+        }
+    }
+
     pub(super) fn route(&self, packet: &Prepared<'_>) -> (usize, &PathSender) {
         match packet {
             Prepared::Ip(h, _, _) => self.lane(h.flow_id),
@@ -270,15 +304,19 @@ impl PeerSession {
             let cur_mtu = st.inner_mtu;
             let io = &mut st.path_senders[i];
             let lanes = io.lanes.as_mut().ok_or_else(invalid)?;
-            if lanes.slots[slot].is_some() || (lanes.dial.is_some() && lanes.fast.is_none()) {
+            if lanes.slots[slot].is_some()
+                || (lanes.dial.is_some() && lanes.fast_rx.is_none() && lanes.fast_tx.is_none())
+            {
                 return Err(invalid());
             }
+            let fast_tx = lanes.fast_tx(Instant::now());
             let mut fence = BytesMut::with_capacity(10);
             fence.put_u8(mesh_protocol::FrameKind::Data as u8);
             fence.put_u8(slot as u8);
             fence.put_u64(token);
             io.sender.send_data(fence.freeze())?;
             sender.set_max_inner_mtu(cur_mtu);
+            sender.set_fast_mode(fast_tx);
             lanes.slots[slot] = Some(Lane {
                 sender: PathSender::Tcp(sender),
                 token,
@@ -404,9 +442,9 @@ async fn data_lane_keeps_one_path_and_drains_primary_first() {
     let (dial, nonce) = {
         let mut st = left.tx.lock().unwrap();
         let lanes = st.path_senders[0].lanes.as_mut().unwrap();
-        lanes.observe(1_500_000, 200_000);
-        assert!(lanes.fast.is_none());
-        lanes.observe(20_000_000, 200_000);
+        lanes.observe_tx(1_500_000, 200_000);
+        assert!(lanes.fast_tx.is_none());
+        lanes.observe_tx(20_000_000, 200_000);
         lanes.retry = Some(Instant::now() + Duration::from_secs(5));
         (lanes.dial.clone().unwrap(), lanes.nonce)
     };
@@ -425,5 +463,27 @@ async fn data_lane_keeps_one_path_and_drains_primary_first() {
             .unwrap()
             .unwrap();
         assert_eq!(payload[39], seq);
+    }
+    // Verify fast_rx does not enable fast_tx, and set_fast_mode propagates to secondary lanes.
+    {
+        let mut st = left.tx.lock().unwrap();
+        let io = &mut st.path_senders[0];
+        let now = Instant::now();
+        {
+            let lanes = io.lanes.as_mut().unwrap();
+            lanes.fast_tx = None;
+            lanes.fast_rx = None;
+            lanes.observe_rx(20_000_000, 200_000);
+            assert!(lanes.fast(now));
+            assert!(!lanes.fast_tx(now));
+        }
+        io.set_fast_mode(false);
+        {
+            let lanes = io.lanes.as_mut().unwrap();
+            lanes.observe_tx(20_000_000, 200_000);
+            assert!(lanes.fast_tx(now));
+        }
+        io.set_fast_mode(true);
+        io.set_fast_mode(false);
     }
 }

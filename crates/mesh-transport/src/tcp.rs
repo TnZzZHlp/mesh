@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -29,8 +29,12 @@ const READ_BATCH_FRAMES: usize = 128;
 const WRITE_BATCH_MAX_BYTES: usize = 64 * 1024;
 const WRITE_BUFFER_CAP: usize = 72 * 1024;
 const WRITE_BATCH_MAX_FRAMES: usize = 128;
-const READ_BUF_CAP: usize = 192 * 1024;
-const TCP_SOCK_BUF_BYTES: usize = 2 * 1024 * 1024;
+const READ_BUF_CAP: usize = 256 * 1024;
+const TCP_SOCK_BUF_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const TCP_NOTSENT_LOWAT_DEFAULT: u32 = 32 * 1024;
+#[cfg(target_os = "linux")]
+const TCP_NOTSENT_LOWAT_FAST: u32 = 512 * 1024;
 
 #[derive(Clone)]
 pub struct TcpDial {
@@ -176,12 +180,24 @@ impl TcpPeerSender {
         buffer: &mut Vec<u8>,
         n: usize,
     ) -> Result<(), TransportError> {
+        let cur_mtu = self.max_inner_mtu();
+        let Some(validated) = mesh_protocol::gso::ValidatedGso::new(buffer, n, cur_mtu) else {
+            return Err(TransportError::Tls("invalid TCP GSO payload".into()));
+        };
+        self.try_send_gso_validated(header, validated)
+    }
+
+    /// Enqueue a TCP GSO buffer whose virtio/IP/TCP header has already been validated
+    /// into a `ValidatedGso` borrowing proof token.
+    pub fn try_send_gso_validated(
+        &self,
+        header: DataHeader,
+        validated: mesh_protocol::gso::ValidatedGso<'_>,
+    ) -> Result<(), TransportError> {
         use mesh_protocol::gso::{BUFFER_LEN, HEADROOM};
         let cur_mtu = self.max_inner_mtu();
-        if buffer.len() != BUFFER_LEN
-            || n > BUFFER_LEN - HEADROOM
-            || !mesh_protocol::gso::valid(&buffer[HEADROOM..][..n], cur_mtu)
-        {
+        let (buffer, n, mtu) = validated.into_parts();
+        if mtu != cur_mtu || buffer.len() != BUFFER_LEN || n > BUFFER_LEN - HEADROOM {
             return Err(TransportError::Tls("invalid TCP GSO payload".into()));
         }
         let frames = n.div_ceil(usize::from(cur_mtu));
@@ -250,6 +266,42 @@ impl TcpPeerSender {
     pub fn queue_cap(&self) -> usize {
         DATA_QUEUE_CAP
     }
+
+    pub fn set_fast_mode(&self, fast: bool) {
+        self.backlog.fast_mode.store(fast, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        {
+            let mut applied = self.backlog.applied_fast_lowat.lock().unwrap();
+            if *applied == Some(fast) {
+                return;
+            }
+            if let Some(socket) = self.backlog.socket.upgrade() {
+                let lowat = if fast {
+                    TCP_NOTSENT_LOWAT_FAST
+                } else {
+                    TCP_NOTSENT_LOWAT_DEFAULT
+                };
+                if unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        libc::TCP_NOTSENT_LOWAT,
+                        (&lowat as *const u32).cast(),
+                        size_of_val(&lowat) as libc::socklen_t,
+                    )
+                } == 0
+                {
+                    *applied = Some(fast);
+                } else {
+                    debug!(
+                        error = %std::io::Error::last_os_error(),
+                        fast,
+                        "failed to update TCP_NOTSENT_LOWAT"
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub struct TcpPeerReceiver {
@@ -301,6 +353,9 @@ struct Backlog {
     slots: Semaphore,
     bytes: AtomicUsize,
     writing: AtomicUsize,
+    fast_mode: AtomicBool,
+    #[cfg(target_os = "linux")]
+    applied_fast_lowat: std::sync::Mutex<Option<bool>>,
     #[cfg(target_os = "linux")]
     socket: std::sync::Weak<Socket>,
 }
@@ -348,7 +403,7 @@ fn tune_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     #[cfg(target_os = "linux")]
     {
-        let lowat: u32 = 32 * 1024;
+        let lowat: u32 = TCP_NOTSENT_LOWAT_DEFAULT;
         if unsafe {
             libc::setsockopt(
                 stream.as_raw_fd(),
@@ -368,8 +423,8 @@ fn tune_tcp_stream(stream: &TcpStream) {
     {
         use std::time::Duration;
         let keepalive = socket2::TcpKeepalive::new()
-            .with_time(Duration::from_secs(15))
-            .with_interval(Duration::from_secs(5))
+            .with_time(Duration::from_secs(60))
+            .with_interval(Duration::from_secs(15))
             .with_retries(4);
         if let Err(e) = sock_ref.set_tcp_keepalive(&keepalive) {
             debug!(error = %e, "TCP keepalive tuning unavailable");
@@ -474,7 +529,7 @@ where
     let tls = connector
         .connect(
             server_name,
-            tokio::io::BufReader::with_capacity(65536, stream),
+            tokio::io::BufReader::with_capacity(128 * 1024, stream),
         )
         .await
         .map_err(|e| TransportError::Tls(format!("tls client handshake failed: {e}")))?;
@@ -516,7 +571,7 @@ where
 {
     let acceptor = TlsAcceptor::from(server_cfg);
     let tls = acceptor
-        .accept(tokio::io::BufReader::with_capacity(65536, stream))
+        .accept(tokio::io::BufReader::with_capacity(128 * 1024, stream))
         .await
         .map_err(|e| TransportError::Tls(format!("tls server handshake failed: {e}")))?;
 
@@ -718,9 +773,10 @@ impl TxItem {
 struct FrameWriter {
     control: mpsc::Receiver<Bytes>,
     data: mpsc::Receiver<TxItem>,
+    stashed: Option<TxItem>,
     pending: std::vec::IntoIter<Bytes>,
     batch: BytesMut,
-    gso: Option<(Vec<u8>, usize)>,
+    gso: Vec<(Vec<u8>, usize)>,
     offset: usize,
     max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
     backlog: Arc<Backlog>,
@@ -736,11 +792,19 @@ impl FrameWriter {
     fn fill_batch(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
         let mut count = 0;
         let mut bytes = 0;
+        let mut gso_bytes = 0usize;
+        let fast = self.backlog.fast_mode.load(Ordering::Relaxed);
+        let max_gso = if fast { 4 } else { 1 };
+        let max_len = MAX_CONTROL_FRAME_LEN
+            .max(DATA_HEADER_LEN + usize::from(self.max_inner_mtu.load(Ordering::Acquire)));
         for _ in 0..WRITE_BATCH_MAX_FRAMES {
             if self.batch.len() >= WRITE_BATCH_MAX_BYTES {
                 break;
             }
-            let ctrl = if self.batch.is_empty() {
+            let empty = self.batch.is_empty() && self.gso.is_empty();
+            let ctrl = if !self.gso.is_empty() {
+                None
+            } else if empty {
                 match self.control.poll_recv(cx) {
                     Poll::Ready(None) => return Poll::Ready(false),
                     Poll::Ready(frame) => frame,
@@ -752,10 +816,38 @@ impl FrameWriter {
             let frame = if let Some(frame) = ctrl {
                 frame
             } else {
-                let frame = if let Some(frame) = self.pending.next() {
+                let frame = if !self.gso.is_empty() {
+                    let Ok(item) = self.data.try_recv() else {
+                        break;
+                    };
+                    match item {
+                        TxItem::Gso {
+                            buffer: buf,
+                            len,
+                            frames,
+                        } => {
+                            count += frames;
+                            bytes += len;
+                            gso_bytes += len;
+                            self.gso.push((buf, len));
+                            if self.gso.len() >= max_gso
+                                || self.batch.len() + gso_bytes >= 256 * 1024
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        other => {
+                            self.stashed = Some(other);
+                            break;
+                        }
+                    }
+                } else if let Some(frame) = self.pending.next() {
                     frame
                 } else {
-                    let item = if self.batch.is_empty() {
+                    let item = if let Some(item) = self.stashed.take() {
+                        item
+                    } else if empty {
                         let Some(item) = ready!(self.data.poll_recv(cx)) else {
                             return Poll::Ready(false);
                         };
@@ -775,8 +867,14 @@ impl FrameWriter {
                         } => {
                             count += frames;
                             bytes += len;
-                            self.gso = Some((buf, len));
-                            break;
+                            gso_bytes += len;
+                            self.gso.push((buf, len));
+                            if self.gso.len() >= max_gso
+                                || self.batch.len() + gso_bytes >= 256 * 1024
+                            {
+                                break;
+                            }
+                            continue;
                         }
                         TxItem::Wire(mut wire, frames) => {
                             bytes += wire.len();
@@ -802,8 +900,6 @@ impl FrameWriter {
                 bytes += frame.len() + 2;
                 frame
             };
-            let max_len = MAX_CONTROL_FRAME_LEN
-                .max(DATA_HEADER_LEN + usize::from(self.max_inner_mtu.load(Ordering::Acquire)));
             if !append_wire_frame(&mut self.batch, &frame, max_len) {
                 return Poll::Ready(false);
             }
@@ -813,48 +909,176 @@ impl FrameWriter {
             self.backlog.bytes.fetch_sub(bytes, Ordering::Relaxed);
         }
         self.backlog.writing.store(
-            self.batch.len() + self.gso.as_ref().map_or(0, |g| g.1),
+            self.batch.len() + gso_bytes,
             Ordering::Relaxed,
         );
         Poll::Ready(true)
     }
 
-    fn poll<S: AsyncWrite + Unpin>(
+    fn poll_tls<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
-        stream: &mut S,
+        stream: &mut tokio_rustls::TlsStream<tokio::io::BufReader<S>>,
     ) -> Poll<std::io::Result<()>> {
-        for _ in 0..4 {
-            if self.batch.is_empty() && self.gso.is_none() && !ready!(self.fill_batch(cx)) {
-                return Poll::Ready(Ok(()));
-            }
-            let end = self.batch.len();
-            let gso = self.gso.as_ref().map_or(&[][..], |(buf, len)| &buf[..*len]);
-            while self.offset < end + gso.len() {
-                let data = if self.offset < end {
-                    &self.batch[self.offset..]
-                } else {
-                    &gso[self.offset - end..]
-                };
-                let n = ready!(Pin::new(&mut *stream).poll_write(cx, data))?;
-                if n == 0 {
+        let fast = self.backlog.fast_mode.load(Ordering::Relaxed);
+        let budget = if fast { 16 } else { 4 };
+        let mut written_this_poll = 0usize;
+        for _ in 0..budget {
+            // Drain any previously encrypted TLS ciphertext before encrypting more.
+            while tls_wants_write(stream) {
+                if ready!(poll_write_tls(stream, cx))? == 0 {
                     return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
                 }
-                self.offset += n;
             }
-            ready!(Pin::new(&mut *stream).poll_flush(cx))?;
-            if let Some((buf, _)) = self.gso.take() {
+            if self.batch.is_empty() && self.gso.is_empty() {
+                if !ready!(self.fill_batch(cx)) {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            let total = self.batch.len() + self.gso.iter().map(|g| g.1).sum::<usize>();
+            while self.offset < total {
+                // Feed all slices in this batch into rustls before flushing via a single writev.
+                let before = self.offset;
+                let mut skip = self.offset;
+                let mut filled = false;
+                if !self.batch.is_empty() {
+                    if skip < self.batch.len() {
+                        let rem = self.batch.len() - skip;
+                        let n = tls_encrypt_slice(stream, &self.batch[skip..])?;
+                        self.offset += n;
+                        skip = 0;
+                        if n < rem {
+                            filled = true;
+                        }
+                    } else {
+                        skip -= self.batch.len();
+                    }
+                }
+                if !filled {
+                    for (buf, len) in &self.gso {
+                        if skip < *len {
+                            let rem = *len - skip;
+                            let n = tls_encrypt_slice(stream, &buf[skip..*len])?;
+                            self.offset += n;
+                            skip = 0;
+                            if n < rem {
+                                break;
+                            }
+                        } else {
+                            skip -= *len;
+                        }
+                    }
+                }
+                while tls_wants_write(stream) {
+                    if ready!(poll_write_tls(stream, cx))? == 0 {
+                        return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                    }
+                }
+                ready!(poll_flush_underlay(stream, cx))?;
+                if self.offset == before {
+                    return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
+            }
+            written_this_poll += total;
+            if !self.gso.is_empty() {
                 let mut pool = self.backlog.gso.lock().unwrap();
-                if pool.len() < 16 {
-                    pool.push(buf);
+                for (buf, _) in self.gso.drain(..) {
+                    if pool.len() < 16 {
+                        pool.push(buf);
+                    }
                 }
             }
             self.offset = 0;
             self.batch.clear();
             self.backlog.writing.store(0, Ordering::Relaxed);
+            if written_this_poll >= 512 * 1024 {
+                break;
+            }
         }
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+#[inline]
+fn tls_wants_write<S>(stream: &tokio_rustls::TlsStream<tokio::io::BufReader<S>>) -> bool {
+    match stream {
+        tokio_rustls::TlsStream::Client(tls) => tls.get_ref().1.wants_write(),
+        tokio_rustls::TlsStream::Server(tls) => tls.get_ref().1.wants_write(),
+    }
+}
+
+#[inline]
+fn tls_encrypt_slice<S>(
+    stream: &mut tokio_rustls::TlsStream<tokio::io::BufReader<S>>,
+    data: &[u8],
+) -> std::io::Result<usize> {
+    use std::io::Write;
+    match stream {
+        tokio_rustls::TlsStream::Client(tls) => tls.get_mut().1.writer().write(data),
+        tokio_rustls::TlsStream::Server(tls) => tls.get_mut().1.writer().write(data),
+    }
+}
+
+fn poll_write_tls<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut tokio_rustls::TlsStream<tokio::io::BufReader<S>>,
+    cx: &mut Context<'_>,
+) -> Poll<std::io::Result<usize>> {
+    struct SyncWrite<'a, 'b, W> {
+        io: &'a mut W,
+        cx: &'a mut Context<'b>,
+    }
+    impl<W: AsyncWrite + Unpin> std::io::Write for SyncWrite<'_, '_, W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match Pin::new(&mut *self.io).poll_write(self.cx, buf) {
+                Poll::Ready(res) => res,
+                Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+            }
+        }
+        fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+            match Pin::new(&mut *self.io).poll_write_vectored(self.cx, bufs) {
+                Poll::Ready(res) => res,
+                Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            match Pin::new(&mut *self.io).poll_flush(self.cx) {
+                Poll::Ready(res) => res,
+                Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+            }
+        }
+    }
+    let res = match stream {
+        tokio_rustls::TlsStream::Client(tls) => {
+            let (io, conn) = tls.get_mut();
+            conn.write_tls(&mut SyncWrite {
+                io: io.get_mut(),
+                cx,
+            })
+        }
+        tokio_rustls::TlsStream::Server(tls) => {
+            let (io, conn) = tls.get_mut();
+            conn.write_tls(&mut SyncWrite {
+                io: io.get_mut(),
+                cx,
+            })
+        }
+    };
+    match res {
+        Ok(n) => Poll::Ready(Ok(n)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Poll::Pending,
+        Err(e) => Poll::Ready(Err(e)),
+    }
+}
+
+#[inline]
+fn poll_flush_underlay<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut tokio_rustls::TlsStream<tokio::io::BufReader<S>>,
+    cx: &mut Context<'_>,
+) -> Poll<std::io::Result<()>> {
+    match stream {
+        tokio_rustls::TlsStream::Client(tls) => Pin::new(tls.get_mut().0.get_mut()).poll_flush(cx),
+        tokio_rustls::TlsStream::Server(tls) => Pin::new(tls.get_mut().0.get_mut()).poll_flush(cx),
     }
 }
 
@@ -916,7 +1140,7 @@ async fn deliver_frames(
             },
             Ok(FrameKind::Data | FrameKind::Forward | FrameKind::ForwardV2 | FrameKind::Ping) => {
                 if frames.is_empty() {
-                    frames.reserve(READ_BATCH_FRAMES);
+                    frames.reserve(16);
                 }
                 frames.push(frame);
                 if frames.len() == READ_BATCH_FRAMES
@@ -959,6 +1183,9 @@ where
         slots: Semaphore::new(DATA_QUEUE_CAP),
         bytes: AtomicUsize::new(0),
         writing: AtomicUsize::new(0),
+        fast_mode: AtomicBool::new(false),
+        #[cfg(target_os = "linux")]
+        applied_fast_lowat: std::sync::Mutex::new(None),
     });
     let (ctrl_tx, control) = mpsc::channel(CONTROL_QUEUE_CAP);
     let (tx, data) = mpsc::channel(DATA_QUEUE_CAP);
@@ -967,14 +1194,15 @@ where
         backlog: backlog.clone(),
     };
     let (ctrl_in_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(CONTROL_QUEUE_CAP);
-    let (data_in_tx, batches) = mpsc::channel::<Vec<Bytes>>(16);
+    let (data_in_tx, batches) = mpsc::channel::<Vec<Bytes>>(32);
     let shared_mtu = Arc::new(std::sync::atomic::AtomicU16::new(max_inner_mtu));
     let mut writer = FrameWriter {
         control,
         data,
+        stashed: None,
         pending: Vec::new().into_iter(),
         batch: BytesMut::with_capacity(WRITE_BUFFER_CAP),
-        gso: None,
+        gso: Vec::with_capacity(4),
         offset: 0,
         max_inner_mtu: shared_mtu.clone(),
         backlog: backlog.clone(),
@@ -985,17 +1213,26 @@ where
         #[cfg(target_os = "linux")]
         let _socket = socket;
         let mut stream = stream;
-        let limit = Some(WRITE_BATCH_MAX_BYTES * 2);
-        match &mut stream {
-            tokio_rustls::TlsStream::Client(tls) => tls.get_mut().1.set_buffer_limit(limit),
-            tokio_rustls::TlsStream::Server(tls) => tls.get_mut().1.set_buffer_limit(limit),
-        }
+        let mut applied_tls_fast = false;
+        let set_tls_limit = |stream: &mut tokio_rustls::TlsStream<tokio::io::BufReader<S>>,
+                             fast: bool| {
+            let limit = Some(if fast {
+                512 * 1024
+            } else {
+                WRITE_BATCH_MAX_BYTES * 2
+            });
+            match stream {
+                tokio_rustls::TlsStream::Client(tls) => tls.get_mut().1.set_buffer_limit(limit),
+                tokio_rustls::TlsStream::Server(tls) => tls.get_mut().1.set_buffer_limit(limit),
+            }
+        };
+        set_tls_limit(&mut stream, false);
         let mut slab_size = READ_BUF_CAP;
         let mut read_buf = BytesMut::with_capacity(slab_size);
         let mut retired = std::collections::VecDeque::<BytesMut>::new();
         let drive = async {
             loop {
-                if !read_buf.try_reclaim(16 * 1024) {
+                if !read_buf.try_reclaim(64 * 1024) {
                     if read_buf.len() > 16 * 1024 {
                         slab_size = READ_BUF_CAP * 2;
                     }
@@ -1006,18 +1243,23 @@ where
                         .unwrap_or_else(|| BytesMut::with_capacity(slab_size));
                     slab.extend_from_slice(&read_buf);
                     read_buf.clear();
-                    while retired.len() >= 16 * READ_BUF_CAP / slab_size {
+                    while retired.len() >= 4 {
                         retired.pop_front();
                     }
                     retired.push_back(std::mem::replace(&mut read_buf, slab));
                 }
                 let mut eof = false;
                 let read = poll_fn(|cx| {
-                    if let Poll::Ready(result) = writer.poll(cx, &mut stream) {
+                    let fast = writer.backlog.fast_mode.load(Ordering::Relaxed);
+                    if fast != applied_tls_fast {
+                        set_tls_limit(&mut stream, fast);
+                        applied_tls_fast = fast;
+                    }
+                    if let Poll::Ready(result) = writer.poll_tls(cx, &mut stream) {
                         return Poll::Ready(result.map(|_| 0));
                     }
                     let mut total = 0;
-                    for _ in 0..8 {
+                    for _ in 0..32 {
                         match pin!(stream.read_buf(&mut read_buf)).poll(cx) {
                             Poll::Ready(Ok(0)) => {
                                 eof = true;
@@ -1032,7 +1274,7 @@ where
                             Poll::Pending if total == 0 => return Poll::Pending,
                             Poll::Pending => break,
                         }
-                        if read_buf.capacity() - read_buf.len() < 16 * 1024 {
+                        if read_buf.capacity() - read_buf.len() < 64 * 1024 {
                             break;
                         }
                     }
@@ -1058,7 +1300,12 @@ where
                     if let Poll::Ready(ok) = deliver.as_mut().poll(cx) {
                         return Poll::Ready(ok);
                     }
-                    writer.poll(cx, &mut stream).map(|_| false)
+                    let fast = writer.backlog.fast_mode.load(Ordering::Relaxed);
+                    if fast != applied_tls_fast {
+                        set_tls_limit(&mut stream, fast);
+                        applied_tls_fast = fast;
+                    }
+                    writer.poll_tls(cx, &mut stream).map(|_| false)
                 })
                 .await
                     || eof

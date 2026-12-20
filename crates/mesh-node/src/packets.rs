@@ -295,6 +295,43 @@ pub(crate) fn make_dynamic_fast_sink(
             if !device.offload_enabled() {
                 return None;
             }
+            if let Ok(guard) = rt.try_read() {
+                let count = packets.len();
+                packets.retain(|pkt| {
+                    !expired.load(Ordering::Relaxed)
+                        && parse_ip_source(mesh_protocol::gso::ip_payload(pkt))
+                            .is_ok_and(|ip| guard.is_source_authorized(&peer, ip))
+                });
+                if packets.len() < count {
+                    drops.fetch_add((count - packets.len()) as u64, Ordering::Relaxed);
+                }
+                drop(guard);
+                if packets.is_empty() {
+                    return None;
+                }
+                let (sent, err) = device.try_send_gso_batch(packets);
+                if sent > 0 {
+                    packets.drain(..sent);
+                }
+                if err.is_some() {
+                    drops.fetch_add(packets.len() as u64, Ordering::Relaxed);
+                    packets.clear();
+                    return None;
+                }
+                if packets.is_empty() {
+                    return None;
+                }
+                let drops = drops.clone();
+                return Some(Box::pin(async move {
+                    let (delivered, err) = device.send_batch_counted(packets).await;
+                    if err.is_some() {
+                        drops.fetch_add(
+                            packets.len().saturating_sub(delivered) as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
+                }));
+            }
             let rt = rt.clone();
             let expired = expired.clone();
             let drops = drops.clone();
@@ -310,8 +347,12 @@ pub(crate) fn make_dynamic_fast_sink(
                     drops.fetch_add((count - packets.len()) as u64, Ordering::Relaxed);
                 }
                 drop(guard);
-                if device.send_batch(packets).await.is_err() {
-                    drops.fetch_add(1, Ordering::Relaxed);
+                let (delivered, err) = device.send_batch_counted(packets).await;
+                if err.is_some() {
+                    drops.fetch_add(
+                        packets.len().saturating_sub(delivered) as u64,
+                        Ordering::Relaxed,
+                    );
                 }
             }))
         })
