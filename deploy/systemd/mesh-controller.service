@@ -15,9 +15,7 @@ ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/mesh-controller
 ExecStart=/usr/local/bin/mesh controller \
-    --db /var/lib/mesh-controller/control.db \
-    --listen 0.0.0.0:8443 \
-    --bootstrap-listen 0.0.0.0:8444
+    --db /var/lib/mesh-controller/control.db
 Restart=on-failure
 RestartSec=3
 

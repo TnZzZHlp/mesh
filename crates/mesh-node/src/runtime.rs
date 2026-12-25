@@ -50,6 +50,7 @@ pub struct NodeConfig {
 
 #[derive(Clone)]
 pub struct NodeRuntimeHandle {
+    upgrade: upgrade::RuntimeUpgrade,
     pub(crate) exit_policy: exit::ExitPolicy,
     tun: watch::Receiver<Option<Arc<MeshTun>>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
@@ -68,6 +69,7 @@ pub struct NodeRuntimeHandle {
     done: watch::Receiver<Option<Result<(), String>>>,
 }
 
+pub mod upgrade;
 impl NodeRuntimeHandle {
     pub async fn configured_exit_node(&self) -> Option<NodeId> {
         *self.diagnostics.exit_node.read().await
@@ -117,6 +119,7 @@ impl NodeRuntimeHandle {
         result.map_err(anyhow::Error::msg)
     }
     pub async fn shutdown(&self) -> Result<()> {
+        self.go_away().await;
         self.stop.send_replace(true);
         self.wait().await
     }
@@ -202,21 +205,39 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
     };
     let now = Utc::now().timestamp();
     let mut trial_verifier = verifier_state.clone();
-    let (initial_snapshot, fetched_signed) = match client.get_snapshot(&uuid_hex).await {
-        Ok(signed) => {
-            let verified = signed.verify(&network_id.key(), now, Some(&mut trial_verifier))?;
-            (verified, Some(signed))
-        }
-        Err(e) => {
-            warn!(error = %e, "controller unreachable on startup; trying cached snapshot");
-            let cached = state
-                .cached_snapshot
-                .as_ref()
-                .ok_or_else(|| anyhow!("controller unreachable and no cached snapshot"))?;
-            (
-                cached.verify(&network_id.key(), now, Some(&mut trial_verifier))?,
-                None,
-            )
+    let fast = args
+        .state_path
+        .with_file_name("upgrade")
+        .join("pending.json")
+        .exists()
+        || std::env::var_os("MESH_HANDOVER_STATE").is_some();
+    let cached = state
+        .cached_snapshot
+        .as_ref()
+        .filter(|_| fast)
+        .and_then(|s| {
+            s.verify(&network_id.key(), now, Some(&mut trial_verifier))
+                .ok()
+        });
+    let (initial_snapshot, fetched_signed) = if let Some(cached) = cached {
+        (cached, None)
+    } else {
+        match client.get_snapshot(&uuid_hex).await {
+            Ok(signed) => {
+                let verified = signed.verify(&network_id.key(), now, Some(&mut trial_verifier))?;
+                (verified, Some(signed))
+            }
+            Err(e) => {
+                warn!(error = %e, "controller unreachable on startup; trying cached snapshot");
+                let cached = state
+                    .cached_snapshot
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("controller unreachable and no cached snapshot"))?;
+                (
+                    cached.verify(&network_id.key(), now, Some(&mut trial_verifier))?,
+                    None,
+                )
+            }
         }
     };
 
@@ -310,7 +331,19 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         tunnel,
     } = load_startup(&args).await?;
     let local_node_id = identity.node_id();
-    let boot_epoch: u64 = rand::random();
+    let inherited = upgrade::HandoverState::load(&args.state_path)?;
+    let boot_epoch = inherited
+        .as_ref()
+        .map(|s| s.boot_epoch)
+        .unwrap_or_else(rand::random);
+    let (redial, mut reconnect) = mpsc::channel(256);
+    let mut warm = inherited.unwrap_or_default();
+    let (endpoints, mut cached) = watch::channel(Arc::new(
+        std::mem::take(&mut warm.endpoints)
+            .into_iter()
+            .collect::<crate::discovery::Endpoints>(),
+    ));
+    let draining = Arc::new(AtomicBool::new(false));
     let uuid_hex = hex::encode(network_id.network_uuid);
     let PreparedTunnel {
         virtual_ip,
@@ -323,8 +356,12 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     // Open dual-stack L3 TUN device
     let mut tun_cfg = TunConfig::with_ips(&args.tun_name, managed_ips.clone(), inner_mtu);
     tun_cfg.skip_conflict_check = args.skip_conflict_check;
-    let tun = (platform.open_tun)(&tun_cfg)?.map(Arc::new);
+    let tun = upgrade::open(&tun_cfg, platform.open_tun, warm.offload)?.map(Arc::new);
     if let Some(tun) = tun.as_deref() {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("MESH_HANDOVER_TUN_FD").is_some() {
+            warm.adopt_routes(tun)?;
+        }
         ensure_tun(tun, &tun_cfg.ips, tun_cfg.mtu)?;
     }
     let tun_attached = Arc::new(AtomicBool::new(tun.is_some()));
@@ -384,21 +421,26 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let tun_tx = Arc::new(tun_tx);
     let bind_server = server_tls.clone();
     let bind_client = client_tls.clone();
-    let bind = move || {
+    let bind = move |temporary: bool| {
         let server_tls = bind_server.clone();
         let client_tls = bind_client.clone();
         async move {
             // Start dual-stack [::] QUIC & TCP listeners (accepts BOTH IPv4 and IPv6; falls back to 0.0.0.0 if IPv6 disabled)
-            let quic_bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), args.quic_port);
-            let quic_bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), args.quic_port);
+            let (quic_port, tcp_port) = if temporary {
+                (0, 0)
+            } else {
+                (args.quic_port, args.tcp_port)
+            };
+            let quic_bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), quic_port);
+            let quic_bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), quic_port);
             let quic_ep = Arc::new(
                 QuicTransport::bind(quic_bind_v6, server_tls.clone(), client_tls.clone()).or_else(
                     |_| QuicTransport::bind(quic_bind_v4, server_tls.clone(), client_tls.clone()),
                 )?,
             );
 
-            let tcp_bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), args.tcp_port);
-            let tcp_bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), args.tcp_port);
+            let tcp_bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), tcp_port);
+            let tcp_bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), tcp_port);
             let tcp_listener =
                 match TcpPeerListener::bind(tcp_bind_v6, server_tls.clone(), inner_mtu).await {
                     Ok(l) => l,
@@ -417,7 +459,10 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             Ok::<_, anyhow::Error>((quic_ep, tcp_listener))
         }
     };
-    let listeners = bind().await?;
+    let joining = std::env::var_os("MESH_HANDOVER_JOIN").is_some();
+    warm.warming = joining;
+    let takeover = Arc::new(tokio::sync::Notify::new());
+    let listeners = bind(joining).await?;
     let (inbound_tx, inbound_rx) = mpsc::channel::<(NodeId, bytes::Bytes)>(4096);
     let sched_mode = if args.per_flow_fallback {
         SchedulingMode::PerFlowFallback
@@ -478,6 +523,8 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     }
     .start();
     sync_peer_sessions(
+        &warm,
+        &redial,
         &sessions,
         &initial_snapshot,
         local_node_id,
@@ -489,6 +536,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         &forward_rx,
     )
     .await;
+    warm.warming = false;
     // Notify platform reconciler of the actual startup snapshot config so any drift
     // between prepareTunnel() and start_node() (e.g. overlay CIDRs) is reconciled (M-02).
     {
@@ -529,6 +577,15 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let (finished, done) = watch::channel(None);
     let saved_state = Arc::new(tokio::sync::Mutex::new(state));
     let handle = NodeRuntimeHandle {
+        upgrade: upgrade::RuntimeUpgrade {
+            takeover: takeover.clone(),
+            sessions: sessions.clone(),
+            draining: draining.clone(),
+            local_node_id,
+            boot_epoch,
+            endpoints: cached.clone(),
+            cfg: tun_cfg,
+        },
         exit_policy: exit_policy.clone(),
         tun: tun_rx.clone(),
         refresh_lock: Default::default(),
@@ -616,7 +673,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             };
             let mut verifier = verifier_state;
             let adv_ip = args.advertise_ip;
-            let (endpoints, mut cached) = watch::channel(Arc::new(crate::discovery::Endpoints::new()));
+
             let mut publish_changes = changes.clone();
             let physical_ips = || {
                 if args.exclude_cidr.is_empty() && adv_ip.is_some() {
@@ -896,6 +953,8 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                 *pair_keys.write().await = build_pair_keys(&identity, &new_snap);
 
                                 sync_peer_sessions(
+                                    &warm,
+                                    &redial,
                                     &sessions,
                                     &new_snap,
                                     local_node_id,
@@ -1004,7 +1063,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         &client,
                         &uuid_hex,
                         local_node_id,
-                        allow_relay, relay_up_mbps, relay_down_mbps,
+                        allow_relay && !draining.load(Ordering::Acquire),
+                        relay_up_mbps,
+                        relay_down_mbps,
                         topology_ttl,
                         &sessions,
                         &vip_to_node,
@@ -1017,7 +1078,22 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 }
             };
             let transport = async {
-                let (quic_ep, tcp_listener) = listeners;
+                let (quic_ep, tcp_listener) = if joining {
+                    let mut pending = crate::discovery::Dials::default();
+                    let saved = cached.borrow().clone();
+                    discovery.direct(
+                        &mut pending,
+                        &saved,
+                        crate::discovery::DialReason::Refresh,
+                        false,
+                        &listeners.0,
+                        &physical_ips(),
+                    ).await;
+                    takeover.notified().await;
+                    bind(false).await?
+                } else {
+                    listeners
+                };
                 let actual_quic_port = quic_ep.local_addr()?.port();
                 let actual_tcp_port = tcp_listener.local_addr()?.port();
                 let (tx, reflected) = watch::channel(None);
@@ -1038,6 +1114,14 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                     let mut ips = physical_ips();
                     loop {
                         let reason = tokio::select! {
+                            Some(peer) = reconnect.recv() => {
+                                pending.upgrading(peer);
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                while let Ok(peer) = reconnect.try_recv() {
+                                    pending.upgrading(peer);
+                                }
+                                DialReason::Refresh
+                            },
                             _ = retry.tick() => DialReason::Retry,
                             _ = multipath_heal.tick(), if cur_mode == PowerMode::Active => {
                                 ips = physical_ips();
@@ -1210,6 +1294,8 @@ fn ensure_tun(tun: &MeshTun, ips: &[IpNet], mtu: u16) -> Result<()> {
 }
 
 async fn sync_peer_sessions(
+    warm: &upgrade::HandoverState,
+    redial: &mpsc::Sender<NodeId>,
     sessions: &RwLock<HashMap<NodeId, Arc<PeerSession>>>,
     snapshot: &NetworkSnapshot,
     local_node_id: NodeId,
@@ -1250,7 +1336,7 @@ async fn sync_peer_sessions(
     let mut map = sessions.write().await;
     for peer_id in active_ids {
         map.entry(peer_id).or_insert_with(|| {
-            let sess = PeerSession::new(
+            let sess = PeerSession::new_with_handover(
                 local_node_id,
                 boot_epoch,
                 peer_id,
@@ -1262,7 +1348,10 @@ async fn sync_peer_sessions(
                     ..Default::default()
                 },
                 inbound_tx.clone(),
+                warm.peer_tx_seqs.get(&peer_id.to_hex()).copied(),
             );
+            sess.reconnect_on_upgrade(redial.clone());
+            sess.set_warming(warm.warming);
             sess.set_fast_rx_sink(fast_sink.0.clone());
             sess.set_fast_rx_batch_sink(fast_sink.1.clone());
             if fast_sink.2 {

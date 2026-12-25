@@ -25,6 +25,7 @@ const navItems: NavItem[] = [
   { id: 'members', label: '成员', icon: 'M16 11a4 4 0 1 0-8 0 4 4 0 0 0 8 0zm-4 6c-4.4 0-8 2.2-8 5h16c0-2.8-3.6-5-8-5z' },
   { id: 'topology', label: '拓扑', icon: 'M12 2a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM4 16a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm16 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM10.5 7.5 5.5 16.5m8-9 5 9M7 19h10' },
   { id: 'routes', label: '路由', icon: 'M4 6h11m0 0-3-3m3 3-3 3M20 18H9m0 0 3-3m-3 3 3 3' },
+  { id: 'upgrades', label: '升级管理', icon: 'M12 16V3M6 9l6-6 6 6M4 15v6h16v-6' },
   { id: 'settings', label: '安全与设置', icon: 'M12 2 4 5v6c0 5.2 3.4 9.9 8 11 4.6-1.1 8-5.8 8-11V5l-8-3z' },
 ]
 

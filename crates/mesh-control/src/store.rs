@@ -98,7 +98,7 @@ pub struct ApprovedMemberResult {
 #[derive(Clone)]
 pub struct ControlStore {
     link_reports: Arc<Mutex<LinkReports>>,
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl ControlStore {
@@ -325,6 +325,7 @@ impl ControlStore {
             ",
         )?;
         Self::migrate_schema(&mut conn)?;
+        conn.execute_batch(crate::upgrade::SCHEMA)?;
         Ok(())
     }
 

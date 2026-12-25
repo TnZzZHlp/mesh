@@ -3,6 +3,7 @@ pub mod error;
 pub mod ipam;
 pub mod rpc;
 pub mod store;
+pub mod upgrade;
 
 pub use error::ControlError;
 pub use rpc::{ControlClient, ControlRpcRequest, ControlRpcResponse, serve_control_rpc};

@@ -26,6 +26,26 @@ const MAX_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ControlRpcRequest {
+    ReportUpgradeStatus {
+        network_uuid: String,
+        status: mesh_protocol::NodeUpgradeStatus,
+        signature: Vec<u8>,
+    },
+    GetUpgradeDirective {
+        network_uuid: String,
+        node_id: NodeId,
+        current_version: String,
+        target: String,
+        timestamp: i64,
+        signature: Vec<u8>,
+    },
+    FetchReleaseChunk {
+        network_uuid: String,
+        version: String,
+        target: String,
+        offset: u64,
+        len: u32,
+    },
     ReportLinks {
         network_uuid: String,
         node_id: NodeId,
@@ -75,6 +95,12 @@ pub enum ControlRpcRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ControlRpcResponse {
+    UpgradeDirective(Option<mesh_protocol::UpgradeDirective>),
+    ReleaseChunk {
+        #[serde(with = "chunk_bytes")]
+        data: Vec<u8>,
+        total_size: u64,
+    },
     Topology(Vec<NodeLinkReport>),
     Challenge {
         challenge_hex: String,
@@ -94,6 +120,43 @@ pub enum ControlRpcResponse {
     },
 }
 
+mod chunk_bytes {
+    use serde::{Deserializer, Serializer, de::Visitor};
+    pub fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(data)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Chunk;
+        impl<'de> Visitor<'de> for Chunk {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("release bytes")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                if v.len() > mesh_protocol::CHUNK_LIMIT as usize {
+                    return Err(E::custom("oversized chunk"));
+                }
+                Ok(v.to_vec())
+            }
+        }
+        d.deserialize_byte_buf(Chunk)
+    }
+}
+#[test]
+fn full_release_chunk_wire_roundtrip() {
+    let data = vec![0xab; mesh_protocol::CHUNK_LIMIT as usize];
+    let encoded = to_deterministic_cbor(&ControlRpcResponse::ReleaseChunk {
+        data: data.clone(),
+        total_size: data.len() as u64,
+    })
+    .unwrap();
+    assert!(encoded.len() <= MAX_RPC_RESPONSE_BYTES);
+    let ControlRpcResponse::ReleaseChunk { data: decoded, .. } = from_cbor(&encoded).unwrap()
+    else {
+        panic!("missing chunk")
+    };
+    assert_eq!(decoded, data);
+}
 /// Serve the control plane directly over TLS 1.3 + X25519MLKEM768 (ALPN `mesh-control/1`)
 /// using length-prefixed deterministic CBOR frames — zero HTTP/JSON overhead.
 pub async fn serve_control_rpc(
@@ -193,6 +256,42 @@ fn map_err(e: ControlError) -> ControlRpcResponse {
 
 fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcResponse {
     match req {
+        ControlRpcRequest::ReportUpgradeStatus {
+            network_uuid,
+            status,
+            signature,
+        } => store
+            .report_upgrade_status(&network_uuid, status, signature)
+            .map(|_| ControlRpcResponse::Ok)
+            .unwrap_or_else(map_err),
+        ControlRpcRequest::GetUpgradeDirective {
+            network_uuid,
+            node_id,
+            current_version,
+            target,
+            timestamp,
+            signature,
+        } => store
+            .upgrade_directive(
+                &network_uuid,
+                node_id,
+                &current_version,
+                &target,
+                timestamp,
+                signature,
+            )
+            .map(ControlRpcResponse::UpgradeDirective)
+            .unwrap_or_else(map_err),
+        ControlRpcRequest::FetchReleaseChunk {
+            network_uuid,
+            version,
+            target,
+            offset,
+            len,
+        } => store
+            .fetch_release_chunk(&network_uuid, &version, &target, offset, len)
+            .map(|(data, total_size)| ControlRpcResponse::ReleaseChunk { data, total_size })
+            .unwrap_or_else(map_err),
         ControlRpcRequest::ReportLinks {
             network_uuid,
             node_id,
@@ -306,6 +405,83 @@ pub struct ControlClient {
 }
 
 impl ControlClient {
+    pub async fn report_upgrade_status(
+        &self,
+        n: &str,
+        id: &mesh_protocol::DeviceIdentity,
+        mut status: mesh_protocol::NodeUpgradeStatus,
+    ) -> Result<(), ControlError> {
+        status.updated_at = chrono::Utc::now().timestamp_millis().max(status.updated_at);
+        let signature = mesh_protocol::sign_with_domain(
+            id.signing_key(),
+            b"mesh-upgrade-report-v1",
+            &mesh_protocol::cbor::to_deterministic_cbor(&(n, &status))?,
+        )
+        .to_vec();
+        match self
+            .call(&ControlRpcRequest::ReportUpgradeStatus {
+                network_uuid: n.into(),
+                status,
+                signature,
+            })
+            .await?
+        {
+            ControlRpcResponse::Ok => Ok(()),
+            _ => Err(ControlError::BadRequest("invalid status response".into())),
+        }
+    }
+    pub async fn get_upgrade_directive(
+        &self,
+        n: &str,
+        id: &mesh_protocol::DeviceIdentity,
+        current: &str,
+        target: &str,
+    ) -> Result<Option<mesh_protocol::UpgradeDirective>, ControlError> {
+        let node_id = id.node_id();
+        let timestamp = chrono::Utc::now().timestamp();
+        let signature = mesh_protocol::sign_with_domain(
+            id.signing_key(),
+            b"mesh-upgrade-directive-v1",
+            &mesh_protocol::cbor::to_deterministic_cbor(&(n, node_id, current, target, timestamp))?,
+        )
+        .to_vec();
+        match self
+            .call(&ControlRpcRequest::GetUpgradeDirective {
+                timestamp,
+                signature,
+                network_uuid: n.into(),
+                node_id,
+                current_version: current.into(),
+                target: target.into(),
+            })
+            .await?
+        {
+            ControlRpcResponse::UpgradeDirective(d) => Ok(d),
+            _ => Err(ControlError::BadRequest("invalid directive".into())),
+        }
+    }
+    pub async fn fetch_release_chunk(
+        &self,
+        n: &str,
+        v: &str,
+        t: &str,
+        offset: u64,
+        len: u32,
+    ) -> Result<(Vec<u8>, u64), ControlError> {
+        match self
+            .call(&ControlRpcRequest::FetchReleaseChunk {
+                network_uuid: n.into(),
+                version: v.into(),
+                target: t.into(),
+                offset,
+                len,
+            })
+            .await?
+        {
+            ControlRpcResponse::ReleaseChunk { data, total_size } => Ok((data, total_size)),
+            _ => Err(ControlError::BadRequest("invalid chunk".into())),
+        }
+    }
     pub async fn report_links(
         &self,
         uuid: &str,

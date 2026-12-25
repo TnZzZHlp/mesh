@@ -1,4 +1,7 @@
 pub mod cbor;
+pub mod upgrade;
+pub use control::CAP_GRACEFUL_UPGRADE;
+pub use upgrade::*;
 pub mod control;
 pub mod error;
 pub mod frame;

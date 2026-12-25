@@ -385,7 +385,8 @@ fn loss_cost(loss: f64) -> f64 {
 
 #[inline]
 fn is_path_usable(p: &PathStats, wire_bytes: usize) -> bool {
-    matches!(p.state, PathState::Healthy | PathState::Degraded)
+    !p.standby
+        && matches!(p.state, PathState::Healthy | PathState::Degraded)
         && wire_bytes <= p.max_inner_payload + mesh_protocol::DATA_HEADER_LEN
 }
 

@@ -429,9 +429,18 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let sd = shutdown.clone();
+        let peers = static_sessions.clone();
         tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("received Ctrl-C, shutting down mesh daemon cleanly");
+            let _ = crate::upgrade::shutdown().await;
+            info!("received shutdown signal, shutting down mesh daemon cleanly");
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(300), async move {
+                let mut sends = tokio::task::JoinSet::new();
+                for peer in peers.into_values() {
+                    sends.spawn(async move { peer.send_go_away("upgrading").await });
+                }
+                while sends.join_next().await.is_some() {}
+            })
+            .await;
             sd.store(true, std::sync::atomic::Ordering::Relaxed);
             std::process::exit(0);
         });

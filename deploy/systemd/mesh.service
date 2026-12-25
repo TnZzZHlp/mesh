@@ -4,7 +4,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 User=mesh
 Group=mesh
 StateDirectory=mesh
@@ -19,10 +20,7 @@ ReadWritePaths=/var/lib/mesh
 ExecStart=/usr/local/bin/mesh daemon run \
     --identity /var/lib/mesh/identity.pem \
     --state /var/lib/mesh/network.json \
-    --tun-name mesh0 \
-    --quic-port 4433 \
-    --tcp-port 4434 \
-    --admin-listen 127.0.0.1:19400
+    --tun-name mesh0
 Restart=on-failure
 RestartSec=3
 

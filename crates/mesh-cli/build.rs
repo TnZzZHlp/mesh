@@ -22,6 +22,34 @@ fn collect(dir: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    for name in [
+        "HEAD",
+        "packed-refs",
+        &git(&["symbolic-ref", "HEAD"]).unwrap_or_default(),
+    ] {
+        if !name.is_empty()
+            && let Some(path) = git(&["rev-parse", "--git-path", name])
+            && std::path::Path::new(&path).exists()
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    println!(
+        "cargo:rustc-env=MESH_GIT_COMMIT={}",
+        git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into())
+    );
+    println!(
+        "cargo:rustc-env=MESH_TARGET={}",
+        std::env::var("TARGET").unwrap()
+    );
     let root = Path::new("../../web/dist");
     println!("cargo:rerun-if-changed={}", root.display());
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

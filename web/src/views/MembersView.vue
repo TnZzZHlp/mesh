@@ -7,7 +7,9 @@ import StatusBadge from '@/components/StatusBadge.vue'
 import ModalDialog from '@/components/ModalDialog.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 
+import { useUpgrades } from '@/composables/useUpgrades'
 const props = defineProps<{ mesh: MeshStore }>()
+const { nodes } = useUpgrades(props.mesh)
 const { navigate } = useRouter()
 
 async function raiseMtuForIpv6() {
@@ -268,6 +270,10 @@ async function submitRestore() {
               <td :title="m.node_id">
                 <div class="cell-primary">{{ m.nickname || '未命名节点' }}</div>
                 <div class="cell-sub mono">{{ m.short_id }}</div>
+                <div v-if="nodes[m.node_id]" class="cell-sub mono">
+                  {{ nodes[m.node_id].version }} · {{ nodes[m.node_id].target }}
+                  <span class="tag" :title="nodes[m.node_id].detail">{{ nodes[m.node_id].phase }}</span>
+                </div>
               </td>
               <td><StatusBadge :value="m.status" /></td>
               <td>

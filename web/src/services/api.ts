@@ -6,7 +6,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch('/api/' + path, { credentials: 'same-origin', cache: 'no-store', ...init })
   const raw = await response.text()
   let data

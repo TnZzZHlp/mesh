@@ -1,6 +1,7 @@
 mod advertisement;
 mod dynamic_daemon;
 mod exit;
+mod upgrade;
 use exit::ExitArgs;
 mod onboarding;
 mod path_policy;
@@ -74,6 +75,7 @@ struct PathArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    Upgrade(upgrade::admin::Args),
     Exit {
         #[arg(long, default_value = "127.0.0.1:19400")]
         admin: SocketAddr,
@@ -514,8 +516,13 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = std::env::var_os("MESH_RESCUE_DIR") {
+        return upgrade::health::rescue(dir.into()).await;
+    }
     let cli = Cli::parse();
     match cli.command {
+        Commands::Upgrade(a) => upgrade::admin::run(a).await?,
         Commands::Host {
             cidr,
             paths,
@@ -534,6 +541,7 @@ async fn main() -> Result<()> {
             std::fs::create_dir_all(&dir)?;
             let id_path = dir.join("identity.pem");
             let db_path = dir.join("control.db");
+            upgrade::health::guard(&dir.join("network.json"), true)?;
             let state_path = dir.join("network.json");
 
             let identity = ensure_identity(&id_path)?;
@@ -568,7 +576,15 @@ async fn main() -> Result<()> {
                 skip: tun_name.clone(),
                 discover: !no_public_discovery,
             };
-            let urls = publication.resolve().await?;
+            let fast = dir.join("upgrade/pending.json").exists();
+            let urls = if fast
+                && let Ok(saved) = store.control_urls(&uuid_hex)
+                && !saved.is_empty()
+            {
+                saved
+            } else {
+                publication.resolve().await?
+            };
             let adv_bs_addr = SocketAddr::new(
                 mesh_node::parse_control_addr(&urls[0])?.ip(),
                 bootstrap_port,
@@ -583,14 +599,24 @@ async fn main() -> Result<()> {
             let iroh_secret = store.iroh_bootstrap_secret(&uuid_hex)?;
 
             // Start Iroh first-time bootstrap responder and embed its EndpointId into NetworkId
-            let (net_id, _iroh_handle) = match serve_live_iroh(iroh_secret, feed.clone()).await {
-                Ok((ep_id, h)) => {
-                    let updated = store.update_bootstrap_endpoint(&uuid_hex, ep_id)?;
-                    (updated, Some(h))
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "Iroh bootstrap unavailable; falling back to manual --bootstrap");
-                    (net_id, None)
+            let (net_id, _iroh_handle) = if fast {
+                let feed = feed.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = serve_live_iroh(iroh_secret, feed).await {
+                        tracing::warn!(%e,"Iroh bootstrap unavailable")
+                    }
+                });
+                (net_id, None)
+            } else {
+                match serve_live_iroh(iroh_secret, feed.clone()).await {
+                    Ok((ep_id, h)) => {
+                        let updated = store.update_bootstrap_endpoint(&uuid_hex, ep_id)?;
+                        (updated, Some(h))
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Iroh bootstrap unavailable; falling back to manual --bootstrap");
+                        (net_id, None)
+                    }
                 }
             };
 
@@ -598,6 +624,7 @@ async fn main() -> Result<()> {
                 serve_control_rpc(https_listen, srv_tls, store.clone()).await?;
             let (_bs_addr, _bs_handle) = serve_live_tcp(bs_listen, feed.clone()).await?;
             publication.maintain(store.clone(), uuid_hex.clone(), spki, feed, urls)?;
+            upgrade::admin::schedule(store.clone(), uuid_hex.clone());
 
             // Save/update local state so `run_dynamic_daemon` connects directly to local controller
             let local_control_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), control_port);
@@ -674,56 +701,66 @@ async fn main() -> Result<()> {
             let id_path = dir.join("identity.pem");
             let state_path = dir.join("network.json");
 
-            let identity = ensure_identity(&id_path)?;
-            join_network(
-                &id_path,
-                &state_path,
-                &network_id,
-                bootstrap,
-                None,
-                nickname,
-            )
-            .await?;
+            upgrade::health::guard(&state_path, false)?;
+            if !state_path
+                .with_file_name("upgrade")
+                .join("pending.json")
+                .exists()
+                && !state_path
+                    .with_file_name("upgrade")
+                    .join("rolled_back")
+                    .exists()
+            {
+                let identity = ensure_identity(&id_path)?;
+                join_network(
+                    &id_path,
+                    &state_path,
+                    &network_id,
+                    bootstrap,
+                    None,
+                    nickname,
+                )
+                .await?;
 
-            if no_wait {
-                exit.apply(&state_path)?;
-                return Ok(());
-            }
+                if no_wait {
+                    exit.apply(&state_path)?;
+                    return Ok(());
+                }
 
-            // Automatically wait until the host approves this Node ID, then start TUN immediately!
-            let state = NodeNetworkState::load(&state_path)?;
-            let net_id = mesh_protocol::NetworkId::decode(&state.network_id)?;
-            let uuid_hex = hex::encode(net_id.network_uuid);
-            let client = state.control_client()?;
+                // Automatically wait until the host approves this Node ID, then start TUN immediately!
+                let state = NodeNetworkState::load(&state_path)?;
+                let net_id = mesh_protocol::NetworkId::decode(&state.network_id)?;
+                let uuid_hex = hex::encode(net_id.network_uuid);
+                let client = state.control_client()?;
 
-            println!(
-                "Waiting for host approval... (on host, run: mesh approve {})",
-                identity.node_id()
-            );
-            loop {
-                match client
-                    .issue_or_renew_credentials(&uuid_hex, &identity)
-                    .await
-                {
-                    Ok((bundle, ip)) => {
-                        let mut st = NodeNetworkState::load(&state_path)?;
-                        st.remember_controller(&client);
-                        st.virtual_ip = Some(ip);
-                        st.leaf_cert_der_hex = Some(hex::encode(bundle.leaf_cert_der.as_ref()));
-                        st.ca_cert_der_hex = Some(hex::encode(bundle.ca_cert_der.as_ref()));
-                        st.save(&state_path)?;
-                        println!("Approved! Assigned Virtual IP: {ip}. Starting TUN daemon...");
-                        break;
-                    }
-                    Err(err) => {
-                        if !matches!(err, mesh_control::ControlError::Unauthorized(_)) {
-                            tracing::warn!(error = %err, "credential request failed; retrying");
+                println!(
+                    "Waiting for host approval... (on host, run: mesh approve {})",
+                    identity.node_id()
+                );
+                loop {
+                    match client
+                        .issue_or_renew_credentials(&uuid_hex, &identity)
+                        .await
+                    {
+                        Ok((bundle, ip)) => {
+                            let mut st = NodeNetworkState::load(&state_path)?;
+                            st.remember_controller(&client);
+                            st.virtual_ip = Some(ip);
+                            st.leaf_cert_der_hex = Some(hex::encode(bundle.leaf_cert_der.as_ref()));
+                            st.ca_cert_der_hex = Some(hex::encode(bundle.ca_cert_der.as_ref()));
+                            st.save(&state_path)?;
+                            println!("Approved! Assigned Virtual IP: {ip}. Starting TUN daemon...");
+                            break;
                         }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Err(err) => {
+                            if !matches!(err, mesh_control::ControlError::Unauthorized(_)) {
+                                tracing::warn!(error = %err, "credential request failed; retrying");
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
                     }
                 }
             }
-
             run_dynamic_daemon(DynamicDaemonArgs {
                 exit,
                 identity_path: id_path,
@@ -1196,7 +1233,8 @@ async fn main() -> Result<()> {
                 spki_sha256 = %hex::encode(spki),
                 "controller ready (binary CBOR over TLS 1.3 + X25519MLKEM768)"
             );
-            tokio::signal::ctrl_c().await?;
+            upgrade::admin::schedule(store.clone(), uuid.clone());
+            upgrade::shutdown().await?;
             ctrl_handle.abort();
             bs_handle.abort();
             if let Some(h) = iroh_handle {
@@ -1218,6 +1256,7 @@ async fn main() -> Result<()> {
                 per_flow_fallback,
                 skip_conflict_check,
             } => {
+                upgrade::health::guard(&state.clone().unwrap_or_else(default_state_path), false)?;
                 run_dynamic_daemon(DynamicDaemonArgs {
                     exit,
                     allow_relay: !no_relay,

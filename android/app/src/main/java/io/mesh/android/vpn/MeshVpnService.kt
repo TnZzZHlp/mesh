@@ -333,6 +333,19 @@ class MeshVpnService : VpnService() {
             vpnPaused = shouldPause
             pausedSsid = if (shouldPause) currentSsid else null
             session.identityLoaded()
+            downloads.launch {
+                val update = runCatching {
+                    val current = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+                    uniffi.mesh_android_ffi.checkUpdateAvailable(profile.nodeId, session.network.absolutePath, current)
+                }.getOrNull() ?: return@launch
+                val notification = Notification.Builder(this@MeshVpnService, CHANNEL)
+                    .setSmallIcon(applicationInfo.icon)
+                    .setContentTitle("发现新版本 Mesh " + update.version)
+                    .setContentText(update.notes)
+                    .setAutoCancel(true)
+                    .build()
+                getSystemService(NotificationManager::class.java)?.notify(2, notification)
+            }
             val system = SystemMonitor(
                 applicationContext,
                 handle,

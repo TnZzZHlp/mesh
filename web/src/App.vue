@@ -12,6 +12,7 @@ import OverviewView from '@/views/OverviewView.vue'
 import MembersView from '@/views/MembersView.vue'
 import TopologyView from '@/views/TopologyView.vue'
 import RoutesView from '@/views/RoutesView.vue'
+import UpgradesView from '@/views/UpgradesView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 
 const { page } = useRouter()
@@ -89,6 +90,7 @@ onUnmounted(() => mesh.stopPolling())
       <MembersView v-else-if="page === 'members'" key="members" :mesh="mesh" />
       <TopologyView v-else-if="page === 'topology'" key="topology" :mesh="mesh" />
       <RoutesView v-else-if="page === 'routes'" key="routes" :mesh="mesh" />
+      <UpgradesView v-else-if="page === 'upgrades'" :key="mesh.selected.value" :mesh="mesh" />
       <SettingsView v-else key="settings" :mesh="mesh" :session="session" />
     </Transition>
   </AppShell>

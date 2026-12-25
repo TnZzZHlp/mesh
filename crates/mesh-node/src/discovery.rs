@@ -120,6 +120,10 @@ pub(crate) struct Dials {
 }
 
 impl Dials {
+    pub fn upgrading(&mut self, peer: NodeId) {
+        self.retry_backoff.remove(&peer);
+        self.last_candidates.remove(&peer);
+    }
     pub fn reset_backoff(&mut self) {
         self.retry_backoff.clear();
     }

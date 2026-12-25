@@ -52,6 +52,7 @@ pub const BANDWIDTH_MEASUREMENT_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone)]
 pub struct PathStats {
+    pub(crate) standby: bool,
     pub path_id: u64,
     pub identity: PathIdentity,
     pub state: PathState,
@@ -110,6 +111,7 @@ impl PathStats {
         Self {
             path_id,
             identity,
+            standby: false,
             state: PathState::Probing,
             max_inner_payload,
             srtt_us: 10_000.0,

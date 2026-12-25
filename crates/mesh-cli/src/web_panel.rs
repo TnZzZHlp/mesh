@@ -21,6 +21,7 @@ use webauthn_rs::prelude::*;
 
 mod assets;
 mod management;
+mod upgrades;
 use management::*;
 
 const SESSION_COOKIE_NAME: &str = "mesh_session";
@@ -215,6 +216,7 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
     let state = panel_state(&args)?;
     let setup_required = state.is_setup_required();
     let api_router = Router::new()
+        .merge(upgrades::routes(state.clone()))
         .route("/api/onboarding", get(onboarding))
         .route("/api/manifest", get(download_manifest))
         .route("/api/auth/status", get(auth_status))

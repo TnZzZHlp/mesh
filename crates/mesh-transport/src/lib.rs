@@ -1,6 +1,8 @@
 pub mod error;
 pub mod pki;
 pub mod quic;
+#[cfg(target_os = "linux")]
+pub mod rights;
 pub mod tcp;
 pub mod underlay;
 

@@ -170,6 +170,7 @@ fn framed<'a>(
 }
 
 pub struct MeshTun {
+    detached: AtomicBool,
     #[cfg(target_os = "linux")]
     exit_policy: Mutex<Option<Vec<Ipv4Net>>>,
     #[cfg(target_os = "windows")]
@@ -192,6 +193,77 @@ pub struct MeshTun {
     owned_routes: Option<Mutex<OwnedRouteTracker>>,
 }
 
+#[cfg(target_os = "linux")]
+impl MeshTun {
+    pub fn handover_routes(&self) -> (Vec<IpNet>, Option<Vec<Ipv4Net>>) {
+        (
+            self.owned_routes
+                .as_ref()
+                .map(|r| r.lock().unwrap().owned_routes().iter().copied().collect())
+                .unwrap_or_default(),
+            self.exit_policy.lock().unwrap().clone(),
+        )
+    }
+    pub fn inherit_routes(&self, routes: &[IpNet], exit: Option<Vec<Ipv4Net>>) {
+        if let Some(tracker) = &self.owned_routes {
+            let mut tracker = tracker.lock().unwrap();
+            for net in routes {
+                tracker.mark_added(*net);
+            }
+        }
+        *self.exit_policy.lock().unwrap() = exit;
+    }
+    pub fn detach_for_handover(&self) {
+        self.detached.store(true, Ordering::Release)
+    }
+    pub fn handover_fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        self.dev.as_raw_fd()
+    }
+    pub fn prepare_fd_for_handover(&self) -> Result<i32, TunError> {
+        let fd = self.handover_fd();
+        Self::set_cloexec(fd, false)?;
+        Ok(fd)
+    }
+    fn set_cloexec(fd: i32, on: bool) -> io::Result<()> {
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        if unsafe { fcntl(fd, 2, i32::from(on)) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    pub fn from_inherited_fd(
+        raw_fd: i32,
+        cfg: &TunConfig,
+        offload_enabled: bool,
+    ) -> Result<Self, TunError> {
+        if raw_fd < 3 {
+            return Err(io::Error::other("invalid inherited descriptor").into());
+        }
+        Self::set_cloexec(raw_fd, true)?;
+        let dev = unsafe { AsyncDevice::from_fd(raw_fd)? };
+        if dev.name()? != cfg.name {
+            return Err(io::Error::other("wrong TUN name").into());
+        }
+        Ok(Self {
+            dev,
+            detached: AtomicBool::new(false),
+            offload_enabled,
+            reader: AsyncMutex::new(RecvBatch::new(cfg.mtu, offload_enabled)),
+            writer: AsyncMutex::new(None),
+            name: cfg.name.clone(),
+            local_ips: Mutex::new(cfg.ips.clone()),
+            ips_dirty: AtomicBool::new(false),
+            mtu: AtomicU16::new(cfg.mtu),
+            mtu_lock: Mutex::new(()),
+            skip_conflict_check: cfg.skip_conflict_check,
+            owned_routes: Some(Mutex::new(OwnedRouteTracker::default())),
+            exit_policy: Mutex::new(None),
+        })
+    }
+}
 impl MeshTun {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn open(_: &TunConfig) -> Result<Self, TunError> {
@@ -287,6 +359,7 @@ impl MeshTun {
 
         Ok(Self {
             dev,
+            detached: AtomicBool::new(false),
             offload_enabled,
             reader: AsyncMutex::new(RecvBatch::new(effective_mtu, offload_enabled)),
             #[cfg(target_os = "linux")]
@@ -338,6 +411,7 @@ impl MeshTun {
         }
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Self {
+            detached: AtomicBool::new(false),
             dev: unsafe { AsyncDevice::from_fd(fd.into_raw_fd())? },
             offload_enabled: false,
             reader: AsyncMutex::new(RecvBatch::new(mtu, false)),
@@ -885,6 +959,9 @@ impl MeshTun {
 
     /// Remove every subnet route installed by this daemon (never touching default or foreign routes).
     pub fn cleanup_owned_routes(&self) {
+        if self.detached.load(Ordering::Acquire) {
+            return;
+        }
         let Some(routes) = &self.owned_routes else {
             return;
         };
@@ -965,6 +1042,9 @@ fn clear_policy() {
 }
 impl MeshTun {
     pub fn cleanup_exit_routes(&self) {
+        if self.detached.load(Ordering::Acquire) {
+            return;
+        }
         let _ = self.reconcile_exit_routes(false, &[]);
     }
     pub fn reconcile_exit_routes(&self, active: bool, nets: &[Ipv4Net]) -> Result<(), TunError> {

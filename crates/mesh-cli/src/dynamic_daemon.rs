@@ -56,6 +56,15 @@ pub struct DynamicDaemonArgs {
 
 pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
     let state = args.exit.apply(&args.state_path)?;
+    use crate::upgrade::{self, handover};
+    let controller = std::env::args_os().nth(1).is_some_and(|s| s == "host");
+    let state_path = args.state_path.clone();
+    let identity = args.identity_path.clone();
+    let mut platform = NodePlatform::default();
+    let joining = handover::joining();
+    if joining {
+        platform.open_tun = Box::new(|_| Ok(None));
+    }
     let admin_state = start_node(
         NodeConfig {
             allow_relay: args.allow_relay,
@@ -76,7 +85,7 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
             exit_bypass: state.exit_bypass,
             exit_bypass_cidrs: vec![],
         },
-        NodePlatform::default(),
+        platform,
     )
     .await?;
     let admin_app = Router::new()
@@ -96,13 +105,39 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
         .route("/admin/routes", get(admin_routes))
         .route("/metrics", get(admin_metrics))
         .with_state(admin_state.clone());
-    let admin_listener = tokio::net::TcpListener::bind(args.admin_listen).await?;
+    #[cfg(target_os = "linux")]
+    if joining {
+        handover::join(&admin_state).await?
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let admin_listener = loop {
+        match tokio::net::TcpListener::bind(args.admin_listen).await {
+            Ok(l) => break l,
+            Err(_) if (joining || cfg!(windows)) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if joining {
+        admin_state.finish_warmup()
+    }
+    #[cfg(target_os = "linux")]
+    handover::notify("READY=1")?;
+    let agent = admin_state.clone();
+    tokio::spawn(async move {
+        if let Err(e) =
+            upgrade::run(agent, state_path, identity, args.allow_relay, controller).await
+        {
+            tracing::error!(%e,"upgrade agent stopped")
+        }
+    });
     info!(addr = %args.admin_listen, "local admin/metrics API listening");
 
     tokio::select! {
         result = admin_state.wait() => result,
-        _ = tokio::signal::ctrl_c() => {
-            info!("received Ctrl-C, cleaning up owned routes and shutting down");
+        _ = upgrade::shutdown() => {
+            info!("received shutdown signal, cleaning up owned routes and shutting down");
             admin_state.shutdown().await
         }
         result = axum::serve(admin_listener, admin_app).into_future() => {

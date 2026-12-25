@@ -1,12 +1,13 @@
 import { ref } from 'vue'
 
-export type PageId = 'overview' | 'members' | 'topology' | 'routes' | 'settings'
+export type PageId = 'overview' | 'members' | 'topology' | 'routes' | 'upgrades' | 'settings'
 
 const ROUTES: Record<PageId, string> = {
   overview: '/',
   members: '/members',
   topology: '/topology',
   routes: '/routes',
+  upgrades: '/upgrades',
   settings: '/settings',
 }
 

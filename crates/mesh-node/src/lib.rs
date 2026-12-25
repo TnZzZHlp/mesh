@@ -15,5 +15,6 @@ mod state;
 mod tests;
 
 pub use platform::*;
+pub use runtime::upgrade::HandoverState;
 pub use runtime::{NodeConfig, NodeRuntimeHandle, PreparedTunnel, prepare_node_tunnel, start_node};
 pub use state::{JoinResult, NodeNetworkState, join_network, parse_control_addr};

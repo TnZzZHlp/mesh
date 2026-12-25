@@ -117,6 +117,27 @@ impl TxState {
         })
     }
 
+    fn handover_slot(
+        &self,
+        identity: &PathIdentity,
+        network_change: bool,
+        warm: bool,
+    ) -> Option<bool> {
+        let standby = warm
+            && self
+                .path_stats
+                .iter()
+                .any(|p| !p.standby && p.state != PathState::Down);
+        let duplicate = self.has_active_path(identity, network_change)
+            && (!standby
+                || self.path_stats.iter().any(|p| {
+                    p.standby
+                        && p.state != PathState::Down
+                        && p.identity.transport == identity.transport
+                        && p.identity.remote_addr.ip() == identity.remote_addr.ip()
+                }));
+        (!duplicate).then_some(standby)
+    }
     fn refresh_underlays(&mut self) {
         for i in 0..self.path_stats.len() {
             let path = &self.path_stats[i];
@@ -309,6 +330,8 @@ pub struct PeerSession {
     peer_node_id: NodeId,
     local_node_id: NodeId,
     local_boot_epoch: u64,
+    warming: AtomicBool,
+    reconnect: std::sync::OnceLock<mpsc::Sender<NodeId>>,
     network_uuid: [u8; 16],
     root_fingerprint: RootKeyFingerprint,
     probe_cadence: StdMutex<ProbeCadence>,
@@ -413,6 +436,8 @@ impl PeerSession {
         let session = Arc::new(Self {
             local_node_id,
             local_boot_epoch,
+            warming: AtomicBool::new(false),
+            reconnect: Default::default(),
             network_uuid,
             root_fingerprint,
             probe_cadence: StdMutex::new(ProbeCadence {
@@ -512,6 +537,53 @@ impl PeerSession {
         session
     }
 
+    pub fn new_with_handover(
+        local: NodeId,
+        epoch: u64,
+        peer: NodeId,
+        net: [u8; 16],
+        root: RootKeyFingerprint,
+        mtu: u16,
+        cfg: SchedulerConfig,
+        tx: mpsc::Sender<(NodeId, Bytes)>,
+        old_seq: Option<u64>,
+    ) -> Arc<Self> {
+        let s = Self::new(local, epoch, peer, net, root, mtu, cfg, tx);
+        if let Some(seq) = old_seq {
+            s.tx.lock().unwrap().next_packet_seq =
+                seq.checked_add(65536).expect("packet sequence exhausted")
+        }
+        s
+    }
+    pub fn export_handover_state(&self) -> (u64, u64) {
+        (
+            self.local_boot_epoch,
+            self.tx.lock().unwrap().next_packet_seq,
+        )
+    }
+    pub fn set_warming(&self, warming: bool) {
+        self.warming.store(warming, Ordering::Release)
+    }
+    pub fn advance_handover_seq(&self, old: u64) {
+        let mut st = self.tx.lock().unwrap();
+        st.next_packet_seq = st.next_packet_seq.max(old.saturating_add(65536));
+    }
+    pub fn reconnect_on_upgrade(&self, tx: mpsc::Sender<NodeId>) {
+        let _ = self.reconnect.set(tx);
+    }
+    pub async fn send_go_away(&self, reason: &str) {
+        let mut sends = tokio::task::JoinSet::new();
+        for path in &self.tx.lock().unwrap().path_senders {
+            let sender = path.sender.clone();
+            let msg = ControlMessage::GoAway {
+                reason: reason.into(),
+            };
+            sends.spawn(async move {
+                let _ = sender.send_control(&msg).await;
+            });
+        }
+        while sends.join_next().await.is_some() {}
+    }
     pub async fn peer_node_id(&self) -> NodeId {
         self.peer_node_id
     }
@@ -581,6 +653,7 @@ impl PeerSession {
             &remote_msg,
             ControlMessage::PeerHello(h) if h.capabilities & mesh_protocol::CAP_PEER_IDLE != 0
         );
+        let remote_warm = matches!(&remote_msg,ControlMessage::PeerHello(h) if h.capabilities&mesh_protocol::control::CAP_WARM_PATH!=0);
         self.validate_peer_hello(remote_msg, peer_id)?;
 
         let mut removed_ids = Vec::new();
@@ -591,11 +664,11 @@ impl PeerSession {
         let conn = Arc::new(conn);
         {
             let mut st = self.tx.lock().unwrap();
-            if st.has_active_path(&identity, network_change) {
+            let Some(standby) = st.handover_slot(&identity, network_change, remote_warm) else {
                 debug!(%peer_id, ?identity, "deduplicating simultaneous QUIC path");
                 conn.close("duplicate path");
                 return Ok(0);
-            }
+            };
             if generation.has_changed().unwrap_or(true) {
                 return Err(TransportError::Closed(
                     "paths reset during handshake".into(),
@@ -605,6 +678,7 @@ impl PeerSession {
             path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
             let now = Instant::now();
             let mut stats = PathStats::new(path_id, identity.clone(), max_payload, now);
+            stats.standby = standby;
             stats.record_probe_rtt(conn.rtt().max(Duration::from_micros(200)), now);
             stats.peer_idle = remote_idle;
             st.remove_down_matching(
@@ -691,6 +765,7 @@ impl PeerSession {
             &remote_msg,
             ControlMessage::PeerHello(h) if h.capabilities & mesh_protocol::CAP_PEER_IDLE != 0
         );
+        let remote_warm = matches!(&remote_msg,ControlMessage::PeerHello(h) if h.capabilities&mesh_protocol::control::CAP_WARM_PATH!=0);
         let (remote_mtu, remote_gso) = match &remote_msg {
             ControlMessage::PeerHello(h) => (
                 h.max_recv_payload,
@@ -727,10 +802,10 @@ impl PeerSession {
         let tcp_gso_rx;
         {
             let mut st = self.tx.lock().unwrap();
-            if st.has_active_path(&identity, network_change) {
+            let Some(standby) = st.handover_slot(&identity, network_change, remote_warm) else {
                 debug!(%peer_id, ?identity, "deduplicating simultaneous TCP path");
                 return Ok(0);
-            }
+            };
             if generation.has_changed().unwrap_or(true) {
                 return Err(TransportError::Closed(
                     "paths reset during handshake".into(),
@@ -751,6 +826,7 @@ impl PeerSession {
             let tcp_cap = usize::from(tx_mtu)
                 + mesh_protocol::MAX_FORWARD_V2_HEADER_LEN.saturating_sub(DATA_HEADER_LEN);
             let mut stats = PathStats::new(path_id, identity.clone(), tcp_cap, now);
+            stats.standby = standby;
             stats.tcp_gso = effective_gso;
             stats.peer_idle = remote_idle;
             stats.state = PathState::Healthy;
@@ -1238,6 +1314,15 @@ impl PeerSession {
             let mut st = self.tx.lock().unwrap();
             if let Some(idx) = st.path_stats.iter().position(|p| p.path_id == path_id) {
                 st.path_stats[idx].mark_down_at(now);
+                if !st
+                    .path_stats
+                    .iter()
+                    .any(|p| !p.standby && p.state != PathState::Down)
+                {
+                    for p in &mut st.path_stats {
+                        p.standby = false;
+                    }
+                }
                 st.path_senders[idx].lanes = None;
                 st.refresh_underlays();
                 if let PathSender::Quic(q) = &st.path_senders[idx].sender {
@@ -1403,10 +1488,14 @@ impl PeerSession {
 
     fn build_peer_hello_with_idle(&self, inner_mtu: u16, idle: bool) -> PeerHello {
         let mut capabilities = CAP_QUIC_DATAGRAM
+            | mesh_protocol::CAP_GRACEFUL_UPGRADE
             | CAP_TCP_FRAMED
             | CAP_PER_PACKET_SCHED
             | mesh_protocol::CAP_FORWARD_V2
             | mesh_protocol::CAP_MESH_PING;
+        if self.warming.load(Ordering::Acquire) {
+            capabilities |= mesh_protocol::control::CAP_WARM_PATH;
+        }
         if idle {
             capabilities |= mesh_protocol::CAP_PEER_IDLE;
         }
@@ -2278,6 +2367,14 @@ impl PeerSession {
             ControlMessage::GoAway { reason } => {
                 info!(path_id, %reason, "received GoAway on path");
                 self.mark_path_down(path_id).await;
+                if reason == "upgrading" {
+                    for p in &mut self.tx.lock().unwrap().path_stats {
+                        p.standby = false;
+                    }
+                    if let Some(tx) = self.reconnect.get() {
+                        let _ = tx.try_send(self.peer_node_id);
+                    }
+                }
             }
             _ => {}
         }
@@ -2324,6 +2421,38 @@ pub fn default_scheduler_config() -> SchedulerConfig {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn upgrade_go_away_requests_redial() {
+    let peer = test_peer();
+    let (tx, mut rx) = mpsc::channel(1);
+    peer.reconnect_on_upgrade(tx);
+    peer.handle_control_msg(
+        42,
+        ControlMessage::GoAway {
+            reason: "upgrading".into(),
+        },
+    )
+    .await;
+    assert_eq!(rx.try_recv().unwrap(), NodeId([2; 32]))
+}
+#[tokio::test]
+async fn warm_session_preserves_epoch_and_reserves_sequences() {
+    let (epoch, seq) = test_peer().export_handover_state();
+    let next = PeerSession::new_with_handover(
+        NodeId([1; 32]),
+        epoch,
+        NodeId([2; 32]),
+        [0; 16],
+        RootKeyFingerprint([1; 32]),
+        1280,
+        default_scheduler_config(),
+        mpsc::channel(1).0,
+        Some(seq),
+    );
+    assert_eq!(next.export_handover_state(), (epoch, seq + 65536));
+    assert_eq!(next.build_peer_hello(1280).boot_epoch, epoch)
+}
 #[cfg(test)]
 fn test_peer() -> Arc<PeerSession> {
     PeerSession::new(
