@@ -41,6 +41,7 @@ internal class SystemMonitor(
     private var ssidInitialized = false
     private var powerInitialized = false
     private val refresh = Runnable { enqueue { if (listening) updateNetwork() } }
+    private val forcedSsidRecheck = Runnable { enqueue { if (listening) updateNetwork(forceFreshSsid = true) } }
 
     private fun transportMask(caps: NetworkCapabilities): Int {
         var mask = 0
@@ -57,17 +58,13 @@ internal class SystemMonitor(
         handler.postDelayed(refresh, 350L)
     }
 
-    private fun updateNetwork() {
+    private fun updateNetwork(forceFreshSsid: Boolean = false) {
         val network = connectivity.activeNetwork
         defaultNetwork = network
         val caps = network?.let(connectivity::getNetworkCapabilities)
-        defaultIsWifi = when {
-            caps == null -> false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> true
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ->
-                wifiSsids.isNotEmpty() || readCurrentWifiSsid(context) != null
-            else -> false
-        }
+        // Only treat default network as Wi-Fi when the active network itself carries TRANSPORT_WIFI
+        // (including WIFI|VPN). Never fall back to unrelated cached Wi-Fi networks.
+        defaultIsWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         val properties = network?.let(connectivity::getLinkProperties)
         val ips = linkIps(properties?.linkAddresses.orEmpty().map { it.address }).distinct().sorted()
         val current = network to ips
@@ -76,16 +73,24 @@ internal class SystemMonitor(
             if (lastNetwork != null) handle.notifyNetworkChange()
             lastNetwork = current
         }
-        evaluateSsid()
+        evaluateSsid(forceFreshSsid)
     }
 
-    private fun evaluateSsid() {
+    fun recheckNetwork() {
+        if (!listening) return
+        handler.removeCallbacks(refresh)
+        updateNetwork(forceFreshSsid = true)
+    }
+
+    private fun evaluateSsid(forceFreshSsid: Boolean = false) {
         val effective = if (!defaultIsWifi) {
             null
+        } else if (forceFreshSsid) {
+            val fresh = readCurrentWifiSsid(context)
+            defaultNetwork?.let { wifiSsids[it] = fresh }
+            fresh
         } else {
-            wifiSsids[defaultNetwork]
-                ?: wifiSsids.values.firstOrNull { it != null }
-                ?: readCurrentWifiSsid(context)
+            wifiSsids[defaultNetwork] ?: readCurrentWifiSsid(context)
         }
         if (!ssidInitialized || effective != lastReportedSsid) {
             ssidInitialized = true
@@ -130,18 +135,43 @@ internal class SystemMonitor(
         }
     }
 
+    private fun scheduleForcedSsidRecheck() {
+        if (!listening) return
+        handler.removeCallbacks(forcedSsidRecheck)
+        handler.postDelayed(forcedSsidRecheck, 350L)
+    }
+
     private fun handleWifiSsid(network: Network, callbackSsid: String?) {
         if (!wifiListening) return
-        val resolved = callbackSsid ?: readCurrentWifiSsid(context)
-        if (wifiSsids.containsKey(network) && wifiSsids[network] == resolved) return
+        // Never pollute a non-default Network entry with the global default network's SSID.
+        val resolved = callbackSsid ?: if (network == defaultNetwork) readCurrentWifiSsid(context) else null
+        if (wifiSsids.containsKey(network) && wifiSsids[network] == resolved) {
+            // On WIFI|VPN, repeated null callbacks on the underlying Wi-Fi Network must still
+            // trigger a debounced fresh SSID recheck rather than being dropped by cache equality.
+            if (network != defaultNetwork && defaultIsWifi && callbackSsid == null) {
+                scheduleForcedSsidRecheck()
+            }
+            return
+        }
         wifiSsids[network] = resolved
-        evaluateSsid()
+        if (network == defaultNetwork) {
+            evaluateSsid()
+        } else if (defaultIsWifi) {
+            // When the active network is WIFI|VPN, the underlying Wi-Fi Network differs from
+            // defaultNetwork; trigger a debounced fresh SSID recheck without polluting caches.
+            scheduleForcedSsidRecheck()
+        }
     }
 
     private fun handleWifiLost(network: Network) {
         if (!wifiListening) return
         wifiSsids.remove(network)
-        evaluateSsid()
+        if (listening) {
+            handler.removeCallbacks(refresh)
+            updateNetwork()
+        } else {
+            evaluateSsid()
+        }
     }
 
     private fun onWifiCapsCallback(network: Network, caps: NetworkCapabilities) {
@@ -203,6 +233,7 @@ internal class SystemMonitor(
 
     override fun close() {
         handler.removeCallbacks(refresh)
+        handler.removeCallbacks(forcedSsidRecheck)
         try {
             if (listening) connectivity.unregisterNetworkCallback(callback)
         } finally {

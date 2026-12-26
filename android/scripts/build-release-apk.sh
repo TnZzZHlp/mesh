@@ -273,8 +273,9 @@ if [[ "$ARM64_ONLY" == "true" ]]; then
 else
   expected_abis=(arm64-v8a armeabi-v7a x86_64)
 fi
+apk_entries="$(unzip -Z1 "$APK_PATH")"
 for abi in "${expected_abis[@]}"; do
-  if ! unzip -Z1 "$APK_PATH" | grep -Fxq "lib/$abi/libmesh_android_ffi.so"; then
+  if ! grep -Fxq "lib/$abi/libmesh_android_ffi.so" <<< "$apk_entries"; then
     echo "ERROR: missing lib/$abi/libmesh_android_ffi.so inside $APK_PATH" >&2
     exit 1
   fi

@@ -9,6 +9,10 @@ import java.util.concurrent.atomic.AtomicLong
 
 enum class TunnelStatus { STOPPED, STARTING, RUNNING, STOPPING, ERROR }
 
+data class AvailableUpdateInfo(val version: String, val notes: String?)
+
+data class TrafficSample(val elapsedMs: Long, val txBytes: Long, val rxBytes: Long)
+
 data class TunnelState(
     val status: TunnelStatus = TunnelStatus.STOPPED,
     val profile: Profile? = null,
@@ -19,11 +23,37 @@ data class TunnelState(
     val pausedSsid: String? = null,
     val overrideSsid: String? = null,
     val needsReconnect: Boolean = false,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val connectedSinceElapsedMs: Long? = null,
+    val sampledAtElapsedMs: Long = 0L,
+    private val previousSample: TrafficSample? = null,
+    val droppedBypassCount: Int = 0,
+    val availableUpdate: AvailableUpdateInfo? = null,
+    val checkingUpdate: Boolean = false,
+    val updateChecked: Boolean = false,
+    val updateCheckError: String? = null
 ) {
     val snapshot = diagnostics?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
     val members = snapshot?.members().orEmpty()
     val reachability = "${members.count { it.online }}/${members.size} 节点可达"
+    val exitNodeId = snapshot?.optStringOrNull("configured_exit_node") ?: profile?.exitNodeId
+    val exitStatus = snapshot?.optStringOrNull("exit_status")
+    val exitNodeActive = !exitNodeId.isNullOrBlank()
+    val exitFailed = exitNodeActive && when (exitStatus) {
+        "policy_expired", "not_member", "unreachable" -> true
+        else -> false
+    }
+    val txBytes = members.sumOf { it.txBytes }
+    val rxBytes = members.sumOf { it.rxBytes }
+    val trafficSample = TrafficSample(sampledAtElapsedMs, txBytes, rxBytes)
+    val txBytesPerSec = rate(txBytes, previousSample?.txBytes)
+    val rxBytesPerSec = rate(rxBytes, previousSample?.rxBytes)
+
+    private fun rate(bytes: Long, previous: Long?): Long {
+        val elapsed = sampledAtElapsedMs - (previousSample?.elapsedMs ?: return 0L)
+        if (previous == null || elapsed <= 0L) return 0L
+        return ((bytes - previous).coerceAtLeast(0L) * 1000.0 / elapsed).toLong()
+    }
 }
 
 data class TileSyncKey(
@@ -31,7 +61,9 @@ data class TileSyncKey(
     val profileId: String?,
     val profileName: String?,
     val vpnPaused: Boolean,
-    val pausedSsid: String?
+    val pausedSsid: String?,
+    val exitNodeActive: Boolean,
+    val exitStatus: String?
 )
 
 fun TunnelState.tileSyncKey() = TileSyncKey(
@@ -39,7 +71,9 @@ fun TunnelState.tileSyncKey() = TileSyncKey(
     profileId = profile?.id,
     profileName = profile?.name,
     vpnPaused = vpnPaused,
-    pausedSsid = pausedSsid
+    pausedSsid = pausedSsid,
+    exitNodeActive = exitNodeActive,
+    exitStatus = exitStatus
 )
 
 data class ApplyResult(val id: Long, val profileId: String, val error: String? = null)

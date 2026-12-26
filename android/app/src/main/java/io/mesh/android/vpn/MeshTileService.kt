@@ -116,7 +116,12 @@ class MeshTileService : TileService() {
                 Tile.STATE_ACTIVE
             }
             state.status == TunnelStatus.RUNNING -> {
-                subtitle = activeProfile?.name ?: "已连接"
+                val name = activeProfile?.name ?: "已连接"
+                subtitle = when {
+                    state.exitFailed -> "出口异常"
+                    state.exitNodeActive -> "$name · 出口"
+                    else -> name
+                }
                 Tile.STATE_ACTIVE
             }
             else -> {

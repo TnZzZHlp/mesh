@@ -1,5 +1,6 @@
 package io.mesh.android.ui
 
+import android.util.LruCache
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -17,6 +18,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.core.graphics.drawable.toBitmap
+import io.mesh.android.storage.SplitTunnelMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -25,7 +27,7 @@ fun AppPicker(vm: MeshViewModel) {
     val profile = vm.draft ?: return
     val selected = profile.splitTunnelPackages
     var query by rememberSaveable { mutableStateOf("") }
-    var hideSystem by rememberSaveable { mutableStateOf(false) }
+    var hideSystem by rememberSaveable { mutableStateOf(true) }
     val available = remember(vm.apps) { vm.apps.associateBy { it.pkg } }
     val groups = remember(available, selected, query, hideSystem) {
         val missing = (selected - available.keys).map { InstalledApp("不可用", it) }
@@ -34,6 +36,13 @@ fun AppPicker(vm: MeshViewModel) {
         picked to if (hideSystem) others.filterNot { it.system } else others
     }
     Column {
+        Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.secondaryContainer) {
+            Text(when (profile.splitTunnelMode) {
+                SplitTunnelMode.EXCLUDE -> "黑名单：勾选的应用将绕过 Mesh"
+                SplitTunnelMode.INCLUDE -> "白名单：仅勾选的应用走 Mesh，至少选 1 个"
+            }, Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+        }
         OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(16.dp),
             shape = MaterialTheme.shapes.small, singleLine = true, placeholder = { Text("搜索应用名或包名") },
             leadingIcon = { Icon(Icons.Default.Search, null) },
@@ -70,12 +79,16 @@ fun AppPicker(vm: MeshViewModel) {
     }
 }
 
+private val appIcons = LruCache<String, ImageBitmap>(120)
+
 @Composable
 private fun AppIcon(pkg: String) {
     val pm = LocalContext.current.packageManager
-    val image by produceState<ImageBitmap?>(null, pkg) {
-        value = withContext(Dispatchers.IO) {
-            runCatching { pm.getApplicationIcon(pkg).toBitmap(112, 112).asImageBitmap() }.getOrNull()
+    val cached = remember(pkg) { appIcons.get(pkg) }
+    val image by produceState(cached, pkg) {
+        value = cached ?: withContext(Dispatchers.IO) {
+            runCatching { pm.getApplicationIcon(pkg).toBitmap(112, 112).asImageBitmap() }
+                .getOrNull()?.also { appIcons.put(pkg, it) }
         }
     }
     val size = Modifier.size(40.dp)

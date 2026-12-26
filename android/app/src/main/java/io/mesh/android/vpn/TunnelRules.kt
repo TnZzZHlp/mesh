@@ -34,23 +34,56 @@ fun routes(overlays: List<String>, subnets: List<String>, dns: String?, exitNode
     }
 }
 
-data class VpnRoutePlan(val addRoutes: Set<Route>, val excludeRoutes: Set<Route>)
+data class BypassInputs(
+    val bypassPrivate: Boolean = false,
+    val pinnedManualCidrs: List<String> = emptyList(),
+    val optionalSourceCidrs: List<String> = emptyList()
+)
+
+data class VpnRoutePlan(
+    val addRoutes: Set<Route>,
+    val excludeRoutes: Set<Route>,
+    val effectiveBypassCidrs: List<String> = emptyList(),
+    val droppedBypassCount: Int = 0
+)
 
 fun buildRoutePlan(
-    overlays: List<String>, subnets: List<String>, dns: String?, exitActive: Boolean,
-    bypass: List<String>, supportsExcludeRoute: Boolean = android.os.Build.VERSION.SDK_INT >= 33
+    overlays: List<String>,
+    subnets: List<String>,
+    dns: String?,
+    exitActive: Boolean,
+    bypass: BypassInputs = BypassInputs(),
+    supportsExcludeRoute: Boolean = android.os.Build.VERSION.SDK_INT >= 33
 ): VpnRoutePlan {
-    if (!exitActive) return VpnRoutePlan(routes(overlays, subnets, dns), emptySet())
+    if (!exitActive) {
+        val plan = VpnRoutePlan(routes(overlays, subnets, dns), emptySet())
+        plan.validateForAndroid()
+        return plan
+    }
     val plan = uniffi.mesh_android_ffi.computeAndroidExitRoutes(
-        overlays, subnets, dnsServers("", false, true), false, bypass, supportsExcludeRoute
+        overlays,
+        subnets,
+        dnsServers("", false, true),
+        bypass.bypassPrivate,
+        bypass.pinnedManualCidrs,
+        bypass.optionalSourceCidrs,
+        supportsExcludeRoute
     )
     fun parse(values: List<String>) = values.mapTo(linkedSetOf()) {
         Route(it.substringBefore('/'), it.substringAfter('/').toInt())
     }
-    return VpnRoutePlan(parse(plan.addRoutes), parse(plan.excludeRoutes))
+    val built = VpnRoutePlan(
+        addRoutes = parse(plan.addRoutes),
+        excludeRoutes = parse(plan.excludeRoutes),
+        effectiveBypassCidrs = plan.effectiveBypassCidrs,
+        droppedBypassCount = plan.droppedBypassCount.toInt()
+    )
+    built.validateForAndroid()
+    return built
 }
 
-fun needsTunRebuild(old: VpnRoutePlan, next: VpnRoutePlan) = old != next
+fun needsTunRebuild(old: VpnRoutePlan, next: VpnRoutePlan) =
+    old.addRoutes != next.addRoutes || old.excludeRoutes != next.excludeRoutes
 
 fun dnsServers(dnsIp: String, dnsEnabled: Boolean, exitNode: Boolean): List<String> = when {
     dnsEnabled -> listOf(dnsIp)
@@ -81,6 +114,14 @@ fun reconcileRetryDelayMs(attempt: Int): Long = when {
     attempt == 2 -> 15_000L
     attempt == 3 -> 30_000L
     else -> 60_000L
+}
+
+fun resumeRetryDelayMs(attempt: Int): Long = when {
+    attempt <= 1 -> 1_000L
+    attempt == 2 -> 3_000L
+    attempt == 3 -> 5_000L
+    attempt == 4 -> 15_000L
+    else -> 30_000L
 }
 
 internal class WifiCallbackDedup<K> {

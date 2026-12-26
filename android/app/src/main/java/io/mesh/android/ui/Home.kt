@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
+import android.os.SystemClock
+import kotlinx.coroutines.delay
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.animation.animateColorAsState
@@ -13,12 +15,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.mesh.android.ui.theme.*
 import io.mesh.android.vpn.*
@@ -43,8 +47,8 @@ private fun Connect(
     val notifications = rememberLauncherForActivityResult(RequestPermission()) { prepare() }
     val running = state.status == TunnelStatus.RUNNING
 
-    LaunchedEffect(autoConnectTrigger, running, state.changing, vm.busy) {
-        if (autoConnectTrigger > 0 && !running && !state.changing && !vm.busy) {
+    LaunchedEffect(autoConnectTrigger, running, state.changing, vm.working) {
+        if (autoConnectTrigger > 0 && !running && !state.changing && !vm.working) {
             onAutoConnectHandled()
             if (Build.VERSION.SDK_INT >= 33 &&
                 context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -59,7 +63,7 @@ private fun Connect(
     if (running && state.vpnPaused) {
         OutlinedButton(
             onClick = { vm.resumeVpnOnce() },
-            enabled = !vm.busy,
+            enabled = !vm.working,
             modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
         ) {
             Icon(Icons.Default.VpnKey, null)
@@ -68,20 +72,27 @@ private fun Connect(
         }
     }
 
+    val modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+    if (running) {
+        FilledTonalButton({ vm.disconnect() }, modifier, enabled = !vm.working) {
+            Icon(Icons.Default.PowerSettingsNew, null)
+            Spacer(Modifier.width(8.dp))
+            Text("断开")
+        }
+        return
+    }
     Button(onClick = {
-        if (running) vm.disconnect()
-        else if (Build.VERSION.SDK_INT >= 33 &&
+        if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else prepare()
-    }, enabled = !state.changing && !vm.busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+    }, enabled = !state.changing && !vm.working, modifier = modifier) {
         if (state.changing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
         else Icon(Icons.Default.PowerSettingsNew, null)
         Spacer(Modifier.width(8.dp))
         Text(when (state.status) {
             TunnelStatus.STARTING -> "正在连接…"
             TunnelStatus.STOPPING -> "正在断开…"
-            TunnelStatus.RUNNING -> "断开"
             else -> "连接"
         })
     }
@@ -90,6 +101,7 @@ private fun Connect(
 val TunnelState.changing get() = status == TunnelStatus.STARTING || status == TunnelStatus.STOPPING
 fun TunnelState.running(id: String) = status == TunnelStatus.RUNNING && profile?.id == id
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Home(
     vm: MeshViewModel,
@@ -127,14 +139,25 @@ fun Home(
     }
     val color by animateColorAsState(background, label = "连接状态")
     PageColumn {
+        state.availableUpdate?.takeUnless { vm.updateBannerDismissed }?.let { update ->
+            Section(color = colors.primaryContainer, ink = colors.onPrimaryContainer) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("发现新版本 ${update.version}", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    IconButton({ vm.dismissUpdateBanner() }) { Icon(Icons.Default.Close, "关闭更新提示") }
+                }
+                update.notes?.takeIf { it.isNotBlank() }?.let { Text(it, maxLines = 4) }
+            }
+        }
         if (data?.optStringOrNull("policy_expired") == "true") {
             Section(color = colors.errorContainer, ink = colors.onErrorContainer) {
                 Text("策略已过期，流量可能受限", style = MaterialTheme.typography.titleMedium)
             }
         }
         Section(color = color, ink = ink) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Tag(label, ink.copy(alpha = .1f), ink)
+                if (connected) state.connectedSinceElapsedMs?.let { ConnectionDuration(it) }
                 if (connected) Tag(
                     if (state.idle) "节能" else "活跃",
                     if (paused) ink.copy(alpha = .15f) else status.connected,
@@ -155,6 +178,18 @@ fun Home(
             }
             if (connected) {
                 Text(state.reachability)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("实时速率", style = MaterialTheme.typography.labelMedium)
+                        Text("↑ ${formatRate(state.txBytesPerSec)}", style = Numeric)
+                        Text("↓ ${formatRate(state.rxBytesPerSec)}", style = Numeric)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text("累计流量", style = MaterialTheme.typography.labelMedium)
+                        Text("↑ ${formatBytes(state.txBytes)}", style = Numeric)
+                        Text("↓ ${formatBytes(state.rxBytes)}", style = Numeric)
+                    }
+                }
                 val rules = buildList {
                     if (!paused && state.profile?.dnsEnabled == true) add("本地 DNS")
                     if (!paused && !state.profile?.splitTunnelPackages.isNullOrEmpty()) add("分应用分流")
@@ -169,13 +204,13 @@ fun Home(
         }
         if (connected && state.needsReconnect) {
             Section("配置已保存，重连后生效") {
-                FilledTonalButton({ vm.connect() }, enabled = !vm.busy && !state.changing) { Text("立即重连") }
+                FilledTonalButton({ vm.connect() }, enabled = !vm.working && !state.changing) { Text("立即重连") }
             }
         }
         if (connected && state.overrideSsid != null) {
             Section("已临时开启 VPN · ${state.overrideSsid}") {
                 Text("正在临时覆盖受信任 Wi-Fi，离开后自动恢复暂停规则。")
-                OutlinedButton({ vm.repauseTrusted() }, enabled = !vm.busy && !state.changing) { Text("恢复暂停") }
+                OutlinedButton({ vm.repauseTrusted() }, enabled = !vm.working && !state.changing) { Text("恢复暂停") }
             }
         }
         if (vm.trustedSsids.isNotEmpty() && !readiness.canReadInBackground) {
@@ -200,6 +235,21 @@ fun Home(
             Routes(state.subnets.takeIf { connected }.orEmpty())
         }
     }
+}
+
+@Composable
+private fun ConnectionDuration(since: Long) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    fun elapsedMs() = (SystemClock.elapsedRealtime() - since).coerceAtLeast(0L)
+    val elapsed by produceState(elapsedMs(), since, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = elapsedMs()
+                delay(1000L - value % 1000L)
+            }
+        }
+    }
+    Text(formatDuration(elapsed), style = Numeric)
 }
 
 @Composable

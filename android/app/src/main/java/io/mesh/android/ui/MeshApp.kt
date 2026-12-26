@@ -23,7 +23,6 @@ private val tabs = listOf(
     Triple(Page.SETTINGS, "设置", Icons.Default.Settings)
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
     val state by vm.tunnel.collectAsState()
@@ -41,7 +40,7 @@ fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
     var discardTo by remember { mutableStateOf<Page?>(null) }
 
     fun navigate(target: Page, discard: Boolean = false) {
-        if (vm.busy || target == page) return
+        if (vm.blockingBusy || target == page) return
         val leavingSettings = (page == Page.SETTINGS || page == Page.APP_PICKER) &&
             target != Page.SETTINGS && target != Page.APP_PICKER
         if (!discard && leavingSettings && vm.dirty) {
@@ -53,8 +52,8 @@ fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
         else vm.page = target
     }
 
-    LaunchedEffect(vm.joinUri, vm.busy) {
-        if (vm.joinUri != null && !vm.busy) {
+    LaunchedEffect(vm.joinUri, vm.working) {
+        if (vm.joinUri != null && !vm.working) {
             pendingAutoConnect = 0
             networks = false
             vm.manifest = null
@@ -63,7 +62,7 @@ fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
     }
 
     val back = { navigate(if (page == Page.APP_PICKER) Page.SETTINGS else Page.HOME) }
-    BackHandler(page != Page.HOME || vm.busy, back)
+    BackHandler(page != Page.HOME || vm.blockingBusy, back)
     LaunchedEffect(vm.message) {
         val message = vm.message ?: return@LaunchedEffect
         snackbar.currentSnackbarData?.dismiss()
@@ -74,36 +73,10 @@ fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
         modifier = Modifier.imePadding(),
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    if (!primary) IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
-                },
-                title = {
-                    if (page == Page.HOME) {
-                        Row(Modifier.clickable(enabled = !state.changing) { networks = true },
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Text(vm.active?.name ?: "Mesh", Modifier.weight(1f, false), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Icon(Icons.Default.ArrowDropDown, "切换网络")
-                        }
-                    } else Text(when (page) {
-                        Page.JOIN -> "加入网络"
-                        Page.RECEIPT -> "入网回执"
-                        Page.SETTINGS -> "网络设置"
-                        Page.APP_PICKER -> "选择应用"
-                        else -> "节点与路径"
-                    })
-                },
-                actions = {
-                    when (page) {
-                        Page.SETTINGS -> TextButton({
-                            if (vm.dnsInput.isNotBlank()) vm.message = "请先添加或清空 DNS 输入"
-                            else vm.draft?.let { vm.save(it, vm.excluded) }
-                        }, enabled = vm.dirty && !vm.busy && !state.changing) { Text("保存") }
-                        Page.APP_PICKER -> Text("已选 ${vm.draft?.splitTunnelPackages?.size ?: 0}", Modifier.padding(end = 16.dp))
-                        else -> Unit
-                    }
-                }
-            )
+            Box(contentAlignment = Alignment.BottomCenter) {
+                MeshTopBar(vm, page, primary, back, state.changing) { networks = true }
+                if (vm.working && !vm.blockingBusy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+            }
         },
         bottomBar = {
             if (primary) NavigationBar {
@@ -132,7 +105,7 @@ fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
             }
         }
     }
-    if (networks) ProfileSheet(vm, !state.changing && !vm.busy) { networks = false }
+    if (networks) ProfileSheet(vm, !state.changing && !vm.working) { networks = false }
     discardTo?.let { target ->
         val cancel = {
             if (target == Page.JOIN) vm.joinUri = null
@@ -145,9 +118,43 @@ fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
     Feedback(vm)
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MeshTopBar(
+    vm: MeshViewModel, page: Page, primary: Boolean, back: () -> Unit, changing: Boolean, networks: () -> Unit
+) {
+    val enabled = !changing && !vm.working
+    TopAppBar(
+        navigationIcon = {
+            if (!primary) IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+        },
+        title = {
+            if (page == Page.HOME) {
+                Row(Modifier.clickable(enabled = enabled, onClick = networks), verticalAlignment = Alignment.CenterVertically) {
+                    Text(vm.active?.name ?: "Mesh", Modifier.weight(1f, false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Default.ArrowDropDown, "切换网络")
+                }
+            } else Text(when (page) {
+                Page.JOIN -> "加入网络"
+                Page.RECEIPT -> "入网回执"
+                Page.SETTINGS -> "网络设置"
+                Page.APP_PICKER -> "选择应用"
+                else -> "节点与路径"
+            })
+        },
+        actions = {
+            when (page) {
+                Page.SETTINGS -> TextButton(vm::save, enabled = vm.dirty && enabled) { Text("保存") }
+                Page.APP_PICKER -> Text("已选 ${vm.draft?.splitTunnelPackages?.size ?: 0}", Modifier.padding(end = 16.dp))
+                else -> Unit
+            }
+        }
+    )
+}
+
 @Composable
 private fun Feedback(vm: MeshViewModel) {
-    if (vm.busy) AlertDialog(onDismissRequest = {}, confirmButton = {},
+    if (vm.blockingBusy) AlertDialog(onDismissRequest = {}, confirmButton = {},
         icon = { CircularProgressIndicator() }, title = { Text("处理中…") })
     vm.error?.let { message ->
         AlertDialog(onDismissRequest = { vm.error = null },

@@ -13,8 +13,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.ImeAction
 import android.Manifest
 import android.os.Build
+import android.content.ClipboardManager
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.*
@@ -33,8 +34,14 @@ fun Onboarding(vm: MeshViewModel) {
         input = value
         if (name.isBlank() && value.trim().startsWith("mesh://join?")) name = "Mesh 网络"
     }
-    LaunchedEffect(vm.joinUri, vm.busy) {
-        if (vm.busy) return@LaunchedEffect
+    fun applyInvite(invite: Invite) {
+        if (name.isBlank()) name = "Mesh 网络"
+        input = invite.id
+        address = invite.bootstrap.orEmpty()
+        if (invite.bootstrap != null) vm.manifest = null
+    }
+    LaunchedEffect(vm.joinUri, vm.working) {
+        if (vm.working) return@LaunchedEffect
         vm.joinUri?.let {
             scanning = false
             address = ""
@@ -63,13 +70,29 @@ fun Onboarding(vm: MeshViewModel) {
             runCatching { document.launch(arrayOf("*/*")) }.onFailure { vm.error = "系统文件选择器不可用" }
         }, Modifier.weight(1f)) { Text("导入离线清单") }
     }
+    OutlinedButton({
+        val invite = runCatching {
+            val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+            val item = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+            parseInvite((item?.text ?: item?.uri)?.toString().orEmpty())
+        }.getOrNull()
+        if (invite == null) vm.message = "剪贴板中没有有效的入网链接或 NetworkId"
+        else {
+            applyInvite(invite)
+            vm.message = "已粘贴入网信息"
+        }
+    }, Modifier.fillMaxWidth(), enabled = !vm.working) {
+        Icon(Icons.Default.ContentPaste, null)
+        Spacer(Modifier.width(8.dp))
+        Text("从剪贴板粘贴")
+    }
     if (denied) {
         val warning = LocalMeshStatusColors.current
         Section(color = warning.warningContainer, ink = warning.onWarningContainer) {
             Text("未授权相机，可手动输入或导入清单。")
             TextButton({
                 runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.parse("package:${context.packageName}"))) }.onFailure { vm.error = "请手动打开应用权限设置" }
+                    "package:${context.packageName}".toUri())) }.onFailure { vm.error = "请手动打开应用权限设置" }
             }) { Text("应用权限设置", color = warning.warning) }
         }
     }
@@ -79,12 +102,8 @@ fun Onboarding(vm: MeshViewModel) {
         result = { raw ->
             scanning = false
             runCatching { parseInvite(raw) }
-                .onSuccess {
-                    if (name.isBlank()) name = "Mesh 网络"
-                    input = it.id
-                    address = it.bootstrap.orEmpty()
-                    vm.manifest = null
-                }.onFailure { vm.error = "无效的入网二维码：${it.message}" }
+                .onSuccess { vm.manifest = null; applyInvite(it) }
+                .onFailure { vm.error = "无效的入网二维码：${it.message}" }
         }
     )
     if (vm.manifest != null) {
@@ -105,7 +124,7 @@ fun Onboarding(vm: MeshViewModel) {
         if (input.isNotBlank() && validation != null) Text(validation.message ?: "入网信息无效", color = MaterialTheme.colorScheme.error)
     }
     Button({ vm.join(name, nickname, input, bootstrap) },
-        Modifier.fillMaxWidth(), enabled = !vm.busy && name.isNotBlank() && validation == null) { Text("提交入网申请") }
+        Modifier.fillMaxWidth(), enabled = !vm.working && name.isNotBlank() && validation == null) { Text("提交入网申请") }
 }
 
 @Composable

@@ -6,6 +6,19 @@ import org.junit.Test
 import java.net.InetAddress
 
 class TunnelRulesTest {
+    @Test fun updateStatusDistinguishesUncheckedFromSuccessfulCheckWithoutUpdate() {
+        val initial = TunnelState(status = TunnelStatus.RUNNING)
+        assertFalse(initial.updateChecked)
+        assertFalse(initial.checkingUpdate)
+        assertNull(initial.updateCheckError)
+        assertNull(initial.availableUpdate)
+
+        val checked = initial.copy(updateChecked = true)
+        val refreshed = checked.copy(sampledAtElapsedMs = 1000L)
+        assertTrue(refreshed.updateChecked)
+        assertNull(refreshed.availableUpdate)
+    }
+
     @Test fun exclusionAlwaysBypassesMesh() {
         assertEquals(AppRules.Disallowed(setOf("mesh", "app")),
             appRules(SplitTunnelMode.EXCLUDE, setOf("app"), "mesh"))
@@ -71,6 +84,8 @@ class TunnelRulesTest {
     @Test fun reconcileRetryBacksOffAndCaps() {
         assertEquals(listOf(5_000L, 5_000L, 15_000L, 30_000L, 60_000L, 60_000L),
             listOf(0, 1, 2, 3, 4, 9).map(::reconcileRetryDelayMs))
+        assertEquals(listOf(1_000L, 1_000L, 3_000L, 5_000L, 15_000L, 30_000L, 30_000L),
+            listOf(0, 1, 2, 3, 4, 5, 9).map(::resumeRetryDelayMs))
     }
 
     @Test fun wifiDedupNeverDropsAReturnToPreviousSsid() {
@@ -91,6 +106,33 @@ class TunnelRulesTest {
         val updatedDiag = base.copy(diagnostics = """{"local_ip":"10.0.0.1","rtt":12}""")
         assertEquals(base.tileSyncKey(), updatedDiag.tileSyncKey())
         assertNotEquals(base.tileSyncKey(), base.copy(vpnPaused = true, pausedSsid = "Home").tileSyncKey())
+    }
+
+    @Test fun tileSyncKeyTracksConfiguredAndUnreachableExits() {
+        val base = TunnelState(status = TunnelStatus.RUNNING)
+        val configured = base.copy(diagnostics = """{"configured_exit_node":"peer"}""")
+        val active = configured.copy(diagnostics = """{"configured_exit_node":"peer","exit_status":"active"}""")
+        val failed = active.copy(diagnostics = """{"configured_exit_node":"peer","exit_status":"unreachable"}""")
+        assertNotEquals(base.tileSyncKey(), configured.tileSyncKey())
+        assertNotEquals(active.tileSyncKey(), failed.tileSyncKey())
+        assertFalse(active.exitFailed)
+        assertTrue(failed.exitFailed)
+    }
+
+    @Test fun trafficRatesUseElapsedTimeAndClampCounterResets() {
+        val state = TunnelState(
+            diagnostics = """{"peers":[
+                {"node_id":"a","paths":[{"state":"Healthy","tx_bytes":200,"rx_bytes":40}]},
+                {"node_id":"b","paths":[{"state":"Healthy","tx_bytes":100,"rx_bytes":50}]}
+            ]}""",
+            sampledAtElapsedMs = 1500L, previousSample = TrafficSample(1000L, 100L, 110L)
+        )
+        assertEquals(300L, state.txBytes)
+        assertEquals(90L, state.rxBytes)
+        assertEquals(400L, state.txBytesPerSec)
+        assertEquals(0L, state.rxBytesPerSec)
+        assertEquals(0L, state.copy(sampledAtElapsedMs = 1000L).txBytesPerSec)
+        assertEquals(0L, state.copy(previousSample = null).txBytesPerSec)
     }
 
     @Test fun linkAddressesKeepRoutableV4AndV6() {

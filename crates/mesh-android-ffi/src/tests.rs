@@ -14,36 +14,39 @@ use std::{
 #[test]
 fn bypass_plans() {
     assert!(normalize_bypass_cidrs(vec!["::1".into()]).is_err());
-    let plan = |modern, raw| {
+    let plan = |modern, pinned, optional| {
         compute_android_exit_routes(
             vec!["10.203.0.0/24".into(), "10.204.0.0/24".into()],
             vec!["192.168.2.0/24".into()],
             vec!["8.8.8.8".into()],
             true,
-            raw,
+            pinned,
+            optional,
             modern,
         )
     };
     for modern in [true, false] {
-        let p = plan(modern, vec!["8.0.0.0/8".into()]).unwrap();
-        let nets = if modern {
-            p.exclude_routes
-        } else {
-            p.add_routes
-        };
-        let s =
-            mesh_tun::Ipv4RangeSet::new(&mesh_tun::parse_bypass_text(&nets.join(",")).ipv4_nets);
+        let p = plan(modern, vec!["8.0.0.0/8".into()], vec![]).unwrap();
+        let eff = mesh_tun::Ipv4RangeSet::new(
+            &mesh_tun::parse_bypass_text(&p.effective_bypass_cidrs.join(",")).ipv4_nets,
+        );
         for ip in [
             [8, 8, 8, 8],
             [10, 203, 0, 2],
             [10, 204, 0, 2],
             [192, 168, 2, 1],
         ] {
-            assert_ne!(s.contains(ip.into()), modern)
+            assert!(!eff.contains(ip.into()));
         }
-        assert_eq!(s.contains([10, 1, 2, 3].into()), modern);
+        assert!(eff.contains([10, 1, 2, 3].into()));
         // Loopback 127.0.0.0/8 must never be passed to Android VpnService.Builder (addRoute or excludeRoute)
-        assert!(!s.contains([127, 0, 0, 1].into()));
+        assert!(!eff.contains([127, 0, 0, 1].into()));
+        assert!(
+            p.add_routes
+                .iter()
+                .chain(p.exclude_routes.iter())
+                .all(|r| !r.starts_with("127."))
+        );
     }
     // Even with bypass_private=false and adjacent 126.0.0.0/8 bypassed, legacy complement must not emit 127.0.0.0/8
     let legacy = compute_android_exit_routes(
@@ -52,6 +55,7 @@ fn bypass_plans() {
         vec!["8.8.8.8".into()],
         false,
         vec!["126.0.0.0/8".into()],
+        vec![],
         false,
     )
     .unwrap();
@@ -59,14 +63,321 @@ fn bypass_plans() {
         &mesh_tun::parse_bypass_text(&legacy.add_routes.join(",")).ipv4_nets,
     );
     assert!(!legacy_set.contains([127, 0, 0, 1].into()));
+    // Pinned rules exceeding legacy budget must fail loudly instead of silently dropping manual rules
     assert!(
         plan(
             false,
-            (0..1000)
-                .map(|i| format!("11.{}.{}.1", i / 256, i % 256))
-                .collect()
+            (0..2600)
+                .map(|i| format!("11.{}.{}.1/32", i / 256, i % 256))
+                .collect(),
+            vec![],
         )
         .is_err()
+    );
+}
+
+#[test]
+fn loopback_local_dp_constraint_preserves_other_compaction() {
+    // 120.0.0.0/6 + 124.0.0.0/7 + 126.0.0.0/8 covers 120..126 right next to 127.0.0.0/8,
+    // plus 255 /32s in 31.0.0.1..255 that should still compact to 2 routes.
+    let mut optional: Vec<String> = vec![
+        "120.0.0.0/6".into(),
+        "124.0.0.0/7".into(),
+        "126.0.0.0/8".into(),
+    ];
+    for host in 1..=255 {
+        optional.push(format!("31.0.0.{host}/32"));
+    }
+    let p = compute_android_exit_routes(
+        vec!["10.203.0.0/24".into(), "fd85:22b4:953b::/48".into()],
+        vec![],
+        vec!["8.8.8.8".into()],
+        false,
+        vec![],
+        optional,
+        true,
+    )
+    .unwrap();
+    assert_eq!(p.dropped_bypass_count, 0);
+    // Must not emit any 127.* route in either add_routes or exclude_routes
+    assert!(
+        p.add_routes
+            .iter()
+            .chain(p.exclude_routes.iter())
+            .all(|r| !r.starts_with("127."))
+    );
+    // 31.0.0.1..255 must still have been compacted (far fewer than 255 routes)
+    assert!(p.add_routes.len() + p.exclude_routes.len() < 20);
+    assert!(p.add_routes.contains(&"fd85:22b4:953b::/48".to_string()));
+}
+
+fn android_lpm_routes_via_vpn(plan: &AndroidVpnRoutePlan, ip: std::net::Ipv4Addr) -> bool {
+    let best_match = |routes: &[String]| -> Option<u8> {
+        routes
+            .iter()
+            .filter_map(|r| r.parse::<ipnet::Ipv4Net>().ok())
+            .filter(|net| net.contains(&ip))
+            .map(|net| net.prefix_len())
+            .max()
+    };
+    let best_add = best_match(&plan.add_routes);
+    let best_exc = best_match(&plan.exclude_routes);
+    match (best_add, best_exc) {
+        (Some(a), Some(e)) => a > e,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn budget_trim_keeps_pinned_and_matches_rust_routing_table() {
+    // Create >3000 disjoint /24 optional routes + a pinned /32 manual route + bypass_private
+    let mut optional = Vec::new();
+    for i in 0..3200u32 {
+        let a = 20 + (i / 128);
+        let b = (i % 128) * 2;
+        optional.push(format!("{a}.{b}.1.0/24"));
+    }
+    let manual = "198.51.100.42/32".to_string();
+    let v6_overlay = "fd85:22b4:953b:d1ec:c599:9300::/88".to_string();
+    for modern in [true, false] {
+        let p = compute_android_exit_routes(
+            vec!["10.203.0.0/24".into(), v6_overlay.clone()],
+            vec![],
+            vec!["1.1.1.1".into()],
+            true,
+            vec![manual.clone()],
+            optional.clone(),
+            modern,
+        )
+        .unwrap();
+        assert!(p.add_routes.len() + p.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
+        assert!(p.add_routes.contains(&v6_overlay));
+        assert!(p.dropped_bypass_count > 0);
+
+        // Verify cross-layer consistency between Android LPM and Rust RoutingTable (prevents P0-1 blackhole)
+        let exit_id = DeviceIdentity::generate().node_id();
+        let eff_nets =
+            mesh_tun::parse_bypass_text(&p.effective_bypass_cidrs.join("\n")).ipv4_nets;
+        let rt = mesh_tun::RoutingTable::new(
+            std::iter::empty::<(std::net::IpAddr, mesh_protocol::NodeId)>(),
+            vec![],
+        )
+        .with_exit_node(Some(exit_id))
+        .with_exit_bypass(&eff_nets);
+
+        let sample_ips: Vec<std::net::Ipv4Addr> = vec![
+            std::net::Ipv4Addr::new(198, 51, 100, 42), // pinned manual /32
+            std::net::Ipv4Addr::new(198, 51, 100, 43), // neighbor of manual /32
+            std::net::Ipv4Addr::new(192, 168, 1, 1),   // private LAN
+            std::net::Ipv4Addr::new(10, 203, 0, 5),    // protected overlay
+            std::net::Ipv4Addr::new(1, 1, 1, 1),       // protected DNS
+            std::net::Ipv4Addr::new(8, 8, 8, 8),       // public non-bypass
+            std::net::Ipv4Addr::new(20, 0, 1, 10),     // kept optional /24
+            std::net::Ipv4Addr::new(44, 254, 1, 10),   // dropped optional /24
+            std::net::Ipv4Addr::new(126, 1, 1, 1),     // loopback neighbor
+        ];
+        for ip in sample_ips {
+            let android_vpn = android_lpm_routes_via_vpn(&p, ip);
+            let rust_bypassed = mesh_tun::Ipv4RangeSet::new(&eff_nets).contains(ip);
+            assert_eq!(
+                android_vpn, !rust_bypassed,
+                "cross-layer mismatch for {ip} (modern={modern}): android_vpn={android_vpn}, rust_bypassed={rust_bypassed}"
+            );
+        }
+
+        // Manual /32 and private LAN must still be bypassed (not dropped)
+        assert_eq!(
+            rt.lookup_with_kind(std::net::Ipv4Addr::new(198, 51, 100, 42)),
+            None
+        );
+        assert_eq!(
+            rt.lookup_with_kind(std::net::Ipv4Addr::new(192, 168, 1, 1)),
+            None
+        );
+        // Dropped optional /24 must be routed via VPN on Android AND forwarded via exit on Rust
+        let dropped_ip = std::net::Ipv4Addr::new(44, 254, 1, 10);
+        assert!(android_lpm_routes_via_vpn(&p, dropped_ip));
+        assert_eq!(rt.lookup_with_kind(dropped_ip), Some((exit_id, true)));
+    }
+}
+
+#[test]
+fn pinned_over_budget_alone_succeeds_when_optional_fills_holes() {
+    // 2500 disjoint /32 pinned rules in 30.0.0.0/16 (alone > 2400 routes),
+    // while optional covers all of 30.0.0.0/16 so combined cost is just 2 routes.
+    let pinned: Vec<String> = (0..2500u32)
+        .map(|i| format!("30.0.{}.{}/32", (i * 2) / 256, (i * 2) % 256))
+        .collect();
+    let p = compute_android_exit_routes(
+        vec!["10.203.0.0/24".into()],
+        vec![],
+        vec!["1.1.1.1".into()],
+        false,
+        pinned.clone(),
+        vec!["30.0.0.0/16".into()],
+        true,
+    )
+    .unwrap();
+    assert_eq!(p.dropped_bypass_count, 0);
+    assert!(p.add_routes.len() + p.exclude_routes.len() <= 4);
+    assert!(!android_lpm_routes_via_vpn(
+        &p,
+        std::net::Ipv4Addr::new(30, 0, 0, 0)
+    ));
+
+    // Even when full (pinned + hole-filler + 3000 extra disjoint /32s) exceeds budget AND
+    // pinned alone exceeds budget, bucket scan must still find the feasible subset (pinned + /16 + some /32s).
+    let mut optional_overflow = vec!["30.0.0.0/16".into()];
+    for i in 0..3000u32 {
+        optional_overflow.push(format!("40.{}.{}.1/32", i / 128, (i % 128) * 2));
+    }
+    let p2 = compute_android_exit_routes(
+        vec!["10.203.0.0/24".into()],
+        vec![],
+        vec!["1.1.1.1".into()],
+        false,
+        pinned,
+        optional_overflow,
+        true,
+    )
+    .unwrap();
+    assert!(p2.add_routes.len() + p2.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
+    assert!(p2.dropped_bypass_count > 0);
+    assert!(!android_lpm_routes_via_vpn(
+        &p2,
+        std::net::Ipv4Addr::new(30, 0, 0, 0)
+    ));
+}
+
+#[test]
+fn non_monotonic_same_prefix_bucket_finds_hole_filling_subset() {
+    // Fill budget to leave v4_budget = 3 using IPv6 passthrough routes.
+    let v6_fill: Vec<String> = (0..(MAX_ANDROID_VPN_ROUTES - 3))
+        .map(|i| format!("fd01:{i:x}::/64"))
+        .collect();
+    // Pinned: 30.0.0.0/32 + 30.0.0.2/31 -> cost = 1 (0/0) + 2 = 3
+    let pinned = vec!["30.0.0.0/32".into(), "30.0.0.2/31".into()];
+    // Optional /32s sorted by addr:
+    //   k=0 -> cost 3 (feasible)
+    //   k=1 (+20.0.0.1/32) -> cost 4 (overflow)
+    //   k=2 (+30.0.0.1/32 fills hole -> 30.0.0.0/30) -> cost 3 (feasible!)
+    //   k=3 (+40.0.0.1/32) -> cost 4 (overflow)
+    let optional = vec![
+        "20.0.0.1/32".into(),
+        "30.0.0.1/32".into(),
+        "40.0.0.1/32".into(),
+    ];
+    let p = compute_android_exit_routes(
+        v6_fill,
+        vec![],
+        vec![],
+        false,
+        pinned,
+        optional,
+        true,
+    )
+    .unwrap();
+    assert!(p.add_routes.len() + p.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
+    // Must have kept k=2 (only dropped 40.0.0.1/32) rather than prematurely falling back to k=0.
+    assert_eq!(p.dropped_bypass_count, 1);
+    assert!(!android_lpm_routes_via_vpn(
+        &p,
+        std::net::Ipv4Addr::new(20, 0, 0, 1)
+    ));
+    assert!(!android_lpm_routes_via_vpn(
+        &p,
+        std::net::Ipv4Addr::new(30, 0, 0, 1)
+    ));
+    assert!(android_lpm_routes_via_vpn(
+        &p,
+        std::net::Ipv4Addr::new(40, 0, 0, 1)
+    ));
+
+    // Also verify 3 -> 2 -> 3 where BOTH bucket boundaries (k=0 and k=2) exceed v4_budget=2,
+    // while k=1 fills the hole and succeeds with cost 2.
+    let v6_fill_2: Vec<String> = (0..(MAX_ANDROID_VPN_ROUTES - 2))
+        .map(|i| format!("fd02:{i:x}::/64"))
+        .collect();
+    let p_inner = compute_android_exit_routes(
+        v6_fill_2,
+        vec![],
+        vec![],
+        false,
+        vec!["30.0.0.0/32".into(), "30.0.0.2/31".into()],
+        vec!["30.0.0.1/32".into(), "40.0.0.1/32".into()],
+        true,
+    )
+    .unwrap();
+    assert!(p_inner.add_routes.len() + p_inner.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
+    assert_eq!(p_inner.dropped_bypass_count, 1);
+    assert!(!android_lpm_routes_via_vpn(
+        &p_inner,
+        std::net::Ipv4Addr::new(30, 0, 0, 1)
+    ));
+    assert!(android_lpm_routes_via_vpn(
+        &p_inner,
+        std::net::Ipv4Addr::new(40, 0, 0, 1)
+    ));
+
+    // Also verify large bucket (span = 65 > 64) where BOTH boundaries (k=0 and k=65) overflow
+    // v4_budget=2, while k=1 fills the hole and succeeds with cost 2.
+    let v6_fill_3: Vec<String> = (0..(MAX_ANDROID_VPN_ROUTES - 2))
+        .map(|i| format!("fd03:{i:x}::/64"))
+        .collect();
+    let mut large_bucket_opt = vec!["30.0.0.1/32".to_string()];
+    for i in 0..64u32 {
+        large_bucket_opt.push(format!("40.0.{}.1/32", i * 2));
+    }
+    let p_large = compute_android_exit_routes(
+        v6_fill_3,
+        vec![],
+        vec![],
+        false,
+        vec!["30.0.0.0/32".into(), "30.0.0.2/31".into()],
+        large_bucket_opt,
+        true,
+    )
+    .unwrap();
+    assert!(p_large.add_routes.len() + p_large.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
+    assert_eq!(p_large.dropped_bypass_count, 64);
+    assert!(!android_lpm_routes_via_vpn(
+        &p_large,
+        std::net::Ipv4Addr::new(30, 0, 0, 1)
+    ));
+    assert!(android_lpm_routes_via_vpn(
+        &p_large,
+        std::net::Ipv4Addr::new(40, 0, 0, 1)
+    ));
+}
+
+#[test]
+fn protected_loopback_never_leaks_into_legacy_complement() {
+    let p = compute_android_exit_routes(
+        vec!["10.203.0.0/24".into()],
+        vec!["127.0.0.1/32".into()],
+        vec!["1.1.1.1".into()],
+        false,
+        vec![],
+        vec![],
+        false,
+    )
+    .unwrap();
+    assert!(
+        p.add_routes
+            .iter()
+            .chain(p.exclude_routes.iter())
+            .all(|r| !r.starts_with("127."))
+    );
+}
+
+#[test]
+fn ipv6_routes_filling_budget_are_rejected() {
+    let v6s: Vec<String> = (0..MAX_ANDROID_VPN_ROUTES)
+        .map(|i| format!("fd00:{i:x}::/64"))
+        .collect();
+    assert!(
+        compute_android_exit_routes(v6s, vec![], vec![], false, vec![], vec![], true).is_err()
     );
 }
 struct Callback(mpsc::Sender<String>);
@@ -255,6 +566,11 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
     for event in ["starting", "192.168.20.0/24", "running"] {
         assert_eq!(rx2.recv_timeout(timeout)?, event);
     }
+    fs::remove_file(&identity)?;
+    let result = standby.check_update_available("1.0.0".into(), "android-x86_64".into());
+    assert!(
+        matches!(result, Err(MeshError::Failure { detail }) if detail.starts_with("request upgrade directive"))
+    );
     let diag: serde_json::Value = serde_json::from_str(&standby.get_diagnostics()?)?;
     assert_eq!(diag["tun_attached"], false);
     let (attached, _) = UnixDatagram::pair()?;

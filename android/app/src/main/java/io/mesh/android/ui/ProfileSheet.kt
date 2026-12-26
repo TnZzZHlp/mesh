@@ -17,6 +17,7 @@ import io.mesh.android.storage.Profile
 @Composable
 fun ProfileSheet(vm: MeshViewModel, enabled: Boolean, close: () -> Unit) {
     var deleting by remember { mutableStateOf<Profile?>(null) }
+    var renaming by remember { mutableStateOf<Profile?>(null) }
     ModalBottomSheet(onDismissRequest = close) {
         Text("管理网络", Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
         LazyColumn(Modifier.weight(1f, false)) {
@@ -32,8 +33,13 @@ fun ProfileSheet(vm: MeshViewModel, enabled: Boolean, close: () -> Unit) {
                     headlineContent = { Text(profile.name) },
                     supportingContent = { Text(if (current) "当前网络" else profile.nickname) },
                     trailingContent = {
-                        IconButton({ deleting = profile }, enabled = enabled) {
-                            Icon(Icons.Default.DeleteOutline, "删除 ${profile.name}")
+                        Row {
+                            IconButton({ renaming = profile }, enabled = enabled) {
+                                Icon(Icons.Default.Edit, "重命名 ${profile.name}")
+                            }
+                            IconButton({ deleting = profile }, enabled = enabled) {
+                                Icon(Icons.Default.DeleteOutline, "删除 ${profile.name}")
+                            }
                         }
                     }
                 )
@@ -44,6 +50,21 @@ fun ProfileSheet(vm: MeshViewModel, enabled: Boolean, close: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Text("加入新网络")
         }
+    }
+    renaming?.let { profile ->
+        var name by remember(profile.id) { mutableStateOf(profile.name) }
+        AlertDialog(onDismissRequest = { renaming = null },
+            title = { Text("重命名网络") },
+            text = {
+                OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Profile 名称") })
+            },
+            dismissButton = { TextButton({ renaming = null }) { Text("取消") } },
+            confirmButton = {
+                TextButton({
+                    renaming = null
+                    vm.renameProfile(profile.id, name)
+                }, enabled = enabled && name.isNotBlank() && name.trim() != profile.name) { Text("保存") }
+            })
     }
     deleting?.let { profile ->
         AlertDialog(onDismissRequest = { deleting = null },

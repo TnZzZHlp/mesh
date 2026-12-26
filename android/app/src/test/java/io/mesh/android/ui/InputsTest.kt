@@ -24,6 +24,14 @@ class InputsTest {
         assertThrows(IllegalArgumentException::class.java) { parseInvite("mesh://join?bootstrap=10.0.0.1:80") }
     }
 
+    @Test fun pastedInvitesAcceptSurroundingWhitespaceButRejectUnrelatedText() {
+        assertEquals(Invite(id, null), parseInvite("\n$id\t"))
+        assertEquals(Invite(id, "10.0.0.1:443"), parseInvite("  mesh://join?id=$id&bootstrap=10.0.0.1%3A443\r\n"))
+        for (invalid in listOf("", "https://example.com/?id=$id", "mesh://join?id=%zz", "$id\n$id")) {
+            assertThrows(IllegalArgumentException::class.java) { parseInvite(invalid) }
+        }
+    }
+
     @Test fun manifestRequiresSignedEnvelopeWithByteArrays() {
         val manifest = """{"payload_cbor":[42],"root_pubkey":${List(32) { 1 }},"signature":${List(64) { 2 }}}"""
         assertEquals(manifest, validateManifest(manifest))

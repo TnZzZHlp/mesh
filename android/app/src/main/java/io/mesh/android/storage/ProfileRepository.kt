@@ -16,6 +16,7 @@ private data class Record(val profile: Profile, val identity: String, val networ
 class ProfileRepository(private val root: File, private val cipher: CipherProvider) {
     private val active = root.resolve("active")
     private val trusted = root.resolve("trusted_ssids")
+    private val boot = root.resolve("auto_connect_on_boot")
     private val runtime = root.resolve("runtime")
     private var session: Session? = null
 
@@ -68,6 +69,17 @@ class ProfileRepository(private val root: File, private val cipher: CipherProvid
             } else {
                 check(file(value).isFile)
                 atomicWrite(active, cipher.encrypt("active:", value.toByteArray()))
+            }
+        }
+
+    var autoConnectOnBoot: Boolean
+        @Synchronized get() = boot.exists() &&
+            cipher.decrypt("auto_connect_on_boot:", boot.readBytes()).decodeToString() == "true"
+        @Synchronized set(value) {
+            if (value) {
+                atomicWrite(boot, cipher.encrypt("auto_connect_on_boot:", "true".toByteArray()))
+            } else {
+                Files.deleteIfExists(boot.toPath())
             }
         }
 

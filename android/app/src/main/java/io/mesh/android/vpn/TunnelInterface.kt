@@ -4,7 +4,18 @@ import android.net.VpnService
 import io.mesh.android.storage.Profile
 import uniffi.mesh_android_ffi.TunnelConfig
 
-internal fun VpnService.establishFd(profile: Profile, config: TunnelConfig, subnets: List<String>, bypass: List<String>): Int {
+internal class VpnEstablishUnavailableException(message: String, cause: Throwable? = null) :
+    IllegalStateException(message, cause)
+
+internal class VpnPermissionRevokedException(message: String, cause: Throwable? = null) :
+    IllegalStateException(message, cause)
+
+internal fun VpnService.establishFd(
+    profile: Profile,
+    config: TunnelConfig,
+    plan: VpnRoutePlan
+): Int {
+    plan.validateForAndroid()
     val builder = Builder()
         .setSession(profile.name)
         .setMtu(config.mtu.toInt())
@@ -18,9 +29,12 @@ internal fun VpnService.establishFd(profile: Profile, config: TunnelConfig, subn
         builder.addAddress(config.virtualIp, config.prefixLen.toInt())
     }
     val exitActive = !profile.exitNodeId.isNullOrBlank()
-    val dns = config.dnsIp.takeIf { profile.dnsEnabled }
     dnsServers(config.dnsIp, profile.dnsEnabled, exitActive).forEach { builder.addDnsServer(it) }
-    val plan = buildRoutePlan(config.overlayCidrs, subnets, dns, exitActive, bypass).compact()
+    android.util.Log.i(
+        "MeshVpnService",
+        "VPN routes: add=${plan.addRoutes.size}, exclude=${plan.excludeRoutes.size}, " +
+            "effectiveBypass=${plan.effectiveBypassCidrs.size}, droppedBypass=${plan.droppedBypassCount}"
+    )
     plan.addRoutes.forEach { builder.addRoute(it.address, it.prefix) }
     if (android.os.Build.VERSION.SDK_INT >= 33) {
         plan.excludeRoutes.forEach {
@@ -31,5 +45,24 @@ internal fun VpnService.establishFd(profile: Profile, config: TunnelConfig, subn
         is AppRules.Allowed -> rules.packages.forEach { builder.addAllowedApplication(it) }
         is AppRules.Disallowed -> rules.packages.forEach { builder.addDisallowedApplication(it) }
     }
-    return checkNotNull(builder.establish()) { "VPN permission unavailable" }.detachFd()
+    val iface = try {
+        builder.establish()
+    } catch (err: IllegalStateException) {
+        if (VpnService.prepare(this) != null) {
+            throw VpnPermissionRevokedException("VPN 权限已被其他应用接管，请重新连接并授权", err)
+        }
+        throw VpnEstablishUnavailableException("VPN establish failed transiently: ${err.message}", err)
+    } catch (err: SecurityException) {
+        if (VpnService.prepare(this) != null) {
+            throw VpnPermissionRevokedException("VPN 权限已被其他应用接管，请重新连接并授权", err)
+        }
+        throw VpnEstablishUnavailableException("VPN establish security error: ${err.message}", err)
+    }
+    if (iface == null) {
+        if (VpnService.prepare(this) != null) {
+            throw VpnPermissionRevokedException("VPN 权限已被其他应用接管，请重新连接并授权")
+        }
+        throw VpnEstablishUnavailableException("VPN permission temporarily unavailable")
+    }
+    return iface.detachFd()
 }

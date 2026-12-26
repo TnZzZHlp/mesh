@@ -78,6 +78,18 @@ class ProfileRepositoryTest {
         repo.open(a.id).use { assertEquals("state", it.network.readText()) }
     }
 
+    @Test fun autoConnectOnBootRequiresOptInAndPersistsEncrypted() {
+        val repo = ProfileRepository(folder.root, cipher)
+        assertFalse(repo.autoConnectOnBoot)
+        repo.autoConnectOnBoot = true
+        val bytes = folder.root.resolve("auto_connect_on_boot").readBytes()
+        assertEquals("true", cipher.decrypt("auto_connect_on_boot:", bytes).decodeToString())
+        val restored = ProfileRepository(folder.root, cipher)
+        assertTrue(restored.autoConnectOnBoot)
+        restored.autoConnectOnBoot = false
+        assertFalse(ProfileRepository(folder.root, cipher).autoConnectOnBoot)
+    }
+
     @Test fun trustedSsidsPersistEncryptedGlobally() {
         val repo = ProfileRepository(folder.root, cipher)
         assertEquals(emptyList<String>(), repo.trustedSsids)

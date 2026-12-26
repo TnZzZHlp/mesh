@@ -1,51 +1,41 @@
 package io.mesh.android.vpn
 
-// Minimum longest-prefix table for disjoint exclusions under a fixed VPN /0.
-// State 0 inherits VPN, state 1 inherits bypass. A broader exclusion is legal
-// only if every hole is restored with a more specific VPN route.
-private class Branch {
-    val child = arrayOfNulls<Branch>(2)
-    var excluded = false
-    val cost = IntArray(2)
-    val flip = BooleanArray(2)
-    fun solve() {
-        child.forEach { it?.solve() }
-        for (i in 0..1) cost[i] = if (excluded) 1-i else child.sumOf { it?.cost?.get(i) ?: i }
-        for (i in 0..1) if (cost[i] > 1 + cost[1-i]) {
-            cost[i] = 1 + cost[1-i]
-            flip[i] = true
-        }
+// Android ConnectivityService dispatches LinkProperties via oneway Binder (508 KB cap).
+// Each RouteInfo takes ~142 bytes in a Parcel, so keeping total VPN routes <= 2400
+// keeps LinkProperties around ~340 KB with comfortable headroom against TransactionTooLargeException.
+internal const val MAX_ANDROID_VPN_ROUTES = 2400
+
+private fun parseIpv4OrNull(address: String): Int? {
+    if (':' in address) return null
+    val parts = address.split('.')
+    if (parts.size != 4) return null
+    var acc = 0
+    for (p in parts) {
+        val v = p.toIntOrNull() ?: return null
+        if (v !in 0..255) return null
+        acc = (acc shl 8) or v
+    }
+    return acc
+}
+
+internal fun intersectsLoopback(route: Route): Boolean {
+    val ip = parseIpv4OrNull(route.address) ?: return false
+    if (route.prefix == 0) return false // 0.0.0.0/0 is the legal VPN default route
+    if (route.prefix !in 1..32) return true
+    return if (route.prefix <= 8) {
+        val shift = 32 - route.prefix
+        (ip ushr shift) == ((127 shl 24) ushr shift)
+    } else {
+        (ip ushr 24) == 127
     }
 }
-internal fun VpnRoutePlan.compact(): VpnRoutePlan {
-    if (excludeRoutes.isEmpty() || addRoutes != setOf(Route("0.0.0.0",0))) return this
-    val root = Branch()
-    for (r in excludeRoutes) {
-        if (r.prefix !in 1..32 || ':' in r.address) return this
-        val ip = r.address.split('.').fold(0) { a,b -> (a shl 8) or b.toInt() }
-        var n = root
-        for (bit in 31 downTo 32-r.prefix) {
-            val k = (ip ushr bit) and 1
-            n = n.child[k] ?: Branch().also { n.child[k] = it }
-        }
-        n.excluded = true
+
+internal fun VpnRoutePlan.validateForAndroid(maxRoutes: Int = MAX_ANDROID_VPN_ROUTES) {
+    val total = addRoutes.size + excludeRoutes.size
+    require(total <= maxRoutes) {
+        "VPN 路由数量（$total）超出 Android 安全上限（$maxRoutes），请精简直连或子网规则"
     }
-    root.solve()
-    val out = arrayOf(addRoutes.toMutableSet(), linkedSetOf<Route>())
-    fun emit(n: Branch?, ip: Int, depth: Int, inherited: Int) {
-        val state = when {
-            n == null -> 0
-            n.excluded -> 1
-            depth > 0 && n.flip[inherited] -> 1-inherited
-            else -> inherited
-        }
-        if (state != inherited) out[state].add(Route(listOf(24,16,8,0).joinToString(".") { ((ip ushr it) and 255).toString() },depth))
-        if (n == null || n.excluded) return
-        emit(n.child[0],ip,depth+1,state)
-        emit(n.child[1],ip or (1 shl (31-depth)),depth+1,state)
+    require(addRoutes.none(::intersectsLoopback) && excludeRoutes.none(::intersectsLoopback)) {
+        "VPN 路由不能包含或覆盖回环网段 127.0.0.0/8"
     }
-    emit(root,0,0,0)
-    // Android rejects loopback prefixes, including newly generated exceptions.
-    if (out.any { routes -> routes.any { it.address.startsWith("127.") } }) return this
-    return VpnRoutePlan(out[0],out[1])
 }

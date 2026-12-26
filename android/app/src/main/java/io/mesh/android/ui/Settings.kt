@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -49,13 +50,15 @@ private fun SettingRow(title: String, detail: String? = null, click: () -> Unit)
 }
 
 @Composable
-internal fun SwitchRow(title: String, checked: Boolean, hint: String? = null, change: (Boolean) -> Unit) {
+internal fun SwitchRow(
+    title: String, checked: Boolean, hint: String? = null, enabled: Boolean = true, change: (Boolean) -> Unit
+) {
     ListItem(
-        modifier = Modifier.toggleable(checked, role = Role.Switch, onValueChange = change),
+        modifier = Modifier.toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = change),
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         headlineContent = { Text(title) },
         supportingContent = hint?.let { { Text(it) } },
-        trailingContent = { Switch(checked, null) }
+        trailingContent = { Switch(checked, null, enabled = enabled) }
     )
 }
 
@@ -76,6 +79,15 @@ fun Settings(vm: MeshViewModel, state: TunnelState) {
     var bypass by remember { mutableStateOf(false) }
     if (bypass && profile != null) ExitBypassSheet(vm, profile) { bypass = false }
     PageColumn {
+        if (vm.dirty) {
+            Section(color = MaterialTheme.colorScheme.secondaryContainer, ink = MaterialTheme.colorScheme.onSecondaryContainer) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("有未保存的修改", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    TextButton(vm::settings, enabled = !vm.working) { Text("放弃") }
+                    Button(vm::save, enabled = !vm.working && !state.changing) { Text("保存") }
+                }
+            }
+        }
         if (profile != null) {
             Section("出口节点与传输") {
                 val exit = profile.exitNodeId
@@ -113,6 +125,28 @@ fun Settings(vm: MeshViewModel, state: TunnelState) {
         }
         TrustedWifiSettings(vm)
         Section("系统与维护") {
+            SwitchRow("开机自动连接", vm.autoConnectOnBoot, "重启后自动连接当前网络，需已授权 VPN",
+                enabled = !vm.working, change = vm::setAutoConnectOnBoot)
+            val version = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty() }
+            ListItem(
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                headlineContent = { Text("Mesh $version") },
+                supportingContent = {
+                    when {
+                        state.checkingUpdate -> Text("正在检查更新…")
+                        state.updateCheckError != null -> Text(state.updateCheckError, color = MaterialTheme.colorScheme.error)
+                        state.availableUpdate != null -> Text("新版本 ${state.availableUpdate.version}", color = MaterialTheme.colorScheme.primary)
+                        state.updateChecked -> Text("已是最新版本")
+                        state.status == TunnelStatus.RUNNING -> Text("点击检查更新")
+                        else -> Text("连接后可检查更新")
+                    }
+                },
+                trailingContent = {
+                    TextButton(vm::checkForUpdate, enabled = !vm.working && !state.checkingUpdate && state.status == TunnelStatus.RUNNING) {
+                        Text("检查更新")
+                    }
+                }
+            )
             if (Build.VERSION.SDK_INT >= 33) {
                 SettingRow("添加下拉快捷磁贴", "在系统快捷设置中一键开关 Mesh") {
                     val sbm = context.getSystemService(StatusBarManager::class.java)
@@ -200,7 +234,7 @@ private fun TrustedWifiSettings(vm: MeshViewModel) {
         else -> null
     }
 
-    val canAdd = input.isNotEmpty() && error == null && !vm.busy
+    val canAdd = input.isNotEmpty() && error == null && !vm.working
     fun add() {
         if (!canAdd) return
         vm.addTrustedSsid(input)
@@ -264,6 +298,7 @@ private fun TrustedWifiSettings(vm: MeshViewModel) {
             ssids.forEach { ssid ->
                 InputChip(
                     selected = false,
+                    enabled = !vm.working,
                     onClick = { vm.removeTrustedSsid(ssid) },
                     label = { Text(ssid, style = Numeric) },
                     trailingIcon = { Icon(Icons.Default.Close, "移除 $ssid", Modifier.size(18.dp)) }
@@ -305,12 +340,16 @@ private fun TrustedWifiSettings(vm: MeshViewModel) {
                     }
                 }
             },
-            enabled = !vm.busy,
+            enabled = !vm.working && currentSsid !in ssids,
             modifier = Modifier.fillMaxWidth()
         ) {
             Icon(Icons.Default.Wifi, null)
             Spacer(Modifier.width(8.dp))
-            Text("添加当前 Wi-Fi")
+            Text(when {
+                !readiness.canReadInForeground || currentSsid == null -> "添加当前 Wi-Fi"
+                currentSsid in ssids -> "当前 Wi-Fi 已受信任（$currentSsid）"
+                else -> "添加当前 Wi-Fi（$currentSsid）"
+            })
         }
     }
 }

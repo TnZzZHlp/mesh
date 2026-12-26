@@ -66,10 +66,13 @@ fun EmptyNetwork(vm: MeshViewModel, hint: String = "加入网络后即可连接�
 fun String.abbreviated() = if (length <= 19) this else take(10) + "…" + takeLast(8)
 
 @Composable
-fun copyAction(vm: MeshViewModel, label: String, value: String): () -> Unit {
+fun copyAction(vm: MeshViewModel, label: String, value: String) = copyAction(vm, label) { value }
+
+@Composable
+fun copyAction(vm: MeshViewModel, label: String, value: () -> String): () -> Unit {
     val context = LocalContext.current
     return {
-        context.getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(ClipData.newPlainText(label, value))
+        context.getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(ClipData.newPlainText(label, value()))
         vm.message = "已复制 $label"
     }
 }

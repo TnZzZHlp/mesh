@@ -50,25 +50,14 @@ fun isLocationServiceEnabled(context: Context): Boolean {
 fun readCurrentWifiSsid(context: Context): String? {
     val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
     val active = cm.activeNetwork
-    val activeCaps = active?.let(cm::getNetworkCapabilities)
-    val onWifi = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    val onVpn = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-    if (!onWifi && !onVpn) return null
+    val activeCaps = active?.let(cm::getNetworkCapabilities) ?: return null
+    // Android merges the underlying transport into VPN NetworkCapabilities (e.g. WIFI|VPN vs CELLULAR|VPN).
+    // Only treat the active network as Wi-Fi when TRANSPORT_WIFI is actually present on it.
+    if (!activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return null
 
-    if (Build.VERSION.SDK_INT >= 29 && onWifi) {
-        val info = activeCaps?.transportInfo as? WifiInfo
+    if (Build.VERSION.SDK_INT >= 29) {
+        val info = activeCaps.transportInfo as? WifiInfo
         normalizeWifiSsid(info?.ssid)?.let { return it }
-    }
-    if (onVpn) {
-        // When VPN is active, verify there is a connected Wi-Fi network
-        @Suppress("DEPRECATION")
-        val hasWifi = cm.allNetworks.any { net ->
-            val caps = cm.getNetworkCapabilities(net)
-            caps != null &&
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-        }
-        if (!hasWifi) return null
     }
     @Suppress("DEPRECATION")
     val wifiManager = context.applicationContext.getSystemService(WifiManager::class.java) ?: return null

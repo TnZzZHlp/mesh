@@ -28,8 +28,14 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     var receipt by mutableStateOf<Profile?>(null)
         private set
     var error by mutableStateOf<String?>(null)
-    var busy by mutableStateOf(false)
+    var working by mutableStateOf(false)
         private set
+    var blockingBusy by mutableStateOf(false)
+        private set
+    private var bootEnabled by mutableStateOf(false)
+    val autoConnectOnBoot get() = bootEnabled
+    private var dismissedVersion by mutableStateOf<String?>(null)
+    val updateBannerDismissed get() = dismissedVersion != null && dismissedVersion == tunnel.value.availableUpdate?.version
     var joinUri by mutableStateOf<String?>(null)
     var manifest by mutableStateOf<String?>(null)
     var draft by mutableStateOf<Profile?>(null)
@@ -38,18 +44,26 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
 
     init { work { } }
 
-    private fun work(done: () -> Unit = {}, job: suspend () -> Unit) {
-        if (busy) return
-        busy = true
+    private data class SavedState(
+        val profiles: List<Profile>, val activeId: String?, val trusted: List<String>, val autoConnect: Boolean
+    )
+
+    private fun work(blocking: Boolean = false, done: () -> Unit = {}, job: suspend () -> Unit) {
+        if (working) return
+        working = true
+        blockingBusy = blocking
         viewModelScope.launch {
             try {
-                val (list, id, ssids) = withContext(Dispatchers.IO) {
+                val saved = withContext(Dispatchers.IO) {
                     job()
-                    Triple(repo.list(), repo.activeProfileId, repo.trustedSsids)
+                    SavedState(repo.list(), repo.activeProfileId, repo.trustedSsids, repo.autoConnectOnBoot)
                 }
-                profiles = list
-                active = list.find { it.id == id }
-                trustedSsids = ssids
+                val refreshDraft = page == Page.SETTINGS && !dirty
+                profiles = saved.profiles
+                active = profiles.find { it.id == saved.activeId }
+                if (refreshDraft) settings()
+                trustedSsids = saved.trusted
+                bootEnabled = saved.autoConnect
                 MeshTileService.requestSync(app)
                 done()
             } catch (e: CancellationException) {
@@ -57,7 +71,8 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
             } catch (e: Throwable) {
                 error = e.message ?: e.javaClass.simpleName
             } finally {
-                busy = false
+                blockingBusy = false
+                working = false
             }
         }
     }
@@ -74,8 +89,35 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnect() = work { stop() }
-    fun select(id: String) = work { Profiles(repo, ::stop).select(id) }
-    fun delete(id: String) = work { Profiles(repo, ::stop).delete(id) }
+    fun select(id: String) = work(blocking = true) { Profiles(repo, ::stop).select(id) }
+    fun delete(id: String) = work(blocking = true) { Profiles(repo, ::stop).delete(id) }
+
+    fun renameProfile(id: String, newName: String) = work(done = { message = "网络已重命名" }) {
+        require(newName.isNotBlank()) { "请输入 Profile 名称" }
+        persistAndApply(repo.profile(id).copy(name = newName.trim()))
+    }
+
+    fun setAutoConnectOnBoot(enabled: Boolean) = work { repo.autoConnectOnBoot = enabled }
+
+    private fun sendToTunnel(action: String) {
+        if (tunnel.value.status != TunnelStatus.RUNNING) {
+            message = "请先连接 Mesh 网络"
+            return
+        }
+        runCatching { app.startService(command(action)) }
+            .onFailure { error = it.message ?: it.javaClass.simpleName }
+    }
+
+    fun refreshNow() = sendToTunnel(MeshVpnService.ACTION_REFRESH)
+
+    fun checkForUpdate() {
+        dismissedVersion = null
+        sendToTunnel(MeshVpnService.ACTION_CHECK_UPDATE)
+    }
+
+    fun dismissUpdateBanner() {
+        dismissedVersion = tunnel.value.availableUpdate?.version
+    }
 
     fun repauseTrusted() {
         if (tunnel.value.overrideSsid == null) return
@@ -128,7 +170,7 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     fun join(name: String, nickname: String, input: String, address: String) {
         val file = manifest
         var result: Profile? = null
-        work(done = {
+        work(blocking = true, done = {
             receipt = result
             manifest = null
             page = Page.RECEIPT
@@ -140,7 +182,7 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     fun import(uri: Uri) {
         manifest = null
         var data: String? = null
-        work(done = { manifest = data }) {
+        work(blocking = true, done = { manifest = data }) {
             val bytes = ByteArray(1024 * 1024 + 1)
             val count = checkNotNull(app.contentResolver.openInputStream(uri)).use { stream ->
                 var n = 0
@@ -242,13 +284,26 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun save(profile: Profile, excluded: String) = work(done = {
-        page = Page.HOME
-        message = "网络设置已保存"
-    }) {
-        val cidrs = excluded.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
-        val next = profile.checked().copy(excludedCidrs = normalizeExcludedCidrs(cidrs))
-        persistAndApply(next)
+    fun save() {
+        val profile = draft ?: return
+        if (dnsInput.isNotBlank()) {
+            message = "请先添加或清空 DNS 输入"
+            return
+        }
+        val input = excluded
+        work(done = {
+            val saved = checkNotNull(active)
+            if (draft == profile) draft = saved
+            if (excluded == input) excluded = saved.excludedCidrs.joinToString(", ")
+            val state = tunnel.value
+            val running = state.profile
+            val reconnect = state.status == TunnelStatus.RUNNING && running?.id == saved.id &&
+                (saved.allowRelay != running.allowRelay || saved.excludedCidrs != running.excludedCidrs)
+            message = if (reconnect) "已保存，重连后生效" else "网络设置已保存"
+        }) {
+            val cidrs = input.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
+            persistAndApply(profile.checked().copy(excludedCidrs = normalizeExcludedCidrs(cidrs)))
+        }
     }
 
     fun refreshBypass(profile: Profile, id: String?) {
@@ -270,10 +325,14 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun saveBypass(profile: Profile, manual: String, close: () -> Unit) {
-        var next = profile
-        work(done = { draft = next; message = "直连规则已保存"; close() }) {
+        work(done = {
+            val saved = checkNotNull(active)
+            draft = draft?.copy(bypassManualCidrs = saved.bypassManualCidrs,
+                bypassPrivateCidrs = saved.bypassPrivateCidrs, bypassRuleSources = saved.bypassRuleSources)
+            message = "直连规则已保存"
+            close()
+        }) {
             val cidrs = uniffi.mesh_android_ffi.normalizeBypassCidrs(listOf(manual))
-            next = profile.copy(bypassManualCidrs = cidrs)
             persistAndApply(repo.profile(profile.id).copy(bypassManualCidrs = cidrs,
                 bypassPrivateCidrs = profile.bypassPrivateCidrs, bypassRuleSources = profile.bypassRuleSources))
             BypassRuleStore(app.filesDir).pruneUnused(repo.list().flatMap { it.bypassRuleSources }.map { it.id }.toSet())
