@@ -158,6 +158,7 @@ pub fn decode_ping_frame(buf: &[u8], mtu: u16) -> Result<PingFrame, ProtocolErro
     let mut payload = buf
         .strip_prefix(&[FrameKind::Ping as u8])
         .ok_or(ProtocolError::InvalidPing)?;
+    crate::cbor::check_cbor_depth(payload).map_err(|_| ProtocolError::InvalidPing)?;
     let frame: PingFrame =
         ciborium::from_reader(&mut payload).map_err(|_| ProtocolError::InvalidPing)?;
     if !payload.is_empty() {
@@ -270,21 +271,28 @@ pub fn derive_forward_pair_key(
 ) -> Result<[u8; 32], ProtocolError> {
     use curve25519_dalek::scalar::Scalar;
     use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    use zeroize::Zeroizing;
 
     let peer_vk = ed25519_dalek::VerifyingKey::from_bytes(peer_ed25519_pubkey)
         .map_err(|e| ProtocolError::CryptoError(format!("invalid peer ed25519 pubkey: {e}")))?;
     let peer_mont = peer_vk.to_montgomery();
-    let mut scalar_bytes = local.to_scalar_bytes();
+    let mut scalar_bytes = Zeroizing::new(local.to_scalar_bytes());
     scalar_bytes[0] &= 248;
     scalar_bytes[31] &= 127;
     scalar_bytes[31] |= 64;
-    let scalar = Scalar::from_bytes_mod_order(scalar_bytes);
-    let shared = (scalar * peer_mont).to_bytes();
+    let scalar = Scalar::from_bytes_mod_order(*scalar_bytes);
+    let shared = Zeroizing::new((scalar * peer_mont).to_bytes());
+    if bool::from(shared.ct_eq(&[0u8; 32])) {
+        return Err(ProtocolError::CryptoError(
+            "low-order peer public key produced all-zero shared secret".into(),
+        ));
+    }
 
     let mut h = Sha256::new();
     h.update(b"mesh-forward-v2-auth-v1");
     h.update(network_uuid);
-    h.update(shared);
+    h.update(shared.as_slice());
     Ok(h.finalize().into())
 }
 
@@ -330,12 +338,9 @@ pub fn verify_forward_v2_mac(
     payload: &[u8],
     tag: &[u8; 16],
 ) -> bool {
+    use subtle::ConstantTimeEq;
     let expected = compute_forward_v2_mac(pair_key, src_tag, dst_tag, payload);
-    let mut diff = 0u8;
-    for (a, b) in expected.iter().zip(tag.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    bool::from(expected.ct_eq(tag))
 }
 
 /// IP-agnostic multi-hop forwarding header keyed by 8-byte NodeId tags with end-to-end MAC.

@@ -122,8 +122,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
     {
         let tun_fast = tun.clone();
         let rt_fast = routing_table.clone();
-        let fast_sink: Arc<dyn Fn(NodeId, &[u8]) -> bool + Send + Sync> =
-            Arc::new(move |from_peer, pkt| {
+        let fast_sink: mesh_dataplane::FastRxSink = Arc::new(move |from_peer, pkt| {
                 let Ok(src_ip) = mesh_protocol::parse_ipv4_source(pkt) else {
                     return true; // drop malformed
                 };
@@ -199,35 +198,55 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
         let q = quic_ep.clone();
         let sessions_q = sessions.clone();
         let mtu = cfg.mtu;
+        let sem = Arc::new(tokio::sync::Semaphore::new(64));
         tokio::spawn(async move {
             loop {
-                match q.accept(mtu).await {
-                    Ok(conn) => {
-                        let peer_id = conn.peer_node_id();
-                        let remote = conn.remote_addr();
-                        if let Some(sess) = sessions_q.read().await.get(&peer_id).cloned() {
-                            tokio::spawn(async move {
-                                if let Err(e) = sess
-                                    .attach_quic_path(
-                                        conn,
-                                        PathIdentity {
-                                            transport: TransportKind::Quic,
-                                            family: AddressFamily::from_addr(remote),
-                                            local_addr: None,
-                                            remote_addr: remote,
-                                        },
-                                    )
-                                    .await
-                                {
-                                    warn!(%peer_id, error = %e, "failed to attach accepted QUIC path");
+                match q.accept_incoming().await {
+                    Ok(incoming) => {
+                        let Ok(permit) = sem.clone().try_acquire_owned() else {
+                            incoming.refuse();
+                            continue;
+                        };
+                        let q_inner = q.clone();
+                        let sessions_inner = sessions_q.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                                let conn = match q_inner.finish_accept(incoming, mtu).await {
+                                    Ok(conn) => conn,
+                                    Err(e) => {
+                                        debug!(error = %e, "QUIC accept handshake error");
+                                        return;
+                                    }
+                                };
+                                let peer_id = conn.peer_node_id();
+                                let remote = conn.remote_addr();
+                                if let Some(sess) = sessions_inner.read().await.get(&peer_id).cloned() {
+                                    if let Err(e) = sess
+                                        .attach_quic_path(
+                                            conn,
+                                            PathIdentity {
+                                                transport: TransportKind::Quic,
+                                                family: AddressFamily::from_addr(remote),
+                                                local_addr: None,
+                                                remote_addr: remote,
+                                            },
+                                        )
+                                        .await
+                                    {
+                                        warn!(%peer_id, error = %e, "failed to attach accepted QUIC path");
+                                    }
+                                } else {
+                                    warn!(%peer_id, "rejected QUIC connection from unknown peer");
+                                    conn.close("unauthorized");
                                 }
-                            });
-                        } else {
-                            warn!(%peer_id, "rejected QUIC connection from unknown peer");
-                        }
+                            })
+                            .await;
+                        });
                     }
                     Err(e) => {
                         debug!(error = %e, "QUIC accept error");
+                        break;
                     }
                 }
             }
@@ -239,34 +258,52 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
     info!(addr = %tcp_listener.local_addr()?, "TCP/TLS transport listening (TLS 1.3 + X25519MLKEM768)");
     {
         let sessions_t = sessions.clone();
+        let sem = Arc::new(tokio::sync::Semaphore::new(64));
         tokio::spawn(async move {
             loop {
-                match tcp_listener.accept().await {
-                    Ok((conn, remote)) => {
-                        let peer_id = conn.peer_node_id();
-                        if let Some(sess) = sessions_t.read().await.get(&peer_id).cloned() {
-                            tokio::spawn(async move {
-                                if let Err(e) = sess
-                                    .attach_tcp_path(
-                                        conn,
-                                        PathIdentity {
-                                            transport: TransportKind::Tcp,
-                                            family: AddressFamily::from_addr(remote),
-                                            local_addr: None,
-                                            remote_addr: remote,
-                                        },
-                                    )
-                                    .await
-                                {
-                                    warn!(%peer_id, error = %e, "failed to attach accepted TCP path");
+                match tcp_listener.accept_raw().await {
+                    Ok((stream, _, remote)) => {
+                        let Ok(permit) = sem.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        let handshake = tcp_listener.finish_accept(stream);
+                        let sessions_inner = sessions_t.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                                let conn = match handshake.await {
+                                    Ok(conn) => conn,
+                                    Err(e) => {
+                                        debug!(error = %e, "TCP accept handshake error");
+                                        return;
+                                    }
+                                };
+                                let peer_id = conn.peer_node_id();
+                                if let Some(sess) = sessions_inner.read().await.get(&peer_id).cloned() {
+                                    if let Err(e) = sess
+                                        .attach_tcp_path(
+                                            conn,
+                                            PathIdentity {
+                                                transport: TransportKind::Tcp,
+                                                family: AddressFamily::from_addr(remote),
+                                                local_addr: None,
+                                                remote_addr: remote,
+                                            },
+                                        )
+                                        .await
+                                    {
+                                        warn!(%peer_id, error = %e, "failed to attach accepted TCP path");
+                                    }
+                                } else {
+                                    warn!(%peer_id, "rejected TCP connection from unknown peer");
                                 }
-                            });
-                        } else {
-                            warn!(%peer_id, "rejected TCP connection from unknown peer");
-                        }
+                            })
+                            .await;
+                        });
                     }
                     Err(e) => {
                         debug!(error = %e, "TCP accept error");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
             }
@@ -427,6 +464,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
     // Outbound TUN reader -> EED PeerSession scheduler loop (zero-lock, zero-select! hot path with try_recv batch drain)
     let static_sessions: HashMap<NodeId, Arc<PeerSession>> = sessions.read().await.clone();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     {
         let sd = shutdown.clone();
         let peers = static_sessions.clone();
@@ -442,7 +480,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             })
             .await;
             sd.store(true, std::sync::atomic::Ordering::Relaxed);
-            std::process::exit(0);
+            let _ = shutdown_tx.send(true);
         });
     }
     let mut cached_dst: Option<(std::net::IpAddr, Arc<PeerSession>)> = None;
@@ -453,8 +491,10 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
         if let Some((_, peer)) = &cached_dst {
             peer.pace_bulk().await;
         }
-        let mut received = tun
-            .recv_with_gso(|buffer, n| {
+        let mut received = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            res = tun.recv_with_gso(|buffer, n| {
                 let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
                 let Ok(ip) = parse_ip(mesh_protocol::gso::ip_payload(raw)) else {
                     return false;
@@ -472,8 +512,8 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                         cached_dst = Some((ip.dst_ip, s.clone()));
                         s.try_send_gso(buffer, n, &ip)
                     })
-            })
-            .await?;
+            }) => res?,
+        };
         let packets = received.packets();
         let mut batch = mesh_dataplane::IpBatch::with_capacity(packets.len());
         for pkt in packets {

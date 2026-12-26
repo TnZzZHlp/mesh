@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 
 export interface SelectOption {
   value: string
@@ -121,17 +121,35 @@ watch(() => props.disabled, isDisabled => {
   if (isDisabled) closeMenu(false)
 })
 
-onMounted(() => {
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (!open.value) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    closeMenu(true)
+  }
+}
+
+function attachListeners() {
   window.addEventListener('pointerdown', onOutsidePointerDown, true)
+  window.addEventListener('keydown', onGlobalKeydown, true)
   window.addEventListener('resize', onViewportChange)
   window.addEventListener('scroll', onViewportChange, true)
-})
+}
 
-onUnmounted(() => {
+function detachListeners() {
   window.removeEventListener('pointerdown', onOutsidePointerDown, true)
+  window.removeEventListener('keydown', onGlobalKeydown, true)
   window.removeEventListener('resize', onViewportChange)
   window.removeEventListener('scroll', onViewportChange, true)
+}
+
+watch(open, isOpen => {
+  if (isOpen) attachListeners()
+  else detachListeners()
 })
+
+onUnmounted(detachListeners)
 </script>
 
 <template>

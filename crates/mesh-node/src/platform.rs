@@ -119,6 +119,13 @@ impl TunInjector {
     ) -> Result<(), tokio::sync::mpsc::error::TrySendError<bytes::Bytes>> {
         self.0.try_send(packet)
     }
+
+    pub async fn inject(
+        &self,
+        packet: bytes::Bytes,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<bytes::Bytes>> {
+        self.0.send(packet).await
+    }
 }
 
 pub trait PacketInterceptor: Send + Sync {

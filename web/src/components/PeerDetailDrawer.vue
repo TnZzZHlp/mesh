@@ -16,6 +16,34 @@ const emit = defineEmits<{ close: [] }>()
 const detailed = ref(false)
 const hideDown = ref(false)
 const closeBtn = ref<HTMLButtonElement | null>(null)
+const panelRef = ref<HTMLElement | null>(null)
+let previousFocus: HTMLElement | null = null
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not(:disabled)',
+  'input:not(:disabled)',
+  'select:not(:disabled)',
+  'textarea:not(:disabled)',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+function focusableElements(): HTMLElement[] {
+  const root = panelRef.value
+  if (!root) return []
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    el => el.offsetParent !== null || el.getClientRects().length > 0
+  )
+}
+
+function restoreFocus() {
+  const prev = previousFocus
+  previousFocus = null
+  if (prev && document.contains(prev) && !prev.hasAttribute('disabled')) {
+    prev.focus()
+  }
+}
+
 const extraIps = computed(() => {
   const p = props.peer
   if (!p?.managed_ips?.length) return []
@@ -23,26 +51,54 @@ const extraIps = computed(() => {
 })
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.peer) {
+  if (!props.peer) return
+  if (e.key === 'Escape') {
     e.preventDefault()
     emit('close')
+    return
+  }
+  if (e.key === 'Tab') {
+    const root = panelRef.value
+    if (!root) return
+    const list = focusableElements()
+    if (!list.length) {
+      e.preventDefault()
+      root.focus()
+      return
+    }
+    const active = document.activeElement as HTMLElement | null
+    const first = list[0]
+    const last = list[list.length - 1]
+    if (!active || active === root || !root.contains(active)) {
+      e.preventDefault()
+      ;(e.shiftKey ? last : first).focus()
+    } else if (e.shiftKey && active === first) {
+      e.preventDefault()
+      last.focus()
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault()
+      first.focus()
+    }
   }
 }
 
 watch(() => props.peer?.node_id, (id, prev) => {
   if (id && !prev) {
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
     window.addEventListener('keydown', onKeydown)
     document.body.style.overflow = 'hidden'
     nextTick(() => closeBtn.value?.focus())
   } else if (!id && prev) {
     window.removeEventListener('keydown', onKeydown)
     document.body.style.overflow = ''
+    nextTick(restoreFocus)
   }
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
   document.body.style.overflow = ''
+  restoreFocus()
 })
 </script>
 
@@ -57,7 +113,7 @@ onUnmounted(() => {
         :aria-label="`${peer.nickname || peer.node_id.slice(0, 12)} 节点详情`"
         @click.self="emit('close')"
       >
-        <aside class="drawer-panel">
+        <aside ref="panelRef" class="drawer-panel" tabindex="-1">
           <header class="drawer-head">
             <div class="drawer-title-group">
               <div class="drawer-title-row">

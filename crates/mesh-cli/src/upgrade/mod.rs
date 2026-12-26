@@ -25,7 +25,7 @@ pub async fn shutdown() -> std::io::Result<()> {
 struct Agent {
     dir: PathBuf,
     state: PathBuf,
-    id: DeviceIdentity,
+    id: std::sync::Arc<DeviceIdentity>,
     client: mesh_control::ControlClient,
     net: String,
     status: NodeUpgradeStatus,
@@ -136,7 +136,7 @@ pub async fn run(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?
     }
-    let id = crate::ensure_identity(&identity)?;
+    let id = std::sync::Arc::new(crate::ensure_identity(&identity)?);
     let s = mesh_node::NodeNetworkState::load(&state)?;
     let installed = health::load_installed(&dir, &std::env::current_exe()?).await?;
     let support = platform::can_self_update();
@@ -154,27 +154,51 @@ pub async fn run(
         relay,
         exit_node: s.exit_node,
     };
+    let client = s.control_client()?.with_identity(id.clone());
     let mut agent = Agent {
         dir,
         state,
         id,
-        client: s.control_client()?,
+        client,
         net: hex::encode(NetworkId::decode(&s.network_id)?.network_uuid),
         status,
         installed,
     };
     health::check(&mut agent, &node).await?;
     loop {
+        if node.is_revoked() {
+            anyhow::bail!("node revoked from network");
+        }
         agent.status.exit_node = node.configured_exit_node().await;
-        if let Ok(Some(d)) = node.poll_upgrade(&agent.status, &agent.id).await
-            && let Err(e) = agent.apply(&node, d).await
-        {
-            node.cancel_drain();
-            agent.status.detail = format!("{e:#}").chars().take(500).collect();
-            tracing::warn!(%e,"upgrade failed");
-            let _ = agent.report(UpgradePhase::Failed).await;
+        match node.poll_upgrade(&agent.status, &agent.id).await {
+            Ok(Some(d)) => {
+                if let Err(e) = agent.apply(&node, d).await {
+                    if node.is_revoked() {
+                        anyhow::bail!("node revoked from network");
+                    }
+                    if e.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<mesh_control::ControlError>()
+                            .is_some_and(|ce| matches!(ce, mesh_control::ControlError::MemberRevoked(_)))
+                    }) {
+                        return node.trigger_revocation("upgrade apply 410").await;
+                    }
+                    node.cancel_drain();
+                    agent.status.detail = format!("{e:#}").chars().take(500).collect();
+                    tracing::warn!(%e,"upgrade failed");
+                    let _ = agent.report(UpgradePhase::Failed).await;
+                }
+            }
+            Ok(None) => {}
+            Err(_) if node.is_revoked() => {
+                anyhow::bail!("node revoked from network");
+            }
+            Err(_) => {}
         }
         for _ in 0..20 {
+            if node.is_revoked() {
+                anyhow::bail!("node revoked from network");
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
             if fs::remove_file(agent.dir.join("apply")).is_ok() {
                 break;

@@ -111,6 +111,9 @@ impl NodeRuntimeHandle {
             }
         }
         let mut saved = self.saved_state.lock().await;
+        if self.upgrade.revoked_flag.load(Ordering::SeqCst) {
+            anyhow::bail!("node revoked from network");
+        }
         let mut state = saved.clone();
         state.local_path_overrides = next
             .iter()

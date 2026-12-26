@@ -96,22 +96,37 @@ impl NodeNetworkState {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let nonce: u64 = rand::random();
+        let tmp = path.with_extension(format!("json.tmp.{}.{nonce:016x}", std::process::id()));
         let json = serde_json::to_string_pretty(self)?;
-        #[cfg(target_os = "android")]
-        {
-            use std::{io::Write, os::unix::fs::OpenOptionsExt};
-            std::fs::File::options()
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?
+            };
+            #[cfg(not(unix))]
+            let mut file = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?
-                .write_all(json.as_bytes())?;
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        #[cfg(not(target_os = "android"))]
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 

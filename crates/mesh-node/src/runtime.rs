@@ -65,6 +65,7 @@ pub struct NodeRuntimeHandle {
     power: watch::Sender<PowerMode>,
     network: watch::Sender<()>,
     stop: watch::Sender<bool>,
+    revoked: watch::Sender<Option<String>>,
     replace: mpsc::Sender<(Option<MeshTun>, oneshot::Sender<Result<()>>)>,
     done: watch::Receiver<Option<Result<(), String>>>,
 }
@@ -135,7 +136,7 @@ pub struct PreparedTunnel {
 }
 
 struct Startup {
-    identity: DeviceIdentity,
+    identity: Arc<DeviceIdentity>,
     state: NodeNetworkState,
     network_id: NetworkId,
     client: ControlClient,
@@ -152,13 +153,13 @@ pub async fn prepare_node_tunnel(args: &NodeConfig) -> Result<PreparedTunnel> {
 async fn load_startup(args: &NodeConfig) -> Result<Startup> {
     let pem = std::fs::read_to_string(&args.identity_path)
         .with_context(|| format!("read identity {}", args.identity_path.display()))?;
-    let identity = DeviceIdentity::from_pkcs8_pem(&pem)?;
+    let identity = Arc::new(DeviceIdentity::from_pkcs8_pem(&pem)?);
     let local_node_id = identity.node_id();
 
     let mut state = NodeNetworkState::load(&args.state_path)?;
     let network_id = NetworkId::decode(&state.network_id)?;
     let uuid_hex = hex::encode(network_id.network_uuid);
-    let client = state.control_client()?;
+    let client = state.control_client()?.with_identity(identity.clone());
 
     // Obtain or load operational member cert bundle (via CSR if not yet cached).
     // Do NOT require `state.virtual_ip` so IPv6-only nodes can boot offline from cached certs & snapshot.
@@ -166,7 +167,7 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
         state.leaf_cert_der_hex.as_ref(),
         state.ca_cert_der_hex.as_ref(),
     ) {
-        let (_, leaf_key_der) = mesh_transport::create_member_csr_pem(&identity)?;
+        let leaf_key_der = mesh_transport::extract_pkcs8_der(&identity)?;
         (
             MemberCertBundle {
                 node_id: local_node_id,
@@ -226,6 +227,21 @@ async fn load_startup(args: &NodeConfig) -> Result<Startup> {
             Ok(signed) => {
                 let verified = signed.verify(&network_id.key(), now, Some(&mut trial_verifier))?;
                 (verified, Some(signed))
+            }
+            Err(mesh_control::ControlError::MemberRevoked(_)) => {
+                if let Err(e) = persist_revocation(
+                    &mut state,
+                    trial_verifier.max_revision,
+                    &client,
+                    &args.state_path,
+                ) {
+                    anyhow::bail!(
+                        "node revoked from network (and failed to invalidate cached state: {e:#})"
+                    );
+                }
+                anyhow::bail!(
+                    "node revoked from network: controller reported this member is revoked"
+                );
             }
             Err(e) => {
                 warn!(error = %e, "controller unreachable on startup; trying cached snapshot");
@@ -521,7 +537,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         fast_sink: Some(fast_sink.0.clone()),
         inbound: inbound_tx.clone(),
     }
-    .start();
+    .start_with_drops(datagram_drops.clone());
     sync_peer_sessions(
         &warm,
         &redial,
@@ -572,6 +588,8 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let (expiry, mut deadlines) = watch::channel(initial_snapshot.expires_at);
     let (network, mut changes) = watch::channel(());
     let (stop, mut stopped) = watch::channel(false);
+    let (revoked, mut revoked_rx) = watch::channel::<Option<String>>(None);
+    let revoked_flag = Arc::new(AtomicBool::new(false));
     let (replace, mut replacements) =
         mpsc::channel::<(Option<MeshTun>, oneshot::Sender<Result<()>>)>(1);
     let (finished, done) = watch::channel(None);
@@ -581,6 +599,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             takeover: takeover.clone(),
             sessions: sessions.clone(),
             draining: draining.clone(),
+            policy_expired: policy_expired.clone(),
+            revoked_flag: revoked_flag.clone(),
+            identity: identity.clone(),
             local_node_id,
             boot_epoch,
             endpoints: cached.clone(),
@@ -600,6 +621,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
         power,
         network,
         stop,
+        revoked,
         replace,
         done,
     };
@@ -707,7 +729,6 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         }
                         Ok(()) = publish_changes.changed() => {},
                     }
-                    #[cfg(target_os = "windows")]
                     {
                         let _guard = policy_lock.lock().await;
                         let configured_exit = *exit_node.read().await;
@@ -720,7 +741,12 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                             resolve_exit_node(local_node_id, configured_exit, &routing_snap);
                         let current_exit = routing_table.read().await.exit_node();
                         let needs_cleanup = exit_policy.cleanup_pending.load(Ordering::Acquire);
-                        if effective_exit.is_some() || current_exit.is_some() || needs_cleanup {
+                        let should_reconcile = if cfg!(target_os = "windows") {
+                            effective_exit.is_some() || current_exit.is_some() || needs_cleanup
+                        } else {
+                            needs_cleanup
+                        };
+                        if should_reconcile {
                             if let Ok(mut next_rt) =
                                 build_routing_table(&routing_snap, effective_exit)
                             {
@@ -736,7 +762,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                         *routing_table.write().await = next_rt;
                                     }
                                     Err(e) => {
-                                        warn!(error = %e, "failed to refresh Windows exit routes after gateway check");
+                                        warn!(error = %e, "failed to refresh exit routes during periodic check");
                                     }
                                 }
                             }
@@ -754,8 +780,24 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                     // 1. Publish own local physical candidates (excluding loopback & own TUN)
                     let own_cands =
                         discover_local_candidates(advertised, mapped, filter, actual_quic_port, actual_tcp_port, now);
-                    if let Err(e) = client.put_endpoints(&uuid_hex, local_node_id, own_cands, endpoint_ttl).await {
-                        debug!(error = %e, "put_endpoints failed (controller may be offline)");
+                    match client.put_endpoints(&uuid_hex, local_node_id, own_cands, endpoint_ttl).await {
+                        Ok(()) => {}
+                        Err(mesh_control::ControlError::MemberRevoked(_)) => {
+                            return enforce_runtime_revocation(
+                                &sessions,
+                                &saved_state,
+                                verifier.max_revision,
+                                &client,
+                                &args.state_path,
+                                &policy_expired,
+                                &revoked_flag,
+                                "put_endpoints 410",
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            debug!(error = %e, "put_endpoints failed (controller may be offline)");
+                        }
                     }
 
                     // 2. Poll signed snapshot & enforce anti-rollback / revocation / expiry
@@ -765,22 +807,18 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                             match signed.verify(&network_id.key(), Utc::now().timestamp(), Some(&mut trial_verifier)) {
                             Ok(new_snap) => {
                                 let Some(local_member) = new_snap.member_by_node_id(&local_node_id) else {
-                                    warn!("THIS NODE WAS REVOKED! Persisting revocation & tearing down all sessions & routes.");
                                     verifier = trial_verifier;
-                                    let persist_res = {
-                                        let mut state = saved_state.lock().await;
-                                        persist_revocation(
-                                            &mut state,
-                                            verifier.max_revision,
-                                            &client,
-                                            &args.state_path,
-                                        )
-                                    };
-                                    policy_expired.store(true, Ordering::Relaxed);
-                                    if let Err(e) = persist_res {
-                                        anyhow::bail!("node revoked from network (and failed to invalidate cached state: {e:#})");
-                                    }
-                                    anyhow::bail!("node revoked from network");
+                                    return enforce_runtime_revocation(
+                                        &sessions,
+                                        &saved_state,
+                                        verifier.max_revision,
+                                        &client,
+                                        &args.state_path,
+                                        &policy_expired,
+                                        &revoked_flag,
+                                        "removed from snapshot",
+                                    )
+                                    .await;
                                 };
 
                                 // Validate subnet routes BEFORE advancing verifier or mutating any state (H-04).
@@ -790,12 +828,18 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                     continue;
                                 }
 
-                                verifier = trial_verifier;
-                                policy_issued_at.store(new_snap.issued_at, Ordering::Relaxed);
-                                expiry.send_replace(new_snap.expires_at);
-                                policy_expired.store(false, Ordering::Relaxed);
                                 {
                                     let mut state = saved_state.lock().await;
+                                    // Terminal revocation guard: never restore cached_snapshot or clear
+                                    // policy_expired if an auxiliary caller (e.g. upgrade agent) has already
+                                    // transitioned this node into revoked state.
+                                    if revoked_flag.load(Ordering::SeqCst) {
+                                        anyhow::bail!("node revoked from network");
+                                    }
+                                    verifier = trial_verifier;
+                                    policy_issued_at.store(new_snap.issued_at, Ordering::Relaxed);
+                                    expiry.send_replace(new_snap.expires_at);
+                                    policy_expired.store(false, Ordering::SeqCst);
                                     let prev_rev = state.max_revision;
                                     let prev_addr = state.control_addr;
                                     let prev_alts = state.control_alternatives.clone();
@@ -913,6 +957,9 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                                         *local_vip.write().await = new_v4;
                                         *local_ips.write().await = effective_local_ips.clone();
                                         let mut state = saved_state.lock().await;
+                                        if revoked_flag.load(Ordering::SeqCst) {
+                                            anyhow::bail!("node revoked from network");
+                                        }
                                         let desired_v4 = (!new_v4.is_unspecified()).then_some(new_v4);
                                         if state.virtual_ip != desired_v4 {
                                             state.virtual_ip = desired_v4;
@@ -1033,10 +1080,39 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                             Err(e) => warn!(error = %e, "rejected invalid/rollback snapshot"),
                         }
                         }
+                        Err(mesh_control::ControlError::MemberRevoked(_)) => {
+                            return enforce_runtime_revocation(
+                                &sessions,
+                                &saved_state,
+                                verifier.max_revision,
+                                &client,
+                                &args.state_path,
+                                &policy_expired,
+                                &revoked_flag,
+                                "get_snapshot 410",
+                            )
+                            .await;
+                        }
                         Err(e) => debug!(error = %e, "snapshot poll failed"),
                     }
 
-                    let latest = client.get_endpoints(&uuid_hex).await;
+                    let latest = match client.get_endpoints(&uuid_hex).await {
+                        Ok(all) => Ok(all),
+                        Err(mesh_control::ControlError::MemberRevoked(_)) => {
+                            return enforce_runtime_revocation(
+                                &sessions,
+                                &saved_state,
+                                verifier.max_revision,
+                                &client,
+                                &args.state_path,
+                                &policy_expired,
+                                &revoked_flag,
+                                "get_endpoints 410",
+                            )
+                            .await;
+                        }
+                        Err(e) => Err(e),
+                    };
                     {
                         let sessions = sessions.read().await;
                         endpoints.send_if_modified(|cache| {
@@ -1059,21 +1135,35 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         });
                     }
 
-                    crate::forwarding::refresh_topology(
-                        &client,
-                        &uuid_hex,
-                        local_node_id,
-                        allow_relay && !draining.load(Ordering::Acquire),
-                        relay_up_mbps,
-                        relay_down_mbps,
-                        topology_ttl,
-                        &sessions,
-                        &vip_to_node,
-                        &tag_to_node,
-                        &topology_router,
-                        &mut cached_topology_reports,
-                    )
-                    .await;
+                    if let Err(mesh_control::ControlError::MemberRevoked(_)) =
+                        crate::forwarding::refresh_topology(
+                            &client,
+                            &uuid_hex,
+                            local_node_id,
+                            allow_relay && !draining.load(Ordering::Acquire),
+                            relay_up_mbps,
+                            relay_down_mbps,
+                            topology_ttl,
+                            &sessions,
+                            &vip_to_node,
+                            &tag_to_node,
+                            &topology_router,
+                            &mut cached_topology_reports,
+                        )
+                        .await
+                    {
+                        return enforce_runtime_revocation(
+                            &sessions,
+                            &saved_state,
+                            verifier.max_revision,
+                            &client,
+                            &args.state_path,
+                            &policy_expired,
+                            &revoked_flag,
+                            "topology 410",
+                        )
+                        .await;
+                    }
                     policy_revision.fetch_add(1, Ordering::Release);
                 }
             };
@@ -1177,6 +1267,13 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             };
             tokio::select! {
                 _ = stopped.changed() => Ok(()),
+                _ = revoked_rx.changed() => {
+                    let msg = revoked_rx
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| "node revoked from network".into());
+                    Err(anyhow!("{msg}"))
+                }
                 _ = probes => Ok(()),
                 _ = enforce_expiry => Ok(()),
                 _ = reconfigure => Ok(()),
@@ -1187,7 +1284,12 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             }
         }
         .await;
-        policy_expired.store(true, Ordering::Relaxed);
+        policy_expired.store(true, Ordering::SeqCst);
+        if revoked_flag.load(Ordering::SeqCst) {
+            // Barrier: ensure any concurrent auxiliary revocation (e.g. upgrade agent) has
+            // finished persisting `cached_snapshot = None` to disk before runtime exits.
+            let _ = saved_state.lock().await;
+        }
         for (_, session) in sessions.write().await.drain() {
             session.close_all_paths("node stopped").await;
         }
@@ -1213,6 +1315,42 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     });
     Ok(handle)
 }
+#[allow(clippy::too_many_arguments)]
+async fn enforce_runtime_revocation(
+    sessions: &RwLock<HashMap<NodeId, Arc<PeerSession>>>,
+    saved_state: &tokio::sync::Mutex<NodeNetworkState>,
+    revoked_revision: u64,
+    client: &ControlClient,
+    state_path: &std::path::Path,
+    policy_expired: &AtomicBool,
+    revoked_flag: &AtomicBool,
+    source: &str,
+) -> Result<()> {
+    warn!(
+        source,
+        "THIS NODE WAS REVOKED! Persisting revocation, revoking all peer sessions, and exiting."
+    );
+    // Serialize terminal-state transition (`revoked_flag`, `policy_expired`) AND disk cache
+    // invalidation strictly inside `saved_state` lock so no concurrent snapshot commit can ever
+    // clear `policy_expired`, restore `cached_snapshot`, or exit before invalidation completes.
+    let persist_res = {
+        let mut state = saved_state.lock().await;
+        revoked_flag.store(true, Ordering::SeqCst);
+        policy_expired.store(true, Ordering::SeqCst);
+        let rev = state.max_revision.max(revoked_revision);
+        persist_revocation(&mut state, rev, client, state_path)
+    };
+    let active_sessions: Vec<Arc<PeerSession>> =
+        sessions.read().await.values().cloned().collect();
+    for sess in active_sessions {
+        sess.revoke("local node revoked").await;
+    }
+    if let Err(e) = persist_res {
+        anyhow::bail!("node revoked from network (and failed to invalidate cached state: {e:#})");
+    }
+    anyhow::bail!("node revoked from network")
+}
+
 fn persist_revocation(
     state: &mut NodeNetworkState,
     revoked_revision: u64,
@@ -1327,8 +1465,8 @@ async fn sync_peer_sessions(
     };
     for revoked_id in to_remove {
         if let Some(sess) = sessions.write().await.remove(&revoked_id) {
-            info!(%revoked_id, "peer revoked; closing all paths immediately");
-            sess.close_all_paths("peer revoked").await;
+            info!(%revoked_id, "peer revoked; revoking session and closing all paths immediately");
+            sess.revoke("peer revoked").await;
         }
     }
 

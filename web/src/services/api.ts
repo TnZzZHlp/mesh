@@ -56,8 +56,13 @@ export function networkApi(uuid: string) {
   return {
     onboarding: () => request<Invite>('onboarding' + query),
     manifest: async () => {
-      const response = await fetch('/api/manifest' + query, { cache: 'no-store' })
-      if (!response.ok) throw new ApiError(response.status, (await response.json()).error)
+      const response = await fetch('/api/manifest' + query, { credentials: 'same-origin', cache: 'no-store' })
+      if (!response.ok) {
+        const raw = await response.text()
+        let message = response.statusText
+        try { message = JSON.parse(raw).error || message } catch { if (raw) message = raw.slice(0, 200) }
+        throw new ApiError(response.status, message || '下载清单失败')
+      }
       return response.blob()
     },
     overview: () => request<Overview>('overview' + query),
@@ -72,15 +77,15 @@ export function networkApi(uuid: string) {
         { name }
       ),
     approve: (id: string, fixed_ips?: string[]) =>
-      change('members/' + id + '/approve', fixed_ips?.length ? { fixed_ips } : {}),
-    revoke: (id: string) => change('members/' + id + '/revoke'),
+      change('members/' + encodeURIComponent(id) + '/approve', fixed_ips?.length ? { fixed_ips } : {}),
+    revoke: (id: string) => change('members/' + encodeURIComponent(id) + '/revoke'),
     restore: (id: string, fixed_ips?: string[]) =>
-      change('members/' + id + '/restore', fixed_ips?.length ? { fixed_ips } : {}),
+      change('members/' + encodeURIComponent(id) + '/restore', fixed_ips?.length ? { fixed_ips } : {}),
     updateMember: (id: string, nickname: string, roles: MemberRole[], managed_ips?: string[]) =>
-      change('members/' + id + '/update', { nickname, roles, managed_ips }),
+      change('members/' + encodeURIComponent(id) + '/update', { nickname, roles, managed_ips }),
     autoAssignMemberIps: (id: string, current_ips?: string[]) =>
       post<{ ok: boolean; added_ips?: string[]; managed_ips?: string[]; revision?: number }>(
-        'members/' + id + '/auto-assign' + query,
+        'members/' + encodeURIComponent(id) + '/auto-assign' + query,
         current_ips !== undefined ? { dry_run: true, current_ips } : { dry_run: false }
       ),
     setPeerPath: (rule: PeerPathOverride, bidirectional: boolean) => change('peer-paths/set', { ...rule, bidirectional }),

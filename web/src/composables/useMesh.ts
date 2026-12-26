@@ -28,6 +28,9 @@ export function useMesh(onAuthLost: () => void) {
   const rates = ref(sample([]))
   let pollTimer: number | undefined
   let pendingTopology: Promise<void> | undefined
+  let loadSeq = 0
+
+  const isAuthError = (e: unknown) => e instanceof ApiError && (e.status === 401 || e.status === 403)
 
   const api = computed(() => networkApi(selected.value))
 
@@ -54,27 +57,34 @@ export function useMesh(onAuthLost: () => void) {
     try { localStorage.setItem(STORAGE_KEY, uuid) } catch {}
   }
 
+  async function reloadState(seq: number) {
+    const netRes = await networks()
+    if (seq !== loadSeq) return
+    choices.value = netRes.networks
+    const target = choices.value.find(n => n.network_uuid === selected.value) ?? choices.value[0]
+    setSelected(target?.network_uuid ?? '')
+    if (target) {
+      const [snap, memRes] = await Promise.all([api.value.overview(), api.value.members()])
+      if (seq !== loadSeq) return
+      overview.value = snap
+      members.value = memRes.members.map(m =>
+        m.status === 'approved' && !m.virtual_ip && !(m.managed_ips?.length) ? { ...m, status: 'revoked' } : m
+      )
+    }
+    initialized.value = true
+  }
+
   async function run(action?: () => Promise<unknown>, successMessage?: string): Promise<boolean> {
-    if (busy.value) return false
+    if (action && busy.value) return false
+    const seq = ++loadSeq
     busy.value = true
     try {
       await action?.()
-      const netRes = await networks()
-      choices.value = netRes.networks
-      const target = choices.value.find(n => n.network_uuid === selected.value) ?? choices.value[0]
-      setSelected(target?.network_uuid ?? '')
-      if (target) {
-        const [snap, memRes] = await Promise.all([api.value.overview(), api.value.members()])
-        overview.value = snap
-        members.value = memRes.members.map(m =>
-          m.status === 'approved' && !m.virtual_ip && !(m.managed_ips?.length) ? { ...m, status: 'revoked' } : m
-        )
-      }
-      initialized.value = true
+      await reloadState(seq)
       if (successMessage) toast.success(successMessage)
       return true
     } catch (e) {
-      if (e instanceof ApiError && [401, 403].includes(e.status)) {
+      if (isAuthError(e)) {
         onAuthLost()
       } else {
         toast.error(e instanceof Error ? e.message : String(e))
@@ -82,41 +92,52 @@ export function useMesh(onAuthLost: () => void) {
       initialized.value = true
       return false
     } finally {
-      busy.value = false
+      if (seq === loadSeq) busy.value = false
     }
   }
 
   async function saveLocalPath(target: string, relays?: string[]) {
-    return run(async () => {
+    const ok = await run(async () => {
       if (relays) await setLocalPathOverride(target, relays)
       else await clearLocalPathOverride(target)
-      await pendingTopology
-      await refreshTopology()
     }, relays ? '本机策略已保存' : '已清除本机覆盖')
+    if (ok) void refreshTopology(true)
+    return ok
   }
 
-  function refreshTopology() {
-    pendingTopology ??= loadTopology().finally(() => { pendingTopology = undefined })
-    return pendingTopology
+  let topologyGen = 0
+
+  function refreshTopology(force = false) {
+    if (pendingTopology && !force) return pendingTopology
+    const prev = pendingTopology
+    const run: Promise<void> = (prev ? prev.catch(() => {}).then(() => loadTopology()) : loadTopology())
+      .finally(() => {
+        if (pendingTopology === run) pendingTopology = undefined
+      })
+    pendingTopology = run
+    return run
   }
 
   async function loadTopology() {
+    const gen = ++topologyGen
     topologyLoading.value = true
     try {
       const [res, routing] = await Promise.all([peers(), topologyRoutes().catch(() => undefined)])
+      if (gen !== topologyGen) return
       routes.value = routing?.routes ?? []
       rates.value = sample(res.peers)
       topology.value = res
       topologyUpdated.value = new Date().toLocaleTimeString()
       topologyError.value = res.daemon_online === false ? (res.error || '守护进程离线') : ''
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) {
+      if (gen !== topologyGen) return
+      if (isAuthError(e)) {
         onAuthLost()
       } else {
         topologyError.value = e instanceof Error ? e.message : String(e)
       }
     } finally {
-      topologyLoading.value = false
+      if (gen === topologyGen) topologyLoading.value = false
     }
   }
 
@@ -140,9 +161,9 @@ export function useMesh(onAuthLost: () => void) {
   }
 
   function switchNetwork(uuid: string) {
-    if (busy.value || uuid === selected.value) return
+    if (uuid === selected.value) return
     setSelected(uuid)
-    run()
+    void run()
   }
 
   async function handleCreateNetwork(payload: CreateNetworkPayload) {
@@ -211,6 +232,7 @@ export function useMesh(onAuthLost: () => void) {
     handleUpdateMtu,
     handleAddPasskey,
     handleDeletePasskey,
+    handleAuthLost: onAuthLost,
     init,
   }
 }

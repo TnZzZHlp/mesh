@@ -221,11 +221,17 @@ internal class SystemMonitor(
             connectivity.registerNetworkCallback(wifiRequest, wifiCallback)
             wifiListening = true
         }
-        context.registerReceiver(receiver, IntentFilter().apply {
+        val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
-        })
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            context.registerReceiver(receiver, filter)
+        }
         registered = true
         updateNetwork()
         updatePower()

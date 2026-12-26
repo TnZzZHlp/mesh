@@ -632,7 +632,7 @@ async function submitRenameNet() {
                                 {{ n.name || "未命名网络" }}
                             </td>
                             <td class="mono muted" :title="n.network_id">
-                                {{ n.network_id.slice(0, 18) }}…
+                                {{ (n.network_id || n.network_uuid).slice(0, 18) }}…
                             </td>
                             <td class="mono">
                                 {{ n.active_members }} / {{ n.pending_members }}

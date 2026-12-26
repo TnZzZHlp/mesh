@@ -328,14 +328,25 @@ impl QuicTransport {
         })
     }
 
-    pub async fn accept(&self, required_inner_mtu: u16) -> Result<QuicPeerConn, TransportError> {
-        let incoming = self
-            .endpoint
+    /// Accept the next raw incoming QUIC connection without blocking on handshake completion.
+    pub async fn accept_incoming(&self) -> Result<quinn::Incoming, TransportError> {
+        self.endpoint
             .accept()
             .await
-            .ok_or_else(|| TransportError::Closed("quic endpoint closed".into()))?;
-        let conn = incoming
+            .ok_or_else(|| TransportError::Closed("quic endpoint closed".into()))
+    }
+
+    /// Complete the QUIC handshake, certificate identity verification, MTU check, and control stream
+    /// acceptance for an incoming connection with a bounded timeout to prevent slow-handshake DoS.
+    pub async fn finish_accept(
+        &self,
+        incoming: quinn::Incoming,
+        required_inner_mtu: u16,
+    ) -> Result<QuicPeerConn, TransportError> {
+        const ACCEPT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+        let conn = tokio::time::timeout(ACCEPT_HANDSHAKE_TIMEOUT, incoming)
             .await
+            .map_err(|_| TransportError::Tls("quic accept handshake timed out".into()))?
             .map_err(|e| TransportError::Tls(format!("quic accept handshake failed: {e}")))?;
 
         let peer_node_id = extract_quic_peer_node_id(&conn)?;
@@ -352,10 +363,14 @@ impl QuicTransport {
             });
         }
 
-        let (ctrl_send, ctrl_recv) = conn
-            .accept_bi()
-            .await
-            .map_err(|e| TransportError::Closed(format!("quic accept control stream: {e}")))?;
+        let (ctrl_send, ctrl_recv) =
+            tokio::time::timeout(ACCEPT_HANDSHAKE_TIMEOUT, conn.accept_bi())
+                .await
+                .map_err(|_| {
+                    conn.close(3u32.into(), b"control stream timeout");
+                    TransportError::Closed("quic accept control stream timed out".into())
+                })?
+                .map_err(|e| TransportError::Closed(format!("quic accept control stream: {e}")))?;
 
         let local_port = self.endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
         Ok(QuicPeerConn {
@@ -365,6 +380,11 @@ impl QuicTransport {
             ctrl_send: Arc::new(Mutex::new(ctrl_send)),
             ctrl_recv: Arc::new(Mutex::new(ctrl_recv)),
         })
+    }
+
+    pub async fn accept(&self, required_inner_mtu: u16) -> Result<QuicPeerConn, TransportError> {
+        let incoming = self.accept_incoming().await?;
+        self.finish_accept(incoming, required_inner_mtu).await
     }
 }
 

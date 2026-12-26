@@ -32,8 +32,10 @@ pub(super) fn unpack(
     if hdr.gso_size == 0 || at + 2 > ip.len() {
         return Err(invalid());
     }
+    const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+    let gso_type = hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
     let version = ip[0] >> 4;
-    let transport = match (version, hdr.gso_type) {
+    let transport = match (version, gso_type) {
         (4 | 6, VIRTIO_NET_HDR_GSO_UDP_L4) => 8,
         (4, VIRTIO_NET_HDR_GSO_TCPV4) | (6, VIRTIO_NET_HDR_GSO_TCPV6) => {
             let n = usize::from(ip.get(start + 12).ok_or_else(invalid)? >> 4) * 4;
@@ -47,6 +49,7 @@ pub(super) fn unpack(
     if start + transport > ip.len() {
         return Err(invalid());
     }
-    hdr.hdr_len = (start + transport) as u16;
+    hdr.gso_type = gso_type;
+    hdr.hdr_len = u16::try_from(start + transport).map_err(|_| invalid())?;
     tun_rs::gso_split(ip, hdr, buffers, sizes, 0, version == 6)
 }

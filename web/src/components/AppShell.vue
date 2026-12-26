@@ -41,7 +41,14 @@ const networkOptions = computed(() =>
 <template>
   <div class="shell">
     <aside class="sidebar">
-      <div class="sidebar-brand" @click="navigate('overview')">
+      <div
+        class="sidebar-brand"
+        role="button"
+        tabindex="0"
+        @click="navigate('overview')"
+        @keydown.enter.prevent="navigate('overview')"
+        @keydown.space.prevent="navigate('overview')"
+      >
         <svg width="24" height="24" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
           <path d="M16 2 29 9.5v13L16 30 3 22.5v-13Z M3 9.5 16 17l13-7.5M16 17v13M3 22.5 16 2l13 20.5Z" />
         </svg>

@@ -371,3 +371,75 @@ fn reverse_only_severe_loss_keeps_direct() {
         assert!(router.routes()[&id(3)].is_direct);
     }
 }
+
+#[test]
+fn legacy_relay_does_not_suppress_working_v2_relay() {
+    let mut router = TopologyRouter::new(id(1), vip(1));
+    let mut legacy_relay = node(2, vec![link(1, 5.), link(4, 5.)]);
+    legacy_relay.supports_forward_v2 = false;
+    let v2_relay = node(3, vec![link(1, 20.), link(4, 20.)]);
+    let dest = node(4, vec![link(2, 5.), link(3, 20.)]);
+    router.update(
+        vec![legacy_relay, v2_relay, dest],
+        vec![link(2, 5.), link(3, 20.)],
+    );
+    let route = &router.routes()[&id(4)];
+    assert!(route.available);
+    assert!(route.all_hops_support_v2);
+    assert_eq!(route.next_hop_node_id, id(3));
+    assert!(matches!(
+        router.resolve_forward_v2(id(4), vip(1)),
+        RouteDecisionV2::Forward { next_hop, header_v2: Some(_), header_v1: None } if next_hop == id(3)
+    ));
+
+    // Manual override forcing traffic through the legacy relay must be marked unavailable & blocked.
+    router.set_manual_overrides(HashMap::from([(
+        id(4),
+        ManualOverride {
+            relays: vec![id(2)],
+            source: ManualPathSource::Local,
+        },
+    )]));
+    assert!(!router.routes()[&id(4)].available);
+    assert_eq!(
+        router.resolve_forward_v2(id(4), vip(1)),
+        RouteDecisionV2::Blocked
+    );
+}
+
+#[test]
+fn retained_route_immediately_fails_over_when_relay_drops_v2_support() {
+    let start = Instant::now();
+    let mut router = TopologyRouter::new(id(1), vip(1));
+    let relay_a_v2 = node(2, vec![link(1, 5.), link(4, 5.)]);
+    let relay_b_v2 = node(3, vec![link(1, 30.), link(4, 30.)]);
+    let dest = node(4, vec![link(2, 5.), link(3, 30.)]);
+
+    // Initially relay A is cheaper and V2-capable, so it is selected.
+    router.update_at(
+        vec![relay_a_v2.clone(), relay_b_v2.clone(), dest.clone()],
+        vec![link(2, 5.), link(3, 30.)],
+        start,
+    );
+    assert_eq!(router.routes()[&id(4)].next_hop_node_id, id(2));
+    assert!(router.routes()[&id(4)].all_hops_support_v2);
+
+    // 1 second later (well inside hysteresis cooldown and with relay A still cheaper),
+    // relay A stops advertising ForwardV2 support. Retained selection MUST immediately fail over
+    // to V2-capable relay B instead of remaining stuck on incompatible relay A.
+    let mut relay_a_legacy = relay_a_v2;
+    relay_a_legacy.supports_forward_v2 = false;
+    router.update_at(
+        vec![relay_a_legacy, relay_b_v2, dest],
+        vec![link(2, 5.), link(3, 30.)],
+        start + Duration::from_secs(1),
+    );
+    let route = &router.routes()[&id(4)];
+    assert!(route.available);
+    assert!(route.all_hops_support_v2);
+    assert_eq!(route.next_hop_node_id, id(3));
+    assert!(matches!(
+        router.resolve_forward_v2(id(4), vip(1)),
+        RouteDecisionV2::Forward { next_hop, header_v2: Some(_), header_v1: None } if next_hop == id(3)
+    ));
+}

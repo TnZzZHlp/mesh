@@ -23,8 +23,10 @@ fn sum_avx2(data: &[u8]) -> u32 {
     }
     let lanes: [i32; 8] = unsafe { std::mem::transmute(total) };
     let bias = blocks.len() as i64 * 16 * 32768;
-    let partial = bias + lanes.into_iter().map(i64::from).sum::<i64>();
-    fold(u16::from_be(fold(partial as u32)) as u32 + scalar_sum(tail)) as u32
+    let partial = (bias + lanes.into_iter().map(i64::from).sum::<i64>()) as u64;
+    let folded_hi = (partial & 0xffff_ffff) + (partial >> 32);
+    let folded32 = ((folded_hi & 0xffff_ffff) + (folded_hi >> 32)) as u32;
+    fold(u16::from_be(fold(folded32)) as u32 + scalar_sum(tail)) as u32
 }
 
 #[inline]

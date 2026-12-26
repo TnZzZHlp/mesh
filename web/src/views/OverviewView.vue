@@ -109,14 +109,28 @@ async function copyJoinCmd() {
 
     <!-- Quick Navigation Summary -->
     <div class="split-2">
-      <section class="card clickable-card" @click="navigate('routes')">
+      <section
+        class="card clickable-card"
+        role="button"
+        tabindex="0"
+        @click="navigate('routes')"
+        @keydown.enter.prevent="navigate('routes')"
+        @keydown.space.prevent="navigate('routes')"
+      >
         <div class="card-head">
           <h2>子网路由</h2>
           <span class="mono muted">{{ mesh.overview.value.routes.length }} 条</span>
         </div>
         <p class="sub">管理经由单一网关暴露的内网 CIDR 与 SNAT 策略。</p>
       </section>
-      <section class="card clickable-card" @click="navigate('settings')">
+      <section
+        class="card clickable-card"
+        role="button"
+        tabindex="0"
+        @click="navigate('settings')"
+        @keydown.enter.prevent="navigate('settings')"
+        @keydown.space.prevent="navigate('settings')"
+      >
         <div class="card-head">
           <h2>通行密钥 (Passkeys)</h2>
           <span class="mono muted">{{ mesh.overview.value.passkeys.length }} 把</span>

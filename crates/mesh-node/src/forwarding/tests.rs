@@ -344,7 +344,7 @@ async fn legacy_first_hop_uses_only_live_control_probe_and_topology() {
                 allow_relay: true,
                 links: vec![link(c.node_id())],
                 updated_at: 0,
-                supports_forward_v2: false,
+                supports_forward_v2: true,
             },
             NodeLinkReport {
                 relay_up_mbps: None,
@@ -354,7 +354,7 @@ async fn legacy_first_hop_uses_only_live_control_probe_and_topology() {
                 allow_relay: false,
                 links: vec![],
                 updated_at: 0,
-                supports_forward_v2: false,
+                supports_forward_v2: true,
             },
         ],
         vec![link(b.node_id())],

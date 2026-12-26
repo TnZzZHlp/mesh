@@ -21,11 +21,13 @@ bindir=${MESH_BIN_DIR:-/usr/local/bin}
 case "$bindir" in /*) ;; *) echo 'MESH_BIN_DIR must be absolute' >&2; exit 1 ;; esac
 run_as=
 if [ "$(id -u)" != 0 ] && [ ! -w "$bindir" ]; then
+    command -v sudo >/dev/null || { echo "Need root privileges or sudo to install into $bindir" >&2; exit 1; }
     run_as=sudo
 fi
 $run_as mkdir -p "$bindir"
+[ ! -d "$bindir/mesh" ] || { echo "$bindir/mesh is a directory" >&2; exit 1; }
 staged=$($run_as mktemp "$bindir/.mesh.XXXXXXXX")
 trap '$run_as rm -f "$staged"' EXIT
 $run_as install -m 0755 "$binary" "$staged"
-$run_as mv -fT "$staged" "$bindir/mesh"
+$run_as mv -f "$staged" "$bindir/mesh"
 printf 'Installed %s/mesh\nStart: sudo %s/mesh host\nJoin: sudo %s/mesh join NETWORK_ID\n' "$bindir" "$bindir" "$bindir"

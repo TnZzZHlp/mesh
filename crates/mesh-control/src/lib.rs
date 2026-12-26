@@ -6,7 +6,7 @@ pub mod store;
 pub mod upgrade;
 
 pub use error::ControlError;
-pub use rpc::{ControlClient, ControlRpcRequest, ControlRpcResponse, serve_control_rpc};
+pub use rpc::{ControlClient, ControlRpcRequest, ControlRpcResponse, RpcAuth, serve_control_rpc};
 pub use store::{ControlStore, CreatedNetwork, JoinRequestRecord, NetworkSummary};
 
 #[cfg(test)]
@@ -418,7 +418,7 @@ mod tests {
                 .await
                 .unwrap();
 
-        let a = DeviceIdentity::from_secret_bytes([11u8; 32]);
+        let a = std::sync::Arc::new(DeviceIdentity::from_secret_bytes([11u8; 32]));
         let b = DeviceIdentity::from_secret_bytes([12u8; 32]);
         let r = DeviceIdentity::from_secret_bytes([69u8; 32]);
 
@@ -493,7 +493,27 @@ mod tests {
             a.node_id()
         );
 
-        client
+        // Unauthenticated client MUST be rejected on member-only RPCs
+        assert!(client.get_endpoints(&net.network_uuid_hex).await.is_err());
+        assert!(client.get_topology(&net.network_uuid_hex).await.is_err());
+        assert!(client.get_snapshot(&net.network_uuid_hex).await.is_err());
+
+        let authed_a = client.clone().with_identity(a.clone());
+        // Impersonation: member A signing for member B MUST be rejected
+        assert!(
+            authed_a
+                .put_endpoints(&net.network_uuid_hex, b.node_id(), vec![], 60)
+                .await
+                .is_err()
+        );
+        assert!(
+            authed_a
+                .report_links(&net.network_uuid_hex, b.node_id(), true, None, None, vec![], 30)
+                .await
+                .is_err()
+        );
+
+        authed_a
             .put_endpoints(
                 &net.network_uuid_hex,
                 a.node_id(),
@@ -507,10 +527,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let cands = client.get_endpoints(&net.network_uuid_hex).await.unwrap();
+        let cands = authed_a.get_endpoints(&net.network_uuid_hex).await.unwrap();
         assert_eq!(cands.len(), 1);
 
-        client
+        authed_a
             .report_links(
                 &net.network_uuid_hex,
                 a.node_id(),
@@ -530,7 +550,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let reports = client.get_topology(&net.network_uuid_hex).await.unwrap();
+        let reports = authed_a.get_topology(&net.network_uuid_hex).await.unwrap();
         assert_eq!(reports[0].virtual_ip, ip_a);
         assert_eq!(reports[0].relay_up_mbps, Some(5.));
         assert_eq!(reports[0].relay_down_mbps, None);
@@ -544,6 +564,82 @@ mod tests {
             client
                 .issue_or_renew_credentials(&net.network_uuid_hex, &a)
                 .await
+                .is_err()
+        );
+        // Revoked member MUST receive explicit MemberRevoked (410) without leaking active snapshots/endpoints
+        assert!(matches!(
+            authed_a.get_snapshot(&net.network_uuid_hex).await,
+            Err(ControlError::MemberRevoked(_))
+        ));
+        assert!(matches!(
+            authed_a.get_endpoints(&net.network_uuid_hex).await,
+            Err(ControlError::MemberRevoked(_))
+        ));
+        assert!(matches!(
+            authed_a.get_topology(&net.network_uuid_hex).await,
+            Err(ControlError::MemberRevoked(_))
+        ));
+
+        // Replay & out-of-order nonce protection on active member B
+        let now = chrono::Utc::now().timestamp();
+        let payload_b = mesh_protocol::cbor::to_deterministic_cbor(&(
+            &net.network_uuid_hex,
+            b.node_id(),
+            now,
+            100u64,
+            &("put_endpoints", Vec::<EndpointCandidate>::new(), 60u32),
+        ))
+        .unwrap();
+        let sig_b = b.sign_domain(b"mesh-rpc-auth-v1", &payload_b);
+        store
+            .verify_active_member_rpc_auth(
+                &net.network_uuid_hex,
+                &b.node_id(),
+                now,
+                100,
+                "put_endpoints",
+                true,
+                &sig_b,
+                &payload_b,
+            )
+            .unwrap();
+        // Exact replay (nonce == 100) MUST fail
+        assert!(
+            store
+                .verify_active_member_rpc_auth(
+                    &net.network_uuid_hex,
+                    &b.node_id(),
+                    now,
+                    100,
+                    "put_endpoints",
+                    true,
+                    &sig_b,
+                    &payload_b,
+                )
+                .is_err()
+        );
+        // Out-of-order older nonce (nonce == 99) MUST fail
+        let older_payload = mesh_protocol::cbor::to_deterministic_cbor(&(
+            &net.network_uuid_hex,
+            b.node_id(),
+            now,
+            99u64,
+            &("put_endpoints", Vec::<EndpointCandidate>::new(), 60u32),
+        ))
+        .unwrap();
+        let older_sig = b.sign_domain(b"mesh-rpc-auth-v1", &older_payload);
+        assert!(
+            store
+                .verify_active_member_rpc_auth(
+                    &net.network_uuid_hex,
+                    &b.node_id(),
+                    now,
+                    99,
+                    "put_endpoints",
+                    true,
+                    &older_sig,
+                    &older_payload,
+                )
                 .is_err()
         );
     }
@@ -568,5 +664,98 @@ mod tests {
             .verify(&net.network_id.key(), now + 5, Some(&mut verifier))
             .unwrap();
         assert_eq!(v1.revision, v2.revision);
+    }
+
+    #[test]
+    fn persistent_atomic_rpc_nonces_survive_store_reopen_and_reject_stale_writes() {
+        let now = chrono::Utc::now().timestamp();
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-nonce-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("control.db");
+        let a = DeviceIdentity::generate();
+
+        let net_uuid = {
+            let store = ControlStore::open(&db_path).unwrap();
+            let net = store
+                .create_network("10.204.0.0/24", None, [0u8; 32])
+                .unwrap();
+            store
+                .ensure_member_approved(&net.network_uuid_hex, &a, Some("a".into()), vec![])
+                .unwrap();
+
+            let cands_new = vec![EndpointCandidate {
+                addr: "198.51.100.10:51820".parse().unwrap(),
+                transport: mesh_protocol::CandidateTransport::Quic,
+                observed_at: now,
+                ttl_secs: 60,
+            }];
+            let payload_101 = mesh_protocol::cbor::to_deterministic_cbor(&(
+                &net.network_uuid_hex,
+                a.node_id(),
+                now,
+                101u64,
+                &("put_endpoints", &cands_new, 60u32),
+            ))
+            .unwrap();
+            let sig_101 = a.sign_domain(b"mesh-rpc-auth-v1", &payload_101);
+            store
+                .put_candidates_authed(
+                    &net.network_uuid_hex,
+                    &a.node_id(),
+                    now,
+                    101,
+                    &sig_101,
+                    &payload_101,
+                    cands_new,
+                    60,
+                )
+                .unwrap();
+            net.network_uuid_hex
+        };
+
+        // Reopen DB from disk (simulating controller restart): older nonce 100 MUST still fail
+        // and MUST NOT overwrite the newer candidates committed under nonce 101.
+        let reopened = ControlStore::open(&db_path).unwrap();
+        let cands_old = vec![EndpointCandidate {
+            addr: "198.51.100.99:51820".parse().unwrap(),
+            transport: mesh_protocol::CandidateTransport::Quic,
+            observed_at: now,
+            ttl_secs: 60,
+        }];
+        let payload_100 = mesh_protocol::cbor::to_deterministic_cbor(&(
+            &net_uuid,
+            a.node_id(),
+            now,
+            100u64,
+            &("put_endpoints", &cands_old, 60u32),
+        ))
+        .unwrap();
+        let sig_100 = a.sign_domain(b"mesh-rpc-auth-v1", &payload_100);
+        assert!(
+            reopened
+                .put_candidates_authed(
+                    &net_uuid,
+                    &a.node_id(),
+                    now,
+                    100,
+                    &sig_100,
+                    &payload_100,
+                    cands_old,
+                    60,
+                )
+                .is_err()
+        );
+        let stored = reopened.get_candidates(&net_uuid).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0].1[0].addr,
+            "198.51.100.10:51820".parse::<std::net::SocketAddr>().unwrap()
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

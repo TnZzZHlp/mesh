@@ -1,5 +1,6 @@
 export interface Status {
   setup_required: boolean
+  setup_token_required?: boolean
   authenticated: boolean
   passkeys_count: number
   rp_id: string

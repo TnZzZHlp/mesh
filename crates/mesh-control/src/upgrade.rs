@@ -12,11 +12,44 @@ use std::{
 type Result<T> = std::result::Result<T, Error>;
 pub(crate) const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS releases(seq INTEGER PRIMARY KEY AUTOINCREMENT,net TEXT,version TEXT,manifest BLOB,UNIQUE(net,version));
+CREATE TABLE IF NOT EXISTS release_seq_counter(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS release_artifacts(net TEXT,version TEXT,target TEXT,filename TEXT,size INTEGER,PRIMARY KEY(net,version,target));
 CREATE TABLE IF NOT EXISTS node_upgrade_status(net TEXT,node TEXT,body TEXT,stamp INTEGER,PRIMARY KEY(net,node));
 CREATE TABLE IF NOT EXISTS upgrade_jobs(id INTEGER PRIMARY KEY,net TEXT,version TEXT,status TEXT,batch_size INTEGER,drain INTEGER,rollback INTEGER,started INTEGER);
 CREATE TABLE IF NOT EXISTS upgrade_job_targets(job INTEGER,node TEXT,batch INTEGER,phase TEXT,previous TEXT,issued INTEGER,manifest BLOB,PRIMARY KEY(job,node));
 CREATE TABLE IF NOT EXISTS upgrade_policy(net TEXT PRIMARY KEY,body TEXT);";
+
+fn next_release_seq(c: &Connection) -> Result<u64> {
+    let max_releases: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM releases", [], |r| {
+        r.get(0)
+    })?;
+    let has_sqlite_seq: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence')",
+        [],
+        |r| r.get(0),
+    )?;
+    let legacy_high_water: i64 = if has_sqlite_seq {
+        c.query_row(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='releases'), 0)",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let floor = max_releases.max(legacy_high_water);
+    c.execute(
+        "INSERT INTO release_seq_counter(id, seq) VALUES(1, ?1)
+         ON CONFLICT(id) DO UPDATE SET seq = MAX(release_seq_counter.seq, excluded.seq)",
+        params![floor],
+    )?;
+    let seq: i64 = c.query_row(
+        "UPDATE release_seq_counter SET seq = seq + 1 WHERE id = 1 RETURNING seq",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(seq as u64)
+}
 fn bad(e: impl std::fmt::Display) -> Error {
     Error::BadRequest(e.to_string())
 }
@@ -69,20 +102,39 @@ fn root(c: &Connection, n: &str) -> Result<DeviceIdentity> {
             .map_err(|_| bad("root key"))?,
     ))
 }
-fn active_key(c: &Connection, n: &str, node: &str) -> Result<[u8; 32]> {
-    let pk: String = c
+fn verify_active_member_sig(
+    c: &Connection,
+    n: &str,
+    node: &str,
+    domain: &[u8],
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    let sig: [u8; 64] = signature
+        .try_into()
+        .map_err(|_| Error::Unauthorized("invalid signature".into()))?;
+    let (status, pk): (String, String) = c
         .query_row(
-            "SELECT ed25519_pubkey_hex FROM members
-         WHERE network_uuid=? AND node_id=? AND status='active'",
+            "SELECT status, ed25519_pubkey_hex FROM members
+             WHERE network_uuid=? AND node_id=?",
             params![n, node],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?
         .ok_or_else(|| Error::Unauthorized("inactive node".into()))?;
-    hex::decode(pk)
+    let pubkey: [u8; 32] = hex::decode(pk)
         .map_err(bad)?
         .try_into()
-        .map_err(|_| bad("key"))
+        .map_err(|_| bad("key"))?;
+    verify_with_domain(&pubkey, domain, payload, &sig)
+        .map_err(|_| Error::Unauthorized("invalid signature".into()))?;
+    if status == "revoked" {
+        return Err(Error::MemberRevoked("member revoked from network".into()));
+    }
+    if status != "active" {
+        return Err(Error::Unauthorized("inactive node".into()));
+    }
+    Ok(())
 }
 fn signed(c: &Connection, n: &str, v: &str) -> Result<SignedReleaseManifest> {
     let bytes: Vec<u8> = c.query_row(
@@ -177,6 +229,147 @@ fn immediate(c: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     Ok(c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
 }
 impl ControlStore {
+    /// Publish a release from staged files on disk using streaming I/O so large multi-target
+    /// releases never retain all artifacts simultaneously in memory.
+    pub fn publish_release_files(
+        &self,
+        n: &str,
+        v: &str,
+        commit: &str,
+        notes: &str,
+        files: Vec<(String, String, PathBuf)>,
+    ) -> Result<ReleaseManifest> {
+        valid(v)?;
+        if files.is_empty() || files.len() > 32 || notes.len() > 16384 || commit.len() > 100 {
+            return Err(bad("invalid release"));
+        }
+        let mut artifacts = vec![];
+        for (t, f, staged) in &files {
+            valid(t)?;
+            valid(f)?;
+            if artifacts
+                .iter()
+                .any(|a: &ReleaseArtifactMeta| a.target == *t)
+            {
+                return Err(bad("empty or duplicate artifact"));
+            }
+            let mut src = fs::File::open(staged).map_err(bad)?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut size = 0u64;
+            loop {
+                let nread = src.read(&mut buf).map_err(bad)?;
+                if nread == 0 {
+                    break;
+                }
+                hasher.update(&buf[..nread]);
+                size += nread as u64;
+            }
+            if size == 0 {
+                return Err(bad("empty or duplicate artifact"));
+            }
+            artifacts.push(ReleaseArtifactMeta {
+                target: t.clone(),
+                filename: f.clone(),
+                size,
+                sha256: hasher.finalize().into(),
+            });
+        }
+        let mut guard = self.conn.lock().unwrap();
+        let c = immediate(&mut guard)?;
+        let key = root(&c, n)?;
+        let prior = c
+            .query_row(
+                "SELECT manifest FROM releases WHERE net=? AND version=?",
+                params![n, v],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        let mut m = if let Some(bytes) = prior {
+            let mut m =
+                from_cbor::<SignedReleaseManifest>(&bytes)?.verify(&key.verifying_key(), 0)?;
+            if m.artifacts.len() + artifacts.len() > 32
+                || artifacts
+                    .iter()
+                    .any(|a| m.artifacts.iter().any(|b| a.target == b.target))
+            {
+                return Err(bad("duplicate target or too many artifacts"));
+            }
+            m.artifacts.extend(artifacts.clone());
+            m
+        } else {
+            ReleaseManifest {
+                release_seq: 0,
+                version: v.into(),
+                git_commit: commit.into(),
+                notes: notes.into(),
+                published_at: now(),
+                artifacts: artifacts.clone(),
+            }
+        };
+        m.published_at = now();
+        let next_seq = next_release_seq(&c)?;
+        c.execute(
+            "INSERT INTO releases(seq,net,version) VALUES(?,?,?)
+             ON CONFLICT(net,version) DO UPDATE SET seq=excluded.seq",
+            params![next_seq as i64, n, v],
+        )?;
+        m.release_seq = next_seq;
+        let mut created = vec![];
+        let result = (|| -> Result<()> {
+            for ((t, f, staged), meta) in files.iter().zip(&artifacts) {
+                let p = directory(&c, n, v, t, true)?.join(f);
+                if p.try_exists().map_err(bad)? {
+                    if !fs::symlink_metadata(&p).map_err(bad)?.is_file() {
+                        return Err(bad("artifact collision"));
+                    }
+                    let mut existing = fs::File::open(&p).map_err(bad)?;
+                    let mut hasher = Sha256::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut existing_size = 0u64;
+                    loop {
+                        let nread = existing.read(&mut buf).map_err(bad)?;
+                        if nread == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..nread]);
+                        existing_size += nread as u64;
+                    }
+                    let existing_hash: [u8; 32] = hasher.finalize().into();
+                    if existing_size != meta.size || existing_hash != meta.sha256 {
+                        return Err(bad("artifact collision"));
+                    }
+                } else {
+                    let mut src = fs::File::open(staged).map_err(bad)?;
+                    let mut out = fs::File::create_new(&p).map_err(bad)?;
+                    created.push(p);
+                    std::io::copy(&mut src, &mut out).map_err(bad)?;
+                    out.sync_all().map_err(bad)?;
+                }
+                c.execute(
+                    "INSERT INTO release_artifacts VALUES(?,?,?,?,?)",
+                    params![n, v, t, f, meta.size as i64],
+                )?;
+            }
+            c.execute(
+                "UPDATE releases SET manifest=? WHERE seq=?",
+                params![
+                    to_deterministic_cbor(&m.sign(key.signing_key())?)?,
+                    m.release_seq
+                ],
+            )?;
+            c.commit()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            for p in created {
+                let _ = fs::remove_file(p);
+            }
+        }
+        result?;
+        Ok(m)
+    }
+
     pub fn publish_release(
         &self,
         n: &str,
@@ -240,12 +433,13 @@ impl ControlStore {
             }
         };
         m.published_at = now();
-        m.release_seq = c.query_row(
-            "INSERT INTO releases(net,version) VALUES(?,?)
-             ON CONFLICT(net,version) DO UPDATE SET seq=excluded.seq RETURNING seq",
-            params![n, v],
-            |r| r.get(0),
+        let next_seq = next_release_seq(&c)?;
+        c.execute(
+            "INSERT INTO releases(seq,net,version) VALUES(?,?,?)
+             ON CONFLICT(net,version) DO UPDATE SET seq=excluded.seq",
+            params![next_seq as i64, n, v],
         )?;
+        m.release_seq = next_seq;
         let mut created = vec![];
         let result = (|| -> Result<()> {
             for (t, f, b) in files {
@@ -461,11 +655,7 @@ impl ControlStore {
             m.notes = format!("rollback:{}:{}", t.node, j.version);
             m.version = t.previous.clone();
             m.artifacts.clear();
-            m.release_seq = c.query_row(
-                "UPDATE sqlite_sequence SET seq=seq+1 WHERE name='releases' RETURNING seq",
-                [],
-                |r| r.get(0),
-            )?;
+            m.release_seq = next_release_seq(&c)?;
             c.execute(
                 "INSERT INTO upgrade_job_targets VALUES(?,?,?,'Queued',?,NULL,?)",
                 params![
@@ -493,11 +683,13 @@ impl ControlStore {
         let mut g = self.conn.lock().unwrap();
         let c = immediate(&mut g)?;
         let node = s.node_id.to_hex();
-        verify_with_domain(
-            &active_key(&c, n, &node)?,
+        verify_active_member_sig(
+            &c,
+            n,
+            &node,
             b"mesh-upgrade-report-v1",
             &to_deterministic_cbor(&(n, &s))?,
-            &signature[..].try_into().map_err(|_| bad("signature"))?,
+            &signature,
         )?;
         if s.updated_at.abs_diff(Utc::now().timestamp_millis()) > 120000 || s.detail.len() > 2048 {
             return Err(bad("stale or oversized report"));
@@ -575,16 +767,14 @@ impl ControlStore {
         }
         let mut g = self.conn.lock().unwrap();
         let c = immediate(&mut g)?;
-        verify_with_domain(
-            &active_key(&c, n, &node.to_hex())?,
+        verify_active_member_sig(
+            &c,
+            n,
+            &node.to_hex(),
             b"mesh-upgrade-directive-v1",
             &to_deterministic_cbor(&(n, node, current, target, timestamp))?,
-            &signature
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::Unauthorized("invalid signature".into()))?,
-        )
-        .map_err(|_| Error::Unauthorized("invalid signature".into()))?;
+            &signature,
+        )?;
         if target == "android-arm64-v8a" {
             let version: Option<String> = c
                 .query_row(
@@ -627,6 +817,19 @@ impl ControlStore {
         else {
             return Ok(None);
         };
+        if !j.rollback && current == j.version {
+            c.execute(
+                "UPDATE upgrade_job_targets SET phase='Healthy' WHERE job=? AND node=?",
+                params![j.id, t.node],
+            )?;
+            c.execute(
+                "UPDATE upgrade_jobs SET status='Completed'
+                 WHERE id=? AND NOT EXISTS(SELECT 1 FROM upgrade_job_targets WHERE job=? AND phase!='Healthy')",
+                params![j.id, j.id],
+            )?;
+            c.commit()?;
+            return Ok(None);
+        }
         if !eligible(&j, t, now()) || current != t.previous {
             return Ok(None);
         }
@@ -672,6 +875,44 @@ fn new_job(c: &Connection, n: &str, v: &str, b: u32, d: u32, r: bool) -> Result<
     }
     c.execute("INSERT INTO upgrade_jobs(net,version,status,batch_size,drain,rollback,started) VALUES(?,?,'Running',?,?,?,?)",params![n,v,b,d,r,now()])?;
     Ok(c.last_insert_rowid())
+}
+fn newer_version(candidate: &str, current: &str) -> bool {
+    let numbers = |v: &str| {
+        v.trim_start_matches('v')
+            .split('.')
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+    };
+    match (numbers(candidate), numbers(current)) {
+        (Ok(mut a), Ok(mut b)) => {
+            let len = a.len().max(b.len());
+            a.resize(len, 0);
+            b.resize(len, 0);
+            a > b
+        }
+        _ => candidate != current,
+    }
+}
+fn eligible(j: &Job, t: &Target, time: i64) -> bool {
+    if t.issued.is_some() {
+        return true;
+    }
+    let pending = j
+        .targets
+        .iter()
+        .filter(|x| x.phase != "Healthy")
+        .collect::<Vec<_>>();
+    if pending.first().is_none_or(|x| x.batch != t.batch) {
+        return false;
+    }
+    if t.batch != 1 {
+        return pending[0].node == t.node;
+    }
+    pending.iter().filter(|x| x.issued.is_some()).count() < j.batch_size as usize
+        && !j
+            .targets
+            .iter()
+            .any(|x| x.issued.is_some_and(|s| s + 5 > time))
 }
 #[cfg(test)]
 mod tests {
@@ -900,42 +1141,69 @@ mod tests {
         drop(store);
         fs::remove_dir_all(dir).unwrap()
     }
-}
-fn newer_version(candidate: &str, current: &str) -> bool {
-    let numbers = |v: &str| {
-        v.trim_start_matches('v')
-            .split('.')
-            .map(str::parse::<u64>)
-            .collect::<std::result::Result<Vec<_>, _>>()
-    };
-    match (numbers(candidate), numbers(current)) {
-        (Ok(mut a), Ok(mut b)) => {
-            let len = a.len().max(b.len());
-            a.resize(len, 0);
-            b.resize(len, 0);
-            a > b
+
+    #[test]
+    fn release_seq_migration_preserves_legacy_sqlite_sequence_rollback_high_water() {
+        let dir = std::env::temp_dir().join(format!("mesh-upg-seq-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = ControlStore::open(dir.join("control.db")).unwrap();
+        let n = store
+            .create_network("10.1.0.0/24", None, [7; 32])
+            .unwrap()
+            .network_uuid_hex;
+        let first = store
+            .publish_release(&n, "v1", "c1", "", vec![("linux".into(), "m".into(), vec![1])])
+            .unwrap();
+        assert_eq!(first.release_seq, 1);
+
+        // Simulate legacy DB state: counter table empty while legacy rollback bumped sqlite_sequence to 2.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM release_seq_counter", []).unwrap();
+            conn.execute(
+                "INSERT INTO sqlite_sequence(name, seq) VALUES('releases', 2)
+                 ON CONFLICT(name) DO UPDATE SET seq = 2",
+                [],
+            )
+            .or_else(|_| {
+                conn.execute("UPDATE sqlite_sequence SET seq = 2 WHERE name = 'releases'", [])
+            })
+            .unwrap();
         }
-        _ => candidate != current,
+
+        let second = store
+            .publish_release(&n, "v2", "c2", "", vec![("linux".into(), "m".into(), vec![2])])
+            .unwrap();
+        assert_eq!(second.release_seq, 3);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
     }
-}
-fn eligible(j: &Job, t: &Target, time: i64) -> bool {
-    if t.issued.is_some() {
-        return true;
+
+    #[test]
+    fn upgrade_directive_returns_member_revoked_for_authenticated_revoked_node() {
+        let store = ControlStore::open_in_memory().unwrap();
+        let n = store
+            .create_network("10.8.0.0/24", None, [0; 32])
+            .unwrap()
+            .network_uuid_hex;
+        let id = DeviceIdentity::generate();
+        store
+            .ensure_member_approved(&n, &id, Some("rev-node".into()), vec![])
+            .unwrap();
+        store.revoke_member(&n, &id.node_id()).unwrap();
+
+        let ts = now();
+        let sig = mesh_protocol::sign_with_domain(
+            id.signing_key(),
+            b"mesh-upgrade-directive-v1",
+            &to_deterministic_cbor(&(&n, id.node_id(), "v1", "x86_64", ts)).unwrap(),
+        );
+        let err = store
+            .upgrade_directive(&n, id.node_id(), "v1", "x86_64", ts, sig.to_vec())
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::MemberRevoked(_)),
+            "expected MemberRevoked, got {err:?}"
+        );
     }
-    let pending = j
-        .targets
-        .iter()
-        .filter(|x| x.phase != "Healthy")
-        .collect::<Vec<_>>();
-    if pending.first().is_none_or(|x| x.batch != t.batch) {
-        return false;
-    }
-    if t.batch != 1 {
-        return pending[0].node == t.node;
-    }
-    pending.iter().filter(|x| x.issued.is_some()).count() < j.batch_size as usize
-        && !j
-            .targets
-            .iter()
-            .any(|x| x.issued.is_some_and(|s| s + 5 > time))
 }

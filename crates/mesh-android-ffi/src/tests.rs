@@ -454,8 +454,8 @@ fn offline_lifecycle_and_inflight_dns_survive_tun_swap() -> anyhow::Result<()> {
         offline_manifest: false,
         control_cert_spki_sha256_hex: "00".repeat(32),
         virtual_ip: Some(ip),
-        leaf_cert_der_hex: Some(hex::encode(cert.leaf_cert_der)),
-        ca_cert_der_hex: Some(hex::encode(cert.ca_cert_der)),
+        leaf_cert_der_hex: Some(hex::encode(cert.leaf_cert_der.as_ref())),
+        ca_cert_der_hex: Some(hex::encode(cert.ca_cert_der.as_ref())),
         cached_snapshot: Some(SignedSnapshot::sign(
             &snapshot,
             member.signing_key(),

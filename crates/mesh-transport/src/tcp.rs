@@ -233,6 +233,7 @@ impl TcpPeerSender {
         for (header, payload) in packets {
             let size = DATA_HEADER_LEN + payload.len();
             if size > limit {
+                self.backlog.recycle(wire);
                 return Err(mesh_protocol::ProtocolError::FrameTooLarge { size, limit }.into());
             }
             wire.put_u16(size as u16);
@@ -241,7 +242,15 @@ impl TcpPeerSender {
             wire.put_slice(&encoded);
             wire.put_slice(payload);
         }
-        self.data_tx.try_send(TxItem::Wire(wire, packets.len()))
+        let bytes = wire.len();
+        let mut wire = Some(wire);
+        let res = self.data_tx.try_enqueue(packets.len(), bytes, || {
+            TxItem::Wire(wire.take().unwrap(), packets.len())
+        });
+        if let Some(unused) = wire {
+            self.backlog.recycle(unused);
+        }
+        res
     }
 
     #[inline]
@@ -664,6 +673,33 @@ impl TcpPeerListener {
         Ok(self.listener.local_addr()?)
     }
 
+    /// Accept the next raw TCP connection without blocking on TLS handshake completion.
+    pub async fn accept_raw(&self) -> Result<(TcpStream, SocketAddr, SocketAddr), TransportError> {
+        let (stream, remote) = self.listener.accept().await?;
+        let local = normalize_socket_addr(stream.local_addr()?);
+        tune_tcp_stream(&stream);
+        Ok((stream, local, normalize_socket_addr(remote)))
+    }
+
+    /// Complete the TLS 1.3 handshake for an accepted TCP stream with a bounded timeout.
+    /// Returns a `'static` future so callers can spawn handshakes concurrently without borrowing the listener.
+    pub fn finish_accept(
+        &self,
+        stream: TcpStream,
+    ) -> impl std::future::Future<Output = Result<TcpPeerConn, TransportError>> + Send + 'static {
+        const ACCEPT_TLS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let server_cfg = self.server_cfg.clone();
+        let max_inner_mtu = self.max_inner_mtu.load(Ordering::Acquire);
+        async move {
+            tokio::time::timeout(
+                ACCEPT_TLS_TIMEOUT,
+                accept_tls_stream(stream, server_cfg, max_inner_mtu),
+            )
+            .await
+            .map_err(|_| TransportError::Tls("tls server handshake timed out".into()))?
+        }
+    }
+
     pub async fn accept(&self) -> Result<(TcpPeerConn, SocketAddr), TransportError> {
         let (conn, _, remote) = self.accept_with_addresses().await?;
         Ok((conn, remote))
@@ -672,12 +708,9 @@ impl TcpPeerListener {
     pub async fn accept_with_addresses(
         &self,
     ) -> Result<(TcpPeerConn, SocketAddr, SocketAddr), TransportError> {
-        let (stream, remote) = self.listener.accept().await?;
-        let local = normalize_socket_addr(stream.local_addr()?);
-        tune_tcp_stream(&stream);
-        let max_inner_mtu = self.max_inner_mtu.load(Ordering::Acquire);
-        let conn = accept_tls_stream(stream, self.server_cfg.clone(), max_inner_mtu).await?;
-        Ok((conn, local, normalize_socket_addr(remote)))
+        let (stream, local, remote) = self.accept_raw().await?;
+        let conn = self.finish_accept(stream).await?;
+        Ok((conn, local, remote))
     }
 }
 
@@ -730,10 +763,12 @@ impl DataTx {
                 }
                 tokio::sync::TryAcquireError::NoPermits => TransportError::QueueFull,
             })?;
-        let permit = self
-            .tx
-            .try_reserve()
-            .map_err(|_| TransportError::Closed("tcp writer closed".into()))?;
+        let permit = self.tx.try_reserve().map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => TransportError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => {
+                TransportError::Closed("tcp writer closed".into())
+            }
+        })?;
         let item = make();
         self.backlog.bytes.fetch_add(bytes, Ordering::Relaxed);
         slots.forget();

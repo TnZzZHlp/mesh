@@ -18,6 +18,8 @@ import io.mesh.android.storage.BypassRuleStore
 import io.mesh.android.storage.Profile
 import kotlinx.coroutines.*
 import io.mesh.android.storage.ProfileRepository
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import uniffi.mesh_android_ffi.AndroidConfig
 import uniffi.mesh_android_ffi.AndroidPlatformCallback
 import uniffi.mesh_android_ffi.MeshAndroidHandle
@@ -201,7 +203,19 @@ class MeshVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        worker.post { disconnect() }
+        val latch = CountDownLatch(1)
+        val posted = worker.post {
+            try {
+                disconnect()
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (posted) {
+            runCatching { latch.await(2, TimeUnit.SECONDS) }
+        } else {
+            runCatching { disconnect() }
+        }
         super.onDestroy()
     }
 
@@ -703,8 +717,17 @@ class MeshVpnService : VpnService() {
 
                 if (needsTunRebuild && !vpnPaused) {
                     val newFd = establishFd(next, config, nextPlan)
-                    tunEstablished = true
-                    handle.replaceTunFd(newFd)
+                    var fdHandedToRust = false
+                    try {
+                        tunEstablished = true
+                        fdHandedToRust = true
+                        handle.replaceTunFd(newFd)
+                    } catch (err: Throwable) {
+                        if (!fdHandedToRust) {
+                            runCatching { ParcelFileDescriptor.adoptFd(newFd).close() }
+                        }
+                        throw err
+                    }
                 }
                 if (!vpnPaused) appliedPlan = nextPlan
 

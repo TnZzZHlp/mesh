@@ -97,6 +97,18 @@ fn transition(dir: &Path, job: i64) -> Result<fs::File> {
 }
 pub fn restore(dir: &Path, exe: &Path, p: &Pending) -> Result<()> {
     let _lock = transition(dir, p.job)?;
+    // If crash happened after saving pending.json but before platform::switch replaced `exe`,
+    // `exe` still matches `previous_hash` — clean up pending state cleanly without failing backup check.
+    if p.next.previous_hash.is_some() && downloader::hash(exe).ok() == p.next.previous_hash {
+        let mut old = read::<Installed>(&dir.join("installed.json"))?.unwrap_or_default();
+        old.seq = p.next.seq;
+        old.current_hash = p.next.previous_hash;
+        old.version = p.from_version.clone();
+        save(&dir.join("installed.json"), &old)?;
+        save(&dir.join("rolled_back"), &p.job)?;
+        fs::remove_file(dir.join("pending.json"))?;
+        return Ok(());
+    }
     let prev = platform::sibling(exe, ".prev");
     anyhow::ensure!(
         prev == p.prev_path && Some(downloader::hash(&prev)?) == p.next.previous_hash,
@@ -226,9 +238,8 @@ pub fn guard(state: &Path, controller: bool) -> Result<()> {
                 .flatten()
                 .is_some_and(|cur| cur.job == p.job)
                 && let Err(e) = rollback(&dir, &p, controller)
-                && path.exists()
             {
-                tracing::error!(%e,"rollback failed");
+                tracing::error!(%e, "rollback failed");
                 std::process::exit(75)
             }
         });
@@ -249,28 +260,60 @@ fn tunnel_ready(tun: &mesh_tun::MeshTun) -> bool {
     })
 }
 
+fn is_revoked_err(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<mesh_control::ControlError>()
+            .is_some_and(|ce| matches!(ce, mesh_control::ControlError::MemberRevoked(_)))
+    })
+}
+
 pub(super) async fn check(agent: &mut Agent, node: &NodeRuntimeHandle) -> Result<()> {
     let path = agent.dir.join("pending.json");
     if let Some(p) = read::<Pending>(&path)? {
         agent.status.active_job_id = Some(p.job);
         agent.status.version = p.to_version.clone();
         loop {
-            if agent.report(UpgradePhase::HealthChecking).await.is_ok()
-                && node.current_tun().as_deref().is_some_and(tunnel_ready)
-                && (!p.peers || node.has_peer().await)
-            {
-                let _lock = transition(&agent.dir, p.job)?;
-                anyhow::ensure!(!expired(&p), "startup deadline elapsed");
-                save(&agent.dir.join("installed.json"), &p.next)?;
-                agent.installed = p.next;
-                fs::remove_file(&path)?;
-                drop(_lock);
-                while agent.report(UpgradePhase::Idle).await.is_err() {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+            if node.is_revoked() {
+                anyhow::bail!("node revoked from network");
+            }
+            if expired(&p) {
+                anyhow::bail!("startup health-check deadline elapsed");
+            }
+            match agent.report(UpgradePhase::HealthChecking).await {
+                Ok(())
+                    if node.current_tun().as_deref().is_some_and(tunnel_ready)
+                        && (!p.peers || node.has_peer().await) =>
+                {
+                    let _lock = transition(&agent.dir, p.job)?;
+                    anyhow::ensure!(!expired(&p), "startup deadline elapsed");
+                    save(&agent.dir.join("installed.json"), &p.next)?;
+                    agent.installed = p.next;
+                    fs::remove_file(&path)?;
+                    drop(_lock);
+                    if let Ok(exe) = std::env::current_exe() {
+                        platform::cleanup_bad_backups(&exe);
+                    }
+                    loop {
+                        match agent.report(UpgradePhase::Idle).await {
+                            Ok(()) => break,
+                            Err(e) if is_revoked_err(&e) => {
+                                return node.trigger_revocation("upgrade health idle 410").await;
+                            }
+                            Err(_) if node.is_revoked() => {
+                                anyhow::bail!("node revoked from network");
+                            }
+                            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                        }
+                    }
+                    agent.status.active_job_id = None;
+                    agent.status.detail.clear();
+                    break;
                 }
-                agent.status.active_job_id = None;
-                agent.status.detail.clear();
-                break;
+                Err(e) if is_revoked_err(&e) => {
+                    return node.trigger_revocation("upgrade health check 410").await;
+                }
+                _ => {}
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
@@ -281,8 +324,17 @@ pub(super) async fn check(agent: &mut Agent, node: &NodeRuntimeHandle) -> Result
     if let Some(id) = read(&rolled)? {
         agent.status.active_job_id = Some(id);
         agent.status.detail = "startup health check failed".into();
-        while agent.report(UpgradePhase::RolledBack).await.is_err() {
-            tokio::time::sleep(Duration::from_secs(2)).await
+        loop {
+            match agent.report(UpgradePhase::RolledBack).await {
+                Ok(()) => break,
+                Err(e) if is_revoked_err(&e) => {
+                    return node.trigger_revocation("upgrade health rollback 410").await;
+                }
+                Err(_) if node.is_revoked() => {
+                    anyhow::bail!("node revoked from network");
+                }
+                Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+            }
         }
         agent.status.active_job_id = None;
         agent.status.detail.clear();

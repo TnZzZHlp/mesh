@@ -92,11 +92,17 @@ fn evaluate(graph: &Graph, mut from: NodeId, path: &[NodeId]) -> Option<(f32, bo
     Some((total, healthy, failing))
 }
 
+fn path_supports_v2(nodes: &HashMap<NodeId, NodeLinkReport>, path: &[NodeId]) -> bool {
+    path.iter()
+        .all(|id| nodes.get(id).is_some_and(|n| n.supports_forward_v2))
+}
+
 impl Selection {
     fn consider(
         &mut self,
         local: NodeId,
         graph: &Graph,
+        nodes: &HashMap<NodeId, NodeLinkReport>,
         candidate: Vec<NodeId>,
         now: Instant,
     ) -> f32 {
@@ -105,7 +111,9 @@ impl Selection {
             self.pending = None;
             return cost;
         }
-        let old = evaluate(graph, local, &self.path);
+        let old = path_supports_v2(nodes, &self.path)
+            .then(|| evaluate(graph, local, &self.path))
+            .flatten();
         let reason = if let Some((prev, _, failing)) = old
             && !(failing && healthy)
         {
@@ -291,23 +299,24 @@ impl TopologyRouter {
         }
     }
 
-    pub fn resolve_forward_v2(&self, target: NodeId, src_vip: Ipv4Addr) -> RouteDecisionV2 {
+    pub fn resolve_forward_v2(&self, target: NodeId, _src_vip: Ipv4Addr) -> RouteDecisionV2 {
         match self.routes.get(&target) {
             None if self.manual_overrides.contains_key(&target) => RouteDecisionV2::Blocked,
             None => RouteDecisionV2::Direct,
             Some(path) if !path.available => RouteDecisionV2::Blocked,
             Some(path) if path.is_direct => RouteDecisionV2::Direct,
             Some(path) => {
-                let header_v2 = path
+                // Only advertise multi-hop forwarding paths where every hop supports authenticated ForwardV2
+                // so routing decisions stay consistent with receiver-side anti-downgrade enforcement.
+                if let Some(h2) = path
                     .all_hops_support_v2
                     .then(|| path.forward_header_v2(self.local))
-                    .flatten();
-                let header_v1 = path.forward_header(src_vip);
-                if header_v2.is_some() || header_v1.is_some() {
+                    .flatten()
+                {
                     RouteDecisionV2::Forward {
                         next_hop: path.next_hop_node_id,
-                        header_v2,
-                        header_v1,
+                        header_v2: Some(h2),
+                        header_v1: None,
                     }
                 } else {
                     RouteDecisionV2::Blocked
@@ -418,11 +427,20 @@ impl TopologyRouter {
                 if path.contains(&to) {
                     continue;
                 }
-                let terminal = cost + weight.endpoint;
-                if best.get(&to).is_none_or(|(c, _)| terminal < *c) {
-                    let mut hops = path.clone();
-                    hops.push(to);
-                    best.insert(to, (terminal, hops));
+                let to_supports_v2 = nodes.get(&to).is_some_and(|n| n.supports_forward_v2);
+                // Multi-hop paths (path.len() >= 1) require authenticated ForwardV2 on every hop
+                // (both relay hops and destination) so incompatible legacy relays never suppress
+                // working V2 routes. Direct 1-hop links are handled separately below.
+                if !path.is_empty() && to_supports_v2 {
+                    let terminal = cost + weight.endpoint;
+                    if best.get(&to).is_none_or(|(c, _)| terminal < *c) {
+                        let mut hops = path.clone();
+                        hops.push(to);
+                        best.insert(to, (terminal, hops));
+                    }
+                }
+                if !to_supports_v2 {
+                    continue;
                 }
                 let next = cost + weight.transit;
                 let d = distances
@@ -450,6 +468,10 @@ impl TopologyRouter {
                 .ok()
                 .and_then(|_| evaluate(&edges, self.local, &path))
                 .map(|v| v.0);
+            let all_v2 = path
+                .iter()
+                .all(|id| nodes.get(id).is_some_and(|n| n.supports_forward_v2));
+            let is_direct = path.len() == 1;
             self.routes.insert(
                 target,
                 ComputedPath {
@@ -458,15 +480,13 @@ impl TopologyRouter {
                         .iter()
                         .filter_map(|id| nodes.get(id).map(|n| n.virtual_ip))
                         .collect(),
-                    all_hops_support_v2: path
-                        .iter()
-                        .all(|id| nodes.get(id).is_some_and(|n| n.supports_forward_v2)),
+                    all_hops_support_v2: all_v2,
                     hops_node_id: path.clone(),
                     total_cost_ms: cost.unwrap_or(f32::NAN),
-                    is_direct: path.len() == 1,
+                    is_direct,
                     mode: RouteMode::Manual,
                     manual_source: Some(rule.source),
-                    available: cost.is_some(),
+                    available: cost.is_some() && (is_direct || all_v2),
                 },
             );
         }
@@ -502,11 +522,12 @@ impl TopologyRouter {
                 }),
                 std::collections::hash_map::Entry::Occupied(o) => {
                     let state = o.into_mut();
-                    cost = if fresh {
-                        state.consider(self.local, &edges, candidate, now)
+                    let old_v2_ok = path_supports_v2(nodes, &state.path);
+                    cost = if fresh || !old_v2_ok {
+                        state.consider(self.local, &edges, nodes, candidate, now)
                     } else {
                         evaluate(&edges, self.local, &state.path).map_or_else(
-                            || state.consider(self.local, &edges, candidate, now),
+                            || state.consider(self.local, &edges, nodes, candidate, now),
                             |v| v.0,
                         )
                     };

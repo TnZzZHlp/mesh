@@ -17,81 +17,139 @@ use tracing::{debug, warn};
 pub(crate) async fn accept(
     quic_ep: &Arc<QuicTransport>,
     tcp_listener: &TcpPeerListener,
-    sessions: &Sessions,
+    sessions: &Arc<Sessions>,
     inner_mtu: &Arc<AtomicU16>,
     filter: PathFilter<'_>,
 ) {
-    // QUIC accept loop
+    const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+    const INBOUND_ATTACH_DEADLINE: Duration = Duration::from_secs(15);
+
+    // QUIC accept loop: split raw accept from handshake to prevent unauthenticated head-of-line DoS,
+    // and look up the live `sessions` map AFTER authentication so revoked sessions can never accept new paths.
     let quic_accept = async {
         let q = quic_ep.clone();
-        let sessions_q = sessions;
+        let sessions_q = sessions.clone();
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let mut pending = JoinSet::new();
         loop {
-            let cur_mtu = inner_mtu.load(Ordering::Acquire);
-            match q.accept(cur_mtu).await {
-                Ok(conn) => {
-                    let peer_id = conn.peer_node_id();
-                    let remote = conn.remote_addr();
-                    let local_ip = conn.local_ip();
+            match q.accept_incoming().await {
+                Ok(incoming) => {
+                    let remote = incoming.remote_address();
+                    let local_ip = incoming.local_ip();
                     if !filter.allows(remote.ip()) || local_ip.is_some_and(|ip| !filter.allows(ip))
                     {
+                        incoming.refuse();
                         continue;
                     }
-                    if let Some(sess) = sessions_q.read().await.get(&peer_id).cloned() {
-                        while pending.try_join_next().is_some() {}
-                        pending.spawn(async move {
-                            let _ = sess
-                                .attach_quic_path(
-                                    conn,
-                                    PathIdentity {
-                                        transport: TransportKind::Quic,
-                                        family: AddressFamily::from_addr(remote),
-                                        local_addr: local_ip.map(|ip| SocketAddr::new(ip, 0)),
-                                        remote_addr: remote,
-                                    },
-                                )
-                                .await;
-                        });
-                    } else {
-                        warn!(%peer_id, "rejected QUIC connection from unauthorized/revoked peer");
-                        conn.close("unauthorized");
-                    }
+                    let Ok(permit) = sem.clone().try_acquire_owned() else {
+                        debug!(%remote, "quic handshake concurrency limit reached; refusing");
+                        incoming.refuse();
+                        continue;
+                    };
+                    while pending.try_join_next().is_some() {}
+                    let q_inner = q.clone();
+                    let cur_mtu = inner_mtu.load(Ordering::Acquire);
+                    let sessions_live = sessions_q.clone();
+                    pending.spawn(async move {
+                        let _permit = permit;
+                        let _ = tokio::time::timeout(INBOUND_ATTACH_DEADLINE, async {
+                            let conn = match q_inner.finish_accept(incoming, cur_mtu).await {
+                                Ok(conn) => conn,
+                                Err(e) => {
+                                    debug!(%remote, error = %e, "quic accept handshake error");
+                                    return;
+                                }
+                            };
+                            let peer_id = conn.peer_node_id();
+                            let remote = conn.remote_addr();
+                            let local_ip = conn.local_ip();
+                            let sess = sessions_live.read().await.get(&peer_id).cloned();
+                            if let Some(sess) = sess {
+                                if let Err(e) = sess
+                                    .attach_quic_path(
+                                        conn,
+                                        PathIdentity {
+                                            transport: TransportKind::Quic,
+                                            family: AddressFamily::from_addr(remote),
+                                            local_addr: local_ip.map(|ip| SocketAddr::new(ip, 0)),
+                                            remote_addr: remote,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    debug!(%peer_id, error = %e, "failed to attach accepted QUIC path");
+                                }
+                            } else {
+                                warn!(%peer_id, "rejected QUIC connection from unauthorized/revoked peer");
+                                conn.close("unauthorized");
+                            }
+                        })
+                        .await;
+                    });
                 }
-                Err(e) => debug!(error = %e, "quic accept error"),
+                Err(e) => {
+                    debug!(error = %e, "quic accept error");
+                    break;
+                }
             }
         }
     };
 
     let tcp_accept = async {
-        let sessions_t = sessions;
+        let sessions_t = sessions.clone();
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let mut pending = JoinSet::new();
         loop {
-            match tcp_listener.accept_with_addresses().await {
-                Ok((conn, local, remote)) => {
+            match tcp_listener.accept_raw().await {
+                Ok((stream, local, remote)) => {
                     if !filter.allows(local.ip()) || !filter.allows(remote.ip()) {
                         continue;
                     }
-                    let peer_id = conn.peer_node_id();
-                    if let Some(sess) = sessions_t.read().await.get(&peer_id).cloned() {
-                        while pending.try_join_next().is_some() {}
-                        pending.spawn(async move {
-                            let _ = sess
-                                .attach_tcp_path(
-                                    conn,
-                                    PathIdentity {
-                                        transport: TransportKind::Tcp,
-                                        family: AddressFamily::from_addr(remote),
-                                        local_addr: Some(local),
-                                        remote_addr: remote,
-                                    },
-                                )
-                                .await;
-                        });
-                    } else {
-                        warn!(%peer_id, "rejected TCP connection from unauthorized/revoked peer");
-                    }
+                    let Ok(permit) = sem.clone().try_acquire_owned() else {
+                        debug!(%remote, "tcp handshake concurrency limit reached; dropping");
+                        continue;
+                    };
+                    while pending.try_join_next().is_some() {}
+                    let sessions_live = sessions_t.clone();
+                    let handshake = tcp_listener.finish_accept(stream);
+                    pending.spawn(async move {
+                        let _permit = permit;
+                        let _ = tokio::time::timeout(INBOUND_ATTACH_DEADLINE, async {
+                            let conn = match handshake.await {
+                                Ok(conn) => conn,
+                                Err(e) => {
+                                    debug!(%remote, error = %e, "tcp accept handshake error");
+                                    return;
+                                }
+                            };
+                            let peer_id = conn.peer_node_id();
+                            let sess = sessions_live.read().await.get(&peer_id).cloned();
+                            if let Some(sess) = sess {
+                                if let Err(e) = sess
+                                    .attach_tcp_path(
+                                        conn,
+                                        PathIdentity {
+                                            transport: TransportKind::Tcp,
+                                            family: AddressFamily::from_addr(remote),
+                                            local_addr: Some(local),
+                                            remote_addr: remote,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    debug!(%peer_id, error = %e, "failed to attach accepted TCP path");
+                                }
+                            } else {
+                                warn!(%peer_id, "rejected TCP connection from unauthorized/revoked peer");
+                            }
+                        })
+                        .await;
+                    });
                 }
-                Err(e) => debug!(error = %e, "tcp accept error"),
+                Err(e) => {
+                    debug!(error = %e, "tcp accept error");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
         }
     };
@@ -117,6 +175,7 @@ pub(crate) struct Dials {
     active: HashMap<DialKey, tokio::task::AbortHandle>,
     retry_backoff: HashMap<NodeId, (u32, Instant)>,
     last_candidates: HashMap<NodeId, HashSet<(SocketAddr, CandidateTransport)>>,
+    secondary_quic: HashMap<IpAddr, Arc<QuicTransport>>,
 }
 
 impl Dials {
@@ -126,6 +185,7 @@ impl Dials {
     }
     pub fn reset_backoff(&mut self) {
         self.retry_backoff.clear();
+        self.secondary_quic.clear();
     }
 }
 
@@ -198,22 +258,9 @@ impl Discovery<'_> {
                 {
                     continue;
                 }
-                let attempts = pending
-                    .retry_backoff
-                    .get(&peer_id)
-                    .map_or(0, |(a, _)| *a)
-                    .saturating_add(1);
-                let delay_ms = match attempts {
-                    1 => 1_500,
-                    2 => 3_000,
-                    3 => 6_000,
-                    4 => 15_000,
-                    _ => 30_000,
-                };
-                pending
-                    .retry_backoff
-                    .insert(peer_id, (attempts, now + Duration::from_millis(delay_ms)));
             }
+            let had_inflight_dial = pending.active.keys().any(|(p, _, _, _)| *p == peer_id);
+            let mut spawned_any = false;
             for cand in cands {
                 let kind = match cand.transport {
                     CandidateTransport::Quic => TransportKind::Quic,
@@ -249,9 +296,29 @@ impl Discovery<'_> {
                         continue;
                     }
                     let s = sess.clone();
-                    let q = quic.clone();
+                    let q = if let (TransportKind::Quic, Some(lip)) = (kind, local_ip) {
+                        match pending.secondary_quic.get(&lip).cloned() {
+                            Some(ep) => ep,
+                            None => match QuicTransport::bind(
+                                SocketAddr::new(lip, 0),
+                                self.server_tls.clone(),
+                                self.tls.clone(),
+                            ) {
+                                Ok(ep) => {
+                                    let ep = Arc::new(ep);
+                                    pending.secondary_quic.insert(lip, ep.clone());
+                                    ep
+                                }
+                                Err(e) => {
+                                    debug!(%lip, error = %e, "failed to bind secondary QUIC endpoint");
+                                    continue;
+                                }
+                            },
+                        }
+                    } else {
+                        quic.clone()
+                    };
                     let tls = self.tls.clone();
-                    let srv_tls = self.server_tls.clone();
                     let stagger = if local_node_id > peer_id {
                         Duration::from_millis(1200)
                     } else {
@@ -272,21 +339,8 @@ impl Discovery<'_> {
                         let _ = tokio::time::timeout(Duration::from_secs(6), async {
                             match kind {
                                 TransportKind::Quic => {
-                                    let conn_res = if let Some(lip) = local_ip {
-                                        // Secondary NIC source-bound ephemeral QUIC endpoint
-                                        match QuicTransport::bind(
-                                            SocketAddr::new(lip, 0),
-                                            srv_tls,
-                                            tls,
-                                        ) {
-                                            Ok(ep) => ep.connect(addr, peer_id, inner_mtu).await,
-                                            Err(e) => Err(e),
-                                        }
-                                    } else {
-                                        q.connect(addr, peer_id, inner_mtu).await
-                                    };
-                                    if let Ok(conn) = conn_res {
-                                        let _ = s
+                                    if let Ok(conn) = q.connect(addr, peer_id, inner_mtu).await
+                                        && let Err(e) = s
                                             .attach_quic_path_with_policy(
                                                 conn,
                                                 PathIdentity {
@@ -298,7 +352,9 @@ impl Discovery<'_> {
                                                 },
                                                 network_change,
                                             )
-                                            .await;
+                                            .await
+                                    {
+                                        debug!(%peer_id, %addr, error = %e, "attach dialed QUIC path failed");
                                     }
                                 }
                                 TransportKind::Tcp => {
@@ -306,8 +362,7 @@ impl Discovery<'_> {
                                         local_ip, addr, peer_id, tls, inner_mtu,
                                     )
                                     .await
-                                    {
-                                        let _ = s
+                                        && let Err(e) = s
                                             .attach_tcp_path_with_policy(
                                                 conn,
                                                 PathIdentity {
@@ -319,7 +374,9 @@ impl Discovery<'_> {
                                                 },
                                                 network_change,
                                             )
-                                            .await;
+                                            .await
+                                    {
+                                        debug!(%peer_id, %addr, error = %e, "attach dialed TCP path failed");
                                     }
                                 }
                             }
@@ -327,7 +384,29 @@ impl Discovery<'_> {
                         .await;
                     });
                     pending.active.insert(key, task);
+                    spawned_any = true;
                 }
+            }
+            if !matches!(reason, DialReason::NetworkChange)
+                && active == 0
+                && spawned_any
+                && !had_inflight_dial
+            {
+                let attempts = pending
+                    .retry_backoff
+                    .get(&peer_id)
+                    .map_or(0, |(a, _)| *a)
+                    .saturating_add(1);
+                let delay_ms = match attempts {
+                    1 => 1_500,
+                    2 => 3_000,
+                    3 => 6_000,
+                    4 => 15_000,
+                    _ => 30_000,
+                };
+                pending
+                    .retry_backoff
+                    .insert(peer_id, (attempts, now + Duration::from_millis(delay_ms)));
             }
         }
     }

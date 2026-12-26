@@ -1,11 +1,3 @@
-@font-face {
-  font-family: "Allo";
-  src: url("allo-font/fonts/webfonts/AlloVariable.woff2") format("woff2");
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-}
-
 :root {
   --bg: #000000;
   --surface: #0a0a0a;
@@ -29,7 +21,7 @@
   --radius-sm: 0px;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
-  --font-sans: "Allo", "Source Han Sans SC", "Source Han Sans CN", "Source Han Sans", "Noto Sans CJK SC", "Noto Sans SC", "Noto Sans CJK TC", "Noto Sans TC", "Noto Sans CJK JP", "Noto Sans JP", "Noto Sans CJK KR", "Noto Sans KR", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Source Han Sans SC", "Source Han Sans CN", "Noto Sans CJK SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -1229,6 +1221,10 @@ progress::-moz-progress-bar { background: #ffffff; }
   .toast-enter-from,
   .toast-leave-to {
     transform: none;
+  }
+
+  .toast-move {
+    transition: none;
   }
 }
 

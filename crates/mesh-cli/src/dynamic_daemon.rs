@@ -109,6 +109,14 @@ pub async fn run_dynamic_daemon(args: DynamicDaemonArgs) -> Result<()> {
     if joining {
         handover::join(&admin_state).await?
     }
+    if !args.admin_listen.ip().is_loopback()
+        && std::env::var("MESH_ALLOW_REMOTE_ADMIN").as_deref() != Ok("1")
+    {
+        anyhow::bail!(
+            "refusing to bind unauthenticated admin API on non-loopback address {} (set MESH_ALLOW_REMOTE_ADMIN=1 to override)",
+            args.admin_listen
+        );
+    }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     let admin_listener = loop {
         match tokio::net::TcpListener::bind(args.admin_listen).await {

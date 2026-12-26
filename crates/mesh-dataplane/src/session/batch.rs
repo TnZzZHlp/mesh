@@ -83,7 +83,9 @@ impl TxState {
             packets.push((next, p));
         }
         self.next_packet_seq += extra as u64;
-        self.flow_ids.get_mut(&parsed.flow_key.unwrap()).unwrap().1 += extra as u64;
+        let flow_entry = self.flow_ids.get_mut(&parsed.flow_key.unwrap()).unwrap();
+        flow_entry.1 += extra as u64;
+        flow_entry.2 = now;
         extra
     }
 }
@@ -133,7 +135,7 @@ impl PeerSession {
         ) else {
             return false;
         };
-        let mut header = Self::next_ip_header(&mut st, parsed);
+        let mut header = Self::next_ip_header(&mut st, parsed, now);
         if decision.recent_multipath {
             header.flags |= mesh_protocol::FLAG_REORDER_ELIGIBLE;
         }
@@ -170,7 +172,7 @@ impl PeerSession {
                 let mut remaining = chunk;
                 while let Some(((pkt, parsed), rest)) = remaining.split_first() {
                     remaining = rest;
-                    let Ok(mut prepared) = Self::prepare_ip(&mut st, pkt, parsed) else {
+                    let Ok(mut prepared) = Self::prepare_ip(&mut st, pkt, parsed, now) else {
                         continue;
                     };
                     let Some(decision) = Self::schedule(&mut st, &mut prepared, now, sample) else {
@@ -260,7 +262,8 @@ async fn run_stops_at_flow_boundary_and_preserves_sequence_spaces() {
     let parsed = mesh_protocol::parse_ip(&ip).unwrap();
     let mut other = parsed;
     other.flow_key.as_mut().unwrap().dst_port = 1;
-    let Prepared::Ip(first, _, _) = PeerSession::prepare_ip(&mut st, &ip, &parsed).unwrap() else {
+    let Prepared::Ip(first, _, _) = PeerSession::prepare_ip(&mut st, &ip, &parsed, now).unwrap()
+    else {
         unreachable!()
     };
     let mut packets = vec![(first, ip.as_slice())];
@@ -271,7 +274,8 @@ async fn run_stops_at_flow_boundary_and_preserves_sequence_spaces() {
     ];
     assert_eq!(st.extend_tcp_run(0, now, &parsed, &mut packets, &rest), 2);
     assert_eq!((packets[2].0.packet_seq, packets[2].0.flow_seq), (3, 2));
-    let Prepared::Ip(next, _, _) = PeerSession::prepare_ip(&mut st, &ip, &parsed).unwrap() else {
+    let Prepared::Ip(next, _, _) = PeerSession::prepare_ip(&mut st, &ip, &parsed, now).unwrap()
+    else {
         unreachable!()
     };
     assert_eq!((next.packet_seq, next.flow_seq), (4, 3));

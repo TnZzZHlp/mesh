@@ -17,6 +17,10 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/mesh
+# ProtectSystem=strict prevents modifying /usr/local/bin/mesh in place, so self-update is disabled
+# under this hardened unit. To enable in-place auto-upgrades, relocate the binary to
+# /var/lib/mesh/bin/mesh (owned by mesh:mesh) and remove MESH_DISABLE_SELF_UPDATE.
+Environment=MESH_DISABLE_SELF_UPDATE=1
 ExecStart=/usr/local/bin/mesh daemon run \
     --identity /var/lib/mesh/identity.pem \
     --state /var/lib/mesh/network.json \

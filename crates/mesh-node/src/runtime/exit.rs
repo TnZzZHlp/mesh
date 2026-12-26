@@ -69,6 +69,9 @@ impl NodeRuntimeHandle {
             .apply(tun.as_deref(), &routing_snap, &mut rt, next)?;
         if persist {
             let mut state = self.saved_state.lock().await;
+            if self.upgrade.revoked_flag.load(Ordering::SeqCst) {
+                anyhow::bail!("node revoked from network");
+            }
             let mut updated = state.clone();
             updated.exit_node = configured;
             updated.exit_bypass = next.config.clone();

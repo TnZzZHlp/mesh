@@ -116,11 +116,21 @@ function computeMeshLayout() {
     }
   }
 
+  // Preserve existing node positions (including user-dragged positions) to avoid layout jumps on minor topology updates
+  let hadExisting = ids.some(id => positions[id] !== undefined)
+  for (const id of ids) {
+    if (positions[id]) {
+      pos[id] = { x: positions[id].x, y: positions[id].y }
+      vel[id] = { x: 0, y: 0 }
+    }
+  }
+
   // Force-directed mesh relaxation + rectangular collision separation
   const idealLen = 225
   const padX = 28
   const padY = 26
-  const iterations = 220
+  const baseIterations = n > 24 ? 100 : n > 12 ? 150 : 220
+  const iterations = hadExisting ? Math.min(40, baseIterations) : baseIterations
 
   for (let iter = 0; iter < iterations; iter++) {
     const cool = 1 - iter / iterations
@@ -271,6 +281,14 @@ function edgePath(e: EdgeDef) {
   return `M${(p1.x + s.x).toFixed(1)} ${(p1.y + s.y).toFixed(1)} L${(p2.x + t.x).toFixed(1)} ${(p2.y + t.y).toFixed(1)}`
 }
 
+const edgePaths = computed(() => {
+  const map: Record<string, string> = {}
+  for (const e of edges.value) {
+    map[e.id] = edgePath(e)
+  }
+  return map
+})
+
 // Highlight full upstream & downstream chain on hover / focus / select
 const current = computed(() => focus.value || hover.value || props.selectedId)
 const highlighted = computed(() => peerMap.value.get(current.value ?? ''))
@@ -395,7 +413,7 @@ const shortName = (p: PeerRow) => {
       <path
         v-for="e in edges"
         :key="e.id"
-        :d="edgePath(e)"
+        :d="edgePaths[e.id]"
         class="edge"
         :class="[e.kind, { dim: dimEdge(e), lit: litEdge(e) }]"
         :marker-end="e.arrow ? 'url(#hop-arrow)' : undefined"

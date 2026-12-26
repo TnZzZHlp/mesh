@@ -23,6 +23,9 @@ pub enum ControlError {
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
+    #[error("member revoked: {0}")]
+    MemberRevoked(String),
+
     #[error("conflict: {0}")]
     Conflict(String),
 

@@ -124,38 +124,38 @@ impl AsyncUdpSocket for Socket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let n = ready!(self.inner.poll_recv(cx, bufs, meta))?;
-        let mut count = 0;
-        for i in 0..n {
-            let mut info = meta[i];
-            let stride = info.stride.max(1);
-            let mut kept = 0;
-            for start in (0..info.len).step_by(stride) {
-                let end = (start + stride).min(info.len);
-                if self.intercept(info.addr, &bufs[i][start..end]) {
+        loop {
+            let n = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+            let mut count = 0;
+            for i in 0..n {
+                let mut info = meta[i];
+                let stride = info.stride.max(1);
+                let mut kept = 0;
+                for start in (0..info.len).step_by(stride) {
+                    let end = (start + stride).min(info.len);
+                    if self.intercept(info.addr, &bufs[i][start..end]) {
+                        continue;
+                    }
+                    if kept != start {
+                        bufs[i].copy_within(start..end, kept);
+                    }
+                    kept += end - start;
+                }
+                if kept == 0 {
                     continue;
                 }
-                if kept != start {
-                    bufs[i].copy_within(start..end, kept);
+                if i != count {
+                    let (prev, rest) = bufs.split_at_mut(i);
+                    prev[count][..kept].copy_from_slice(&rest[0][..kept]);
                 }
-                kept += end - start;
+                info.len = kept;
+                meta[count] = info;
+                count += 1;
             }
-            if kept == 0 {
-                continue;
+            if count > 0 {
+                return Poll::Ready(Ok(count));
             }
-            if i != count {
-                let (prev, rest) = bufs.split_at_mut(i);
-                prev[count][..kept].copy_from_slice(&rest[0][..kept]);
-            }
-            info.len = kept;
-            meta[count] = info;
-            count += 1;
         }
-        if count == 0 {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        Poll::Ready(Ok(count))
     }
 }
 

@@ -52,7 +52,7 @@ pub async fn refresh_topology(
     tag_to_node: &RwLock<TagMap>,
     router: &RwLock<mesh_dataplane::TopologyRouter>,
     cached_reports: &mut Vec<mesh_protocol::NodeLinkReport>,
-) {
+) -> Result<(), mesh_control::ControlError> {
     let mut links = Vec::new();
     let peers = sessions.read().await.clone();
     for session in peers.values() {
@@ -60,7 +60,7 @@ pub async fn refresh_topology(
             links.push(metric);
         }
     }
-    if let Err(e) = client
+    match client
         .report_links(
             uuid,
             local,
@@ -72,10 +72,13 @@ pub async fn refresh_topology(
         )
         .await
     {
-        tracing::debug!(error=%e,"link report failed");
+        Ok(()) => {}
+        Err(e @ mesh_control::ControlError::MemberRevoked(_)) => return Err(e),
+        Err(e) => tracing::debug!(error=%e,"link report failed"),
     }
     match client.get_topology(uuid).await {
         Ok(fresh) => *cached_reports = fresh,
+        Err(e @ mesh_control::ControlError::MemberRevoked(_)) => return Err(e),
         Err(e) => {
             tracing::debug!(error=%e, "get_topology failed; keeping cached topology reports");
         }
@@ -114,6 +117,7 @@ pub async fn refresh_topology(
         }
     }
     router.write().await.update(reports, links);
+    Ok(())
 }
 
 pub struct Forwarder {
@@ -134,21 +138,36 @@ pub struct Forwarder {
 }
 
 impl Forwarder {
+    #[cfg(test)]
     pub fn start(self) -> ForwardRxHandler {
+        self.start_with_drops(Arc::new(std::sync::atomic::AtomicU64::new(0)))
+    }
+
+    pub fn start_with_drops(self, drops: Arc<std::sync::atomic::AtomicU64>) -> ForwardRxHandler {
         let (tx, mut rx) = mpsc::channel::<(NodeId, Bytes)>(4096);
+        let drops_rx = drops.clone();
         tokio::spawn(async move {
             while let Some((peer, frame)) = rx.recv().await {
-                self.receive(peer, frame).await;
+                self.receive(peer, frame, &drops_rx).await;
             }
         });
         Arc::new(move |peer, frame| {
-            let _ = tx.try_send((peer, frame));
+            if tx.try_send((peer, frame)).is_err() {
+                drops.fetch_add(1, Ordering::Relaxed);
+            }
         })
     }
 
-    async fn deliver_final(&self, src: NodeId, payload: &[u8], frame: &Bytes) {
+    async fn deliver_final(
+        &self,
+        src: NodeId,
+        payload: &[u8],
+        frame: &Bytes,
+        drops: &std::sync::atomic::AtomicU64,
+    ) {
         if let Some(ref rt) = self.routing_table {
             let Ok(src_ip) = parse_ip_source(payload) else {
+                drops.fetch_add(1, Ordering::Relaxed);
                 return;
             };
             if !rt
@@ -156,6 +175,7 @@ impl Forwarder {
                 .await
                 .is_member_or_subnet_source_authorized(&src, src_ip)
             {
+                drops.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
@@ -164,13 +184,16 @@ impl Forwarder {
         {
             return;
         }
-        let _ = self
+        if self
             .inbound
-            .send((src, frame.slice(frame.len() - payload.len()..)))
-            .await;
+            .try_send((src, frame.slice(frame.len() - payload.len()..)))
+            .is_err()
+        {
+            drops.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    async fn receive(&self, peer: NodeId, frame: Bytes) {
+    async fn receive(&self, peer: NodeId, frame: Bytes, drops: &std::sync::atomic::AtomicU64) {
         if self.expired.load(Ordering::Relaxed) {
             return;
         }
@@ -182,7 +205,7 @@ impl Forwarder {
             return;
         }
         if frame.first() == Some(&(FrameKind::ForwardV2 as u8)) {
-            self.receive_v2(peer, frame, mtu).await;
+            self.receive_v2(peer, frame, mtu, drops).await;
             return;
         }
         let Ok((h, payload)) = decode_forward_frame(&frame, mtu) else {
@@ -203,7 +226,13 @@ impl Forwarder {
         }
         if h.hop_idx + 1 == h.hop_count {
             drop(members);
-            self.deliver_final(src, payload, &frame).await;
+            // Reject unauthenticated V1 frames whenever we have a derived V2 pair key for `src`,
+            // preventing malicious relays from downgrading V2 traffic to spoofed V1 frames.
+            if self.pair_keys.read().await.contains_key(&src) {
+                drops.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.deliver_final(src, payload, &frame, drops).await;
             return;
         }
         if !self.allow_relay {
@@ -220,11 +249,19 @@ impl Forwarder {
         let session = sessions.read().await.get(&id).cloned();
         if let Some(session) = session {
             let interactive = parse_ip(payload).is_ok_and(|p| p.is_interactive_hint);
-            let _ = session.send_raw_frame(next, interactive).await;
+            if session.send_raw_frame(next, interactive).await.is_err() {
+                drops.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
-    async fn receive_v2(&self, peer: NodeId, frame: Bytes, mtu: u16) {
+    async fn receive_v2(
+        &self,
+        peer: NodeId,
+        frame: Bytes,
+        mtu: u16,
+        drops: &std::sync::atomic::AtomicU64,
+    ) {
         let Ok((h, payload)) = decode_forward_v2_frame(&frame, mtu) else {
             return;
         };
@@ -245,13 +282,15 @@ impl Forwarder {
             // Verify end-to-end cryptographic source authentication tag (prevents relay spoofing/tampering).
             let pair_key = self.pair_keys.read().await.get(&src).copied();
             let Some(key) = pair_key else {
+                drops.fetch_add(1, Ordering::Relaxed);
                 return;
             };
             let dst_tag = self.local_node.tag();
             if !verify_forward_v2_mac(&key, &h.src_tag, &dst_tag, payload, &h.auth_tag) {
+                drops.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            self.deliver_final(src, payload, &frame).await;
+            self.deliver_final(src, payload, &frame, drops).await;
             return;
         }
         if !self.allow_relay {
@@ -273,7 +312,9 @@ impl Forwarder {
                 return;
             }
             let interactive = parse_ip(payload).is_ok_and(|p| p.is_interactive_hint);
-            let _ = session.send_raw_frame(next, interactive).await;
+            if session.send_raw_frame(next, interactive).await.is_err() {
+                drops.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }

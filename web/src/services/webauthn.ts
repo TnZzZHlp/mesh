@@ -46,11 +46,13 @@ function serialize(key: Credential | null) {
   } }
 }
 
-export async function authenticate(label?: string) {
+export async function authenticate(label?: string, setupToken?: string) {
   if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials)
     throw new Error('请使用支持 WebAuthn 的浏览器，通过 HTTPS 或 localhost 访问')
   if (label !== undefined) {
-    const { reg_id, publicKey: p } = await post<{ reg_id: string; publicKey: Creation }>('auth/register/start', { label })
+    const payload: { label: string; setup_token?: string } = { label }
+    if (setupToken) payload.setup_token = setupToken
+    const { reg_id, publicKey: p } = await post<{ reg_id: string; publicKey: Creation }>('auth/register/start', payload)
     const credential = serialize(await navigator.credentials.create({ publicKey: {
       ...p, challenge: decode(p.challenge), user: { ...p.user, id: decode(p.user.id) },
       excludeCredentials: p.excludeCredentials?.map(descriptor),

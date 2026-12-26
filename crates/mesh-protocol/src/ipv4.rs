@@ -66,7 +66,7 @@ pub fn parse_ipv4(pkt: &[u8]) -> Result<ParsedIpv4, ProtocolError> {
     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
 
     let flow_key = if !is_fragment && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
-        if pkt.len() >= ihl_bytes + 4 {
+        if usize::from(total_len) >= ihl_bytes + 4 {
             let src_port = u16::from_be_bytes([pkt[ihl_bytes], pkt[ihl_bytes + 1]]);
             let dst_port = u16::from_be_bytes([pkt[ihl_bytes + 2], pkt[ihl_bytes + 3]]);
             Some(FlowKey {

@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-android-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2673,7 +2673,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-bootstrap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -2688,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2703,6 +2703,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "ipnet",
+ "libc",
  "mesh-bootstrap",
  "mesh-control",
  "mesh-dataplane",
@@ -2718,16 +2719,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "subtle",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "webauthn-rs",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "mesh-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "ed25519-dalek 2.2.0",
@@ -2751,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-dataplane"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "mesh-protocol",
@@ -2765,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2787,6 +2792,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -2796,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ciborium",
@@ -2808,12 +2814,14 @@ dependencies = [
  "rand 0.10.1",
  "serde",
  "sha2 0.11.0",
+ "subtle",
  "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]
 name = "mesh-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ed25519-dalek 2.2.0",
@@ -2831,15 +2839,17 @@ dependencies = [
  "tracing",
  "windows-sys 0.59.0",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
 name = "mesh-tun"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "if-addrs",
  "ipnet",
+ "libc",
  "mesh-protocol",
  "thiserror 2.0.18",
  "tokio",

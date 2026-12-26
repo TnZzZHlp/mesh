@@ -12,7 +12,8 @@ pub use pki::{
     build_client_config_with_provider, build_control_client_config_pinned,
     build_control_server_config, build_server_config, build_server_config_with_provider,
     cert_spki_sha256, classic_only_crypto_provider_for_test, create_member_csr_pem,
-    extract_node_id_from_cert_der, hybrid_pq_crypto_provider, node_dns_name, server_name_for_node,
+    extract_node_id_from_cert_der, extract_pkcs8_der, hybrid_pq_crypto_provider, node_dns_name,
+    server_name_for_node,
 };
 pub use quic::{QUIC_DGRAM_BUF_BYTES, QuicPathStats, QuicPeerConn, QuicTransport};
 pub use tcp::{

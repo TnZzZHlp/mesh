@@ -9,11 +9,48 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use url::Url;
+
+fn shared_tls_connector() -> Result<tokio_rustls::TlsConnector> {
+    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
+    if let Some(c) = CONNECTOR.get() {
+        return Ok(c.clone());
+    }
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    Ok(CONNECTOR.get_or_init(|| connector).clone())
+}
+
+async fn connect_protected_tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
+    let mut last_err = None;
+    for addr in tokio::net::lookup_host((host, port)).await? {
+        let domain = match addr {
+            std::net::SocketAddr::V4(_) => socket2::Domain::IPV4,
+            std::net::SocketAddr::V6(_) => socket2::Domain::IPV6,
+        };
+        let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        let _ = mesh_transport::protect_underlay_socket(&sock, None, addr.is_ipv4());
+        sock.set_nonblocking(true)?;
+        let tcp_sock = tokio::net::TcpSocket::from_std_stream(sock.into());
+        match tcp_sock.connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::new)
+        .unwrap_or_else(|| anyhow::anyhow!("no resolved address for {host}:{port}")))
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ExitBypassConfig {
@@ -155,19 +192,10 @@ async fn download(raw: &str) -> Result<String> {
         validate(&url)?;
         let host = url.host().unwrap().to_string();
         let host = host.trim_matches(['[', ']']);
-        let tcp =
-            tokio::net::TcpStream::connect((host, url.port_or_known_default().unwrap())).await?;
+        let tcp = connect_protected_tcp(host, url.port_or_known_default().unwrap()).await?;
         let stream: Box<dyn Stream> = if url.scheme() == "https" {
-            let roots =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
             Box::new(
-                tokio_rustls::TlsConnector::from(Arc::new(cfg))
+                shared_tls_connector()?
                     .connect(host.to_owned().try_into()?, tcp)
                     .await?,
             )
@@ -187,12 +215,18 @@ async fn download(raw: &str) -> Result<String> {
             .body(Empty::<Bytes>::new())?;
         let res = sender.send_request(req).await?;
         if matches!(res.status().as_u16(), 301 | 302 | 307 | 308) {
-            url = url.join(
+            let next = url.join(
                 res.headers()
                     .get("location")
                     .ok_or_else(|| anyhow::anyhow!("missing location"))?
                     .to_str()?,
             )?;
+            ensure!(
+                !(url.scheme() == "https" && next.scheme() != "https"),
+                "refused HTTPS downgrade redirect to {}",
+                next.scheme()
+            );
+            url = next;
             continue;
         }
         ensure!(res.status().is_success(), "HTTP {}", res.status());
@@ -222,7 +256,7 @@ mod tests {
                 "200 OK\r\n\r\n",
             ] {
                 let (mut s, _) = server.accept().await.unwrap();
-                s.read(&mut [0; 2048]).await.unwrap();
+                let _ = s.read(&mut [0; 2048]).await.unwrap();
                 s.write_all(format!("HTTP/1.0 {reply}").as_bytes())
                     .await
                     .unwrap();

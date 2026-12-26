@@ -15,7 +15,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use sha2::{Digest, Sha256};
+use x509_parser::oid_registry::OID_SIG_ED25519;
 use x509_parser::prelude::{FromDer, X509Certificate};
+use zeroize::Zeroize;
 
 use crate::error::TransportError;
 
@@ -45,6 +47,12 @@ pub struct NetworkCa {
     ca_cert_der: CertificateDer<'static>,
     ca_cert_pem: String,
     ca_key_pem: String,
+}
+
+impl Drop for NetworkCa {
+    fn drop(&mut self) {
+        self.ca_key_pem.zeroize();
+    }
 }
 
 impl NetworkCa {
@@ -256,6 +264,12 @@ pub struct MemberCertBundle {
     pub leaf_key_der: Vec<u8>,
 }
 
+impl Drop for MemberCertBundle {
+    fn drop(&mut self) {
+        self.leaf_key_der.zeroize();
+    }
+}
+
 impl std::fmt::Debug for MemberCertBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemberCertBundle")
@@ -265,16 +279,28 @@ impl std::fmt::Debug for MemberCertBundle {
     }
 }
 
+/// Extract the PKCS#8 DER private key bytes directly from a `DeviceIdentity` without signing a CSR.
+pub fn extract_pkcs8_der(identity: &DeviceIdentity) -> Result<Vec<u8>, TransportError> {
+    let mut key_pem = identity
+        .to_pkcs8_pem()
+        .map_err(|e| TransportError::Cert(e.to_string()))?;
+    let kp = KeyPair::from_pem(&key_pem)
+        .map_err(|e| TransportError::Cert(format!("keypair from pem: {e}")))?;
+    key_pem.zeroize();
+    Ok(kp.serialize_der())
+}
+
 /// Create a PKCS#10 CSR PEM locally from the device's Ed25519 identity.
 /// The private key stays strictly on the device.
 pub fn create_member_csr_pem(
     identity: &DeviceIdentity,
 ) -> Result<(String, Vec<u8>), TransportError> {
-    let key_pem = identity
+    let mut key_pem = identity
         .to_pkcs8_pem()
         .map_err(|e| TransportError::Cert(e.to_string()))?;
     let kp = KeyPair::from_pem(&key_pem)
         .map_err(|e| TransportError::Cert(format!("keypair from pem: {e}")))?;
+    key_pem.zeroize();
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, identity.node_id().to_hex());
@@ -306,6 +332,12 @@ pub fn extract_node_id_from_cert_der(cert_der: &[u8]) -> Result<NodeId, Transpor
     let (_, cert) = X509Certificate::from_der(cert_der)
         .map_err(|e| TransportError::Cert(format!("x509 parse failed: {e}")))?;
     let spki = cert.public_key();
+    if spki.algorithm.algorithm != OID_SIG_ED25519 {
+        return Err(TransportError::Cert(format!(
+            "expected Ed25519 SPKI algorithm OID (1.3.101.112), got {}",
+            spki.algorithm.algorithm
+        )));
+    }
     let raw_key = spki.subject_public_key.data.as_ref();
     if raw_key.len() != 32 {
         return Err(TransportError::Cert(format!(

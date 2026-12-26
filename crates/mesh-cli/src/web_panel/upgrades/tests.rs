@@ -145,3 +145,39 @@ async fn authenticated_multitarget_rollout() -> Result<()> {
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn contained_incoming_open_rejects_traversal_and_symlinks() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("mesh-inc-{}", Uuid::new_v4()));
+    let incoming = root.join("incoming");
+    let sub = incoming.join("sub");
+    std::fs::create_dir_all(&sub)?;
+    let secret = root.join("secret.txt");
+    std::fs::write(&secret, b"top-secret")?;
+    std::fs::write(sub.join("good.bin"), b"ok-payload")?;
+    std::os::unix::fs::symlink(&secret, incoming.join("link.bin"))?;
+    std::os::unix::fs::symlink(&root, incoming.join("dirlink"))?;
+
+    // Valid relative regular file succeeds
+    let mut f = open_contained_incoming_file(&incoming, std::path::Path::new("sub/good.bin"))
+        .expect("regular file under incoming must open");
+    let mut content = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut content)?;
+    assert_eq!(content, b"ok-payload");
+
+    // Traversal, absolute path, leaf symlink, and directory symlink must all be rejected
+    for bad in [
+        "../secret.txt",
+        "/etc/passwd",
+        "link.bin",
+        "dirlink/secret.txt",
+    ] {
+        assert!(
+            open_contained_incoming_file(&incoming, std::path::Path::new(bad)).is_err(),
+            "path '{bad}' must be rejected"
+        );
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

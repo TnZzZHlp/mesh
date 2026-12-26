@@ -7,7 +7,6 @@
     "build": "vue-tsc --noEmit && vite build"
   },
   "dependencies": {
-    "allo-font": "^1.2.5",
     "vue": "^3.5.0"
   },
   "devDependencies": {

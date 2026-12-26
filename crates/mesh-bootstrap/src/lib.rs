@@ -100,25 +100,34 @@ pub async fn serve_live_iroh(
     info!(endpoint_id = %ep.id(), "Iroh first-time bootstrap responder online");
 
     let handle = tokio::spawn(async move {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
         while let Some(incoming) = ep.accept().await {
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                debug!("iroh bootstrap connection limit reached; dropping incoming");
+                continue;
+            };
             let data = feed.0.borrow().clone();
             tokio::spawn(async move {
-                match incoming.await {
-                    Ok(conn) => {
-                        match conn.open_uni().await {
+                let _permit = permit;
+                let res = tokio::time::timeout(Duration::from_secs(10), async {
+                    match incoming.await {
+                        Ok(conn) => match conn.open_uni().await {
                             Ok(mut send) => {
                                 let len = (data.len() as u32).to_be_bytes();
                                 let _ = send.write_all(&len).await;
                                 let _ = send.write_all(&data).await;
                                 let _ = send.finish();
-                                // Allow client to finish reading before closing connection
                                 let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed())
                                     .await;
                             }
                             Err(e) => debug!(error = %e, "iroh bootstrap open_uni failed"),
-                        }
+                        },
+                        Err(e) => debug!(error = %e, "iroh bootstrap accept failed"),
                     }
-                    Err(e) => debug!(error = %e, "iroh bootstrap accept failed"),
+                })
+                .await;
+                if res.is_err() {
+                    debug!("iroh bootstrap responder timed out");
                 }
             });
         }
@@ -142,14 +151,31 @@ pub async fn serve_live_tcp(
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let data = feed.0.borrow().clone();
-            tokio::spawn(async move {
-                let len = (data.len() as u32).to_be_bytes();
-                let _ = stream.write_all(&len).await;
-                let _ = stream.write_all(&data).await;
-                let _ = stream.shutdown().await;
-            });
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+        loop {
+            match listener.accept().await {
+                Ok((mut stream, _)) => {
+                    let Ok(permit) = sem.clone().try_acquire_owned() else {
+                        debug!("tcp bootstrap connection limit reached; dropping incoming");
+                        continue;
+                    };
+                    let data = feed.0.borrow().clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                            let len = (data.len() as u32).to_be_bytes();
+                            let _ = stream.write_all(&len).await;
+                            let _ = stream.write_all(&data).await;
+                            let _ = stream.shutdown().await;
+                        })
+                        .await;
+                    });
+                }
+                Err(e) => {
+                    debug!(error = %e, "tcp bootstrap accept error; retrying");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
         }
     });
 
@@ -164,16 +190,25 @@ pub async fn fetch_and_verify_bootstrap(
 ) -> Result<BootstrapManifest, BootstrapError> {
     let raw = match source {
         BootstrapSource::ManualEndpoint(addr) => {
-            let mut stream = TcpStream::connect(addr).await?;
-            let mut len_buf = [0u8; 4];
-            stream.read_exact(&mut len_buf).await?;
-            let len = u32::from_be_bytes(len_buf) as usize;
-            if len == 0 || len > MAX_BOOTSTRAP_BYTES {
-                return Err(BootstrapError::PayloadTooLarge(len));
-            }
-            let mut buf = vec![0u8; len];
-            stream.read_exact(&mut buf).await?;
-            buf
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let mut stream = TcpStream::connect(addr).await?;
+                let mut len_buf = [0u8; 4];
+                stream.read_exact(&mut len_buf).await?;
+                let len = u32::from_be_bytes(len_buf) as usize;
+                if len == 0 || len > MAX_BOOTSTRAP_BYTES {
+                    return Err(BootstrapError::PayloadTooLarge(len));
+                }
+                let mut buf = vec![0u8; len];
+                stream.read_exact(&mut buf).await?;
+                Ok::<Vec<u8>, BootstrapError>(buf)
+            })
+            .await
+            .map_err(|_| {
+                BootstrapError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "manual bootstrap fetch timed out",
+                ))
+            })??
         }
         BootstrapSource::ManifestFile(path) => tokio::fs::read(path).await?,
         BootstrapSource::IrohEndpoint(ep_id) => {

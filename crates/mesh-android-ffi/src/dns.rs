@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests;
+mod tcp;
 mod wire;
 
 use anyhow::{Result, ensure};
@@ -8,9 +9,13 @@ use mesh_protocol::MemberRecord;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU16, Ordering},
+    },
     time::Duration,
 };
+use tcp::TcpDnsState;
 use tokio::{
     net::UdpSocket,
     sync::{Semaphore, watch},
@@ -81,20 +86,28 @@ fn records(members: &[MemberRecord]) -> HashMap<String, Ipv4Addr> {
 }
 
 pub struct LocalDns {
-    names: RwLock<HashMap<String, Ipv4Addr>>,
+    names: Arc<RwLock<HashMap<String, Ipv4Addr>>>,
     config: watch::Sender<Option<Arc<[SocketAddr]>>>,
     permits: Arc<Semaphore>,
+    mtu: Arc<AtomicU16>,
+    tcp: Arc<Mutex<TcpDnsState>>,
 }
 
 impl LocalDns {
     pub fn new(enabled: bool, upstreams: Vec<String>) -> Result<Self> {
         let dns = Self {
-            names: RwLock::default(),
+            names: Arc::new(RwLock::default()),
             config: watch::channel(None).0,
             permits: Arc::new(Semaphore::new(64)),
+            mtu: Arc::new(AtomicU16::new(1280)),
+            tcp: Arc::new(Mutex::new(TcpDnsState::default())),
         };
         dns.configure(enabled, upstreams)?;
         Ok(dns)
+    }
+
+    pub fn set_mtu(&self, mtu: u16) {
+        self.mtu.store(mtu.max(576), Ordering::Release);
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -121,6 +134,10 @@ impl LocalDns {
             }
         }
         self.config.send_replace(enabled.then(|| servers.into()));
+        self.tcp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(())
     }
 }
@@ -128,14 +145,24 @@ impl LocalDns {
 impl PacketInterceptor for LocalDns {
     fn update_members(&self, members: &[MemberRecord]) {
         let names = records(members);
-        let previous = std::mem::replace(&mut *self.names.write().unwrap(), names);
+        let mut guard = self.names.write().unwrap_or_else(|e| e.into_inner());
+        let previous = std::mem::replace(&mut *guard, names);
+        drop(guard);
         drop(previous);
     }
 
     fn intercept(&self, packet: &[u8], injector: &TunInjector) -> InterceptOutcome {
         use InterceptOutcome::*;
         let Some((client, raw)) = Endpoint::request(packet, DNS_IP) else {
-            return PassThrough;
+            return tcp::intercept_tcp(
+                packet,
+                injector,
+                &self.names,
+                &self.config,
+                &self.permits,
+                &self.mtu,
+                &self.tcp,
+            );
         };
         let mut changes = self.config.subscribe();
         let Some(servers) = changes.borrow_and_update().clone() else {
@@ -148,7 +175,7 @@ impl PacketInterceptor for LocalDns {
             let ip = std::str::from_utf8(label).ok().and_then(|name| {
                 self.names
                     .read()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .get(&name.to_ascii_lowercase())
                     .copied()
             });
@@ -163,13 +190,16 @@ impl PacketInterceptor for LocalDns {
         };
         let raw = raw.to_vec();
         let injector = injector.clone();
+        let mtu = self.mtu.load(Ordering::Acquire);
         tokio::spawn(async move {
             let _permit = permit;
             tokio::select! {
                 biased;
                 _ = changes.changed() => {},
-                response = forward(&raw,&servers) => {
-                    let _ = injector.try_inject(DNS.send_to(client,&response));
+                response = forward(&raw, &servers, mtu) => {
+                    if !response.is_empty() {
+                        let _ = injector.try_inject(DNS.send_to(client, &response));
+                    }
                 }
             }
         });
@@ -177,9 +207,13 @@ impl PacketInterceptor for LocalDns {
     }
 }
 
-async fn forward(raw: &[u8], servers: &[SocketAddr]) -> Vec<u8> {
-    let q = Question::parse(raw).unwrap();
-    let mut buf = vec![0u8; 65507];
+async fn forward(raw: &[u8], servers: &[SocketAddr], mtu: u16) -> Vec<u8> {
+    let Some(q) = Question::parse(raw) else {
+        return Vec::new();
+    };
+    let max_dns_payload = usize::from(mtu).saturating_sub(28).max(512);
+    let query_bytes = q.clamp_edns_udp_size(max_dns_payload.min(u16::MAX as usize) as u16);
+    let mut buf = vec![0u8; 4096];
     for &server in servers {
         let exchange = async {
             let bind = if server.is_ipv4() {
@@ -189,7 +223,7 @@ async fn forward(raw: &[u8], servers: &[SocketAddr]) -> Vec<u8> {
             };
             let socket = UdpSocket::bind(bind).await?;
             socket.connect(server).await?;
-            socket.send(raw).await?;
+            socket.send(&query_bytes).await?;
             loop {
                 let len = socket.recv(&mut buf).await?;
                 if q.accepts(&buf[..len]) {
@@ -200,6 +234,12 @@ async fn forward(raw: &[u8], servers: &[SocketAddr]) -> Vec<u8> {
         if let Ok(Ok(len)) = timeout(Duration::from_millis(1200), exchange).await {
             if buf[3] & 15 == 2 {
                 continue;
+            }
+            if len > max_dns_payload {
+                // Upstream ignored clamped EDNS0 UDP payload size; return a clean TC=1 truncated
+                // reply so the client retries via our DNS-over-TCP responder instead of receiving
+                // an unfragmented packet exceeding the TUN MTU.
+                return q.answer(0x0200, None);
             }
             buf.truncate(len);
             return buf;

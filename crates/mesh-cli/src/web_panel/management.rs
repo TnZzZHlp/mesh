@@ -157,12 +157,12 @@ pub(super) async fn delete_passkey(
     AxumPath(id): AxumPath<String>,
 ) -> Reply {
     st.require_auth(&headers)?;
-    let mut keys = st.passkeys.lock().unwrap();
-    let index = removal_index(keys.credentials.iter().map(|key| key.id.as_str()), &id)?;
-    let mut next = keys.clone();
-    next.credentials.remove(index);
-    next.save(&st.passkeys_path).map_err(internal)?;
-    *keys = next;
+    st.mutate_passkeys(move |keys| {
+        let index = removal_index(keys.credentials.iter().map(|key| key.id.as_str()), &id)?;
+        keys.credentials.remove(index);
+        Ok(())
+    })
+    .await?;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -321,7 +321,7 @@ pub(super) struct MemberUpdate {
 }
 
 fn revision(result: Result<u64, mesh_control::ControlError>) -> Reply {
-    let revision = result.map_err(invalid)?;
+    let revision = result.map_err(map_control_error)?;
     Ok(Json(serde_json::json!({"ok": true, "revision": revision})))
 }
 
@@ -365,7 +365,7 @@ pub(super) async fn auto_assign_member_ips(
     if req.dry_run {
         let added = store
             .preview_auto_assign_member_ips(&uuid, &node_id, &req.current_ips.unwrap_or_default())
-            .map_err(invalid)?;
+            .map_err(map_control_error)?;
         return Ok(Json(serde_json::json!({
             "ok": true,
             "added_ips": added.iter().map(ToString::to_string).collect::<Vec<_>>()

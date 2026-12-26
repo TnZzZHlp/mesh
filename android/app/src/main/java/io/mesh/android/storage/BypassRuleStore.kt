@@ -40,7 +40,11 @@ class BypassRuleStore(filesDir: File) {
                 connection.setRequestProperty("User-Agent", "mesh-android/0.1")
                 val code = connection.responseCode
                 if (code in listOf(301, 302, 307, 308)) {
-                    url = URL(url, checkNotNull(connection.getHeaderField("Location")))
+                    val nextUrl = URL(url, checkNotNull(connection.getHeaderField("Location")))
+                    require(!(url.protocol == "https" && nextUrl.protocol != "https")) {
+                        "拒绝从 HTTPS 降级重定向到 ${nextUrl.protocol}"
+                    }
+                    url = nextUrl
                 } else {
                     check(code == 200) { "HTTP $code" }
                     val output = java.io.ByteArrayOutputStream()

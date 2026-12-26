@@ -151,7 +151,7 @@ impl EedScheduler {
     ) {
         let before = path.reserved_until;
         reserve_slot(path, bytes, self.cfg.max_queue_delay, now);
-        path.tx_packets += (count - 1) as u64;
+        path.tx_packets += count.saturating_sub(1) as u64;
         if let Some(affinity) = self.flow_state.get_mut(&flow_id) {
             affinity.last_est_arrival += path.reserved_until.saturating_duration_since(before);
         }
@@ -202,12 +202,17 @@ impl EedScheduler {
         let eligible = |p: &PathStats| {
             !is_reorder_eligible
                 || self.cfg.mode != SchedulingMode::PerPacket
-                || !paths.iter().any(|other| {
-                    other.path_id != p.path_id
-                        && is_path_usable(other, wire_bytes)
-                        && p.shares_weak_link(other)
-                        && link_rank(other, prev_aff, now) < link_rank(p, prev_aff, now)
-                })
+                || paths.len() <= 1
+                || {
+                    let mut p_rank = None;
+                    !paths.iter().any(|other| {
+                        other.path_id != p.path_id
+                            && is_path_usable(other, wire_bytes)
+                            && p.shares_weak_link(other)
+                            && link_rank(other, prev_aff, now)
+                                < *p_rank.get_or_insert_with(|| link_rank(p, prev_aff, now))
+                    })
+                }
         };
         let (mut chosen_idx, mut chosen_arrival) =
             self.best_path(paths, wire_bytes, is_interactive, now, eligible)?;
@@ -337,7 +342,20 @@ impl EedScheduler {
             },
         );
         if self.flow_state.len() > 4096 {
-            self.flow_state.clear();
+            self.flow_state
+                .retain(|_, v| now.saturating_duration_since(v.last_sent) < Duration::from_secs(30));
+            if self.flow_state.len() > 4096 {
+                // Evict older entries without wiping out active flow affinities.
+                let mut entries: Vec<(u32, Instant)> = self
+                    .flow_state
+                    .iter()
+                    .map(|(&fid, v)| (fid, v.last_sent))
+                    .collect();
+                entries.sort_unstable_by_key(|&(_, at)| at);
+                for (fid, _) in entries.into_iter().take(self.flow_state.len() / 2) {
+                    self.flow_state.remove(&fid);
+                }
+            }
         }
 
         ScheduleDecision {

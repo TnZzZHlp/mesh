@@ -17,7 +17,6 @@ use tracing::warn;
 #[derive(Clone, Copy)]
 enum ForwardHeaderChoice {
     V2(mesh_protocol::ForwardHeaderV2, [u8; 32]),
-    V1(mesh_protocol::ForwardHeader),
 }
 
 pub(crate) async fn inbound(
@@ -50,7 +49,12 @@ pub(crate) async fn inbound(
                         break;
                     };
                     tokio::select! {
-                        _ = current.send(&pkt) => break,
+                        result = current.send(&pkt) => {
+                            if result.is_err() {
+                                drops_in.fetch_add(1, Ordering::Relaxed);
+                            }
+                            break;
+                        }
                         _ = tun_in.changed() => continue,
                     }
                 }
@@ -104,8 +108,11 @@ pub(crate) async fn outbound(
     let sessions = &diag.sessions;
     let policy_expired = &diag.policy_expired;
     let datagram_drops = &diag.datagram_drops;
-    let mut cached_route: Option<(u64, IpAddr, Arc<PeerSession>, Option<ForwardHeaderChoice>)> =
-        None;
+    const ROUTE_CACHE_CAP: usize = 32;
+    let mut cache_rev = u64::MAX;
+    let mut cached_local_v4 = Ipv4Addr::UNSPECIFIED;
+    let mut route_cache: Vec<(IpAddr, Arc<PeerSession>, Option<ForwardHeaderChoice>)> =
+        Vec::with_capacity(ROUTE_CACHE_CAP);
     loop {
         let Some(tun) = tun_rx.borrow_and_update().clone() else {
             if tun_rx.changed().await.is_err() {
@@ -113,7 +120,7 @@ pub(crate) async fn outbound(
             }
             continue;
         };
-        if let Some((_, _, peer, None)) = &cached_route {
+        if let Some((_, peer, None)) = route_cache.first() {
             peer.pace_bulk().await;
         }
         let mut received = tokio::select! {
@@ -122,9 +129,12 @@ pub(crate) async fn outbound(
             result = tun.recv_with_gso(|buffer, n| {
                 let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
                 if interceptor.is_some() || policy_expired.load(Ordering::Relaxed) {return false;}
-                let Some((rev,dst,sess,None))=&cached_route else{return false};
-                if *rev!=policy_revision.load(Ordering::Acquire){return false;}
-                parse_ip(mesh_protocol::gso::ip_payload(raw)).is_ok_and(|ip|ip.dst_ip==*dst && sess.try_send_gso(buffer, n,&ip))
+                if cache_rev != policy_revision.load(Ordering::Acquire) {return false;}
+                let Ok(ip) = parse_ip(mesh_protocol::gso::ip_payload(raw)) else {return false};
+                route_cache
+                    .iter()
+                    .find(|(dst, _, hdr)| *dst == ip.dst_ip && hdr.is_none())
+                    .is_some_and(|(_, sess, _)| sess.try_send_gso(buffer, n, &ip))
             }) => result?,
         };
         let packets = received.packets();
@@ -143,13 +153,31 @@ pub(crate) async fn outbound(
                 }
             } else if let Ok(parsed) = parse_ip(buf) {
                 let cur_rev = policy_revision.load(Ordering::Acquire);
-                let hit = match &cached_route {
-                    Some((r, ip, ..)) if *r == cur_rev && *ip == parsed.dst_ip => true,
-                    _ => false,
-                };
-                if !hit {
+                if cache_rev != cur_rev {
+                    route_cache.clear();
+                    cache_rev = cur_rev;
+                    cached_local_v4 = diag
+                        .local_ips
+                        .read()
+                        .await
+                        .iter()
+                        .find_map(|n| match n {
+                            IpNet::V4(v4) => Some(v4.addr()),
+                            IpNet::V6(_) => None,
+                        })
+                        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                }
+                let idx = if let Some(pos) =
+                    route_cache.iter().position(|(ip, ..)| *ip == parsed.dst_ip)
+                {
+                    if pos != 0 {
+                        let entry = route_cache.remove(pos);
+                        route_cache.insert(0, entry);
+                    }
+                    Some(0)
+                } else {
                     let next_hop = routing_table.read().await.lookup_with_kind(parsed.dst_ip);
-                    cached_route = if let Some((nh, via_exit)) = next_hop
+                    let resolved = if let Some((nh, via_exit)) = next_hop
                         && nh != local_node_id
                     {
                         if via_exit {
@@ -160,33 +188,23 @@ pub(crate) async fn outbound(
                                 .await
                                 .get(&nh)
                                 .cloned()
-                                .map(|s| (cur_rev, parsed.dst_ip, s, None))
+                                .map(|s| (parsed.dst_ip, s, None))
                         } else {
-                            let local_v4 = diag
-                                .local_ips
-                                .read()
-                                .await
-                                .iter()
-                                .find_map(|n| match n {
-                                    IpNet::V4(v4) => Some(v4.addr()),
-                                    IpNet::V6(_) => None,
-                                })
-                                .unwrap_or(Ipv4Addr::UNSPECIFIED);
                             match topology_router
                                 .read()
                                 .await
-                                .resolve_forward_v2(nh, local_v4)
+                                .resolve_forward_v2(nh, cached_local_v4)
                             {
                                 mesh_dataplane::RouteDecisionV2::Direct => sessions
                                     .read()
                                     .await
                                     .get(&nh)
                                     .cloned()
-                                    .map(|s| (cur_rev, parsed.dst_ip, s, None)),
+                                    .map(|s| (parsed.dst_ip, s, None)),
                                 mesh_dataplane::RouteDecisionV2::Forward {
                                     next_hop,
                                     header_v2,
-                                    header_v1,
+                                    ..
                                 } => {
                                     if let Some(sess) =
                                         sessions.read().await.get(&next_hop).cloned()
@@ -198,12 +216,11 @@ pub(crate) async fn outbound(
                                         {
                                             Some(ForwardHeaderChoice::V2(h2, key))
                                         } else {
-                                            header_v1.map(ForwardHeaderChoice::V1)
+                                            None
                                         };
                                         if let Some(hdr) = choice {
-                                            Some((cur_rev, parsed.dst_ip, sess, Some(hdr)))
+                                            Some((parsed.dst_ip, sess, Some(hdr)))
                                         } else {
-                                            cached_route = None;
                                             datagram_drops.fetch_add(1, Ordering::Relaxed);
                                             continue;
                                         }
@@ -212,7 +229,6 @@ pub(crate) async fn outbound(
                                     }
                                 }
                                 mesh_dataplane::RouteDecisionV2::Blocked => {
-                                    cached_route = None;
                                     datagram_drops.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
@@ -221,8 +237,17 @@ pub(crate) async fn outbound(
                     } else {
                         None
                     };
-                }
-                if let Some((_, _, sess, header)) = &cached_route {
+                    if let Some(entry) = resolved {
+                        if route_cache.len() >= ROUTE_CACHE_CAP {
+                            route_cache.pop();
+                        }
+                        route_cache.insert(0, entry);
+                        Some(0)
+                    } else {
+                        None
+                    }
+                };
+                if let Some((_, sess, header)) = idx.and_then(|i| route_cache.get(i)) {
                     let dropped = if let Some(h) = header {
                         let pending = batch.flush();
                         let cur_mtu = inner_mtu.load(Ordering::Acquire);
@@ -237,9 +262,6 @@ pub(crate) async fn outbound(
                                     buf,
                                 );
                                 mesh_protocol::encode_forward_v2_frame(&signed, buf, cur_mtu)
-                            }
-                            ForwardHeaderChoice::V1(h1) => {
-                                mesh_protocol::encode_forward_frame(h1, buf, cur_mtu)
                             }
                         };
                         let failed = match encoded {

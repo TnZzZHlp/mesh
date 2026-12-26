@@ -7,6 +7,7 @@ use bytes::Bytes;
 pub const DEFAULT_REORDER_MAX_HOLD: Duration = Duration::from_millis(15);
 pub const DEFAULT_REORDER_MAX_PACKETS: usize = 512;
 pub const DEFAULT_REORDER_MAX_SESSION_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_TRACKED_FLOWS: usize = 4096;
 
 #[derive(Debug)]
 struct FlowBuffer {
@@ -74,6 +75,10 @@ impl ReorderBuffer {
         now: Option<Instant>,
         ready: &mut Vec<Bytes>,
     ) {
+        if !self.flows.contains_key(&flow_id) && self.flows.len() >= MAX_TRACKED_FLOWS {
+            ready.push(payload);
+            return;
+        }
         let entry = self.flows.entry(flow_id).or_insert_with(|| FlowBuffer {
             next_seq: flow_seq,
             buffered: BTreeMap::new(),
@@ -184,19 +189,22 @@ impl ReorderBuffer {
 
     pub fn flush_expired(&mut self, now: Instant) -> Vec<Bytes> {
         let mut ready = Vec::new();
-        let mut stale_flows = Vec::new();
+        let max_packets_per_flow = self.max_packets_per_flow;
+        let max_hold = self.max_hold;
+        let current_bytes = &mut self.current_bytes;
+        let gap_skips = &mut self.gap_skips;
 
-        for (&flow_id, fb) in self.flows.iter_mut() {
-            if self.max_packets_per_flow == DEFAULT_REORDER_MAX_PACKETS {
+        self.flows.retain(|_, fb| {
+            if max_packets_per_flow == DEFAULT_REORDER_MAX_PACKETS {
                 fb.packet_limit = fb.arrivals.clamp(DEFAULT_REORDER_MAX_PACKETS, 2048);
                 fb.arrivals = 0;
             }
             while let Some((&first_seq, &(_, inserted_at))) = fb.buffered.first_key_value() {
-                if now.saturating_duration_since(inserted_at) >= self.max_hold {
-                    self.gap_skips += first_seq.saturating_sub(fb.next_seq);
+                if now.saturating_duration_since(inserted_at) >= max_hold {
+                    *gap_skips += first_seq.saturating_sub(fb.next_seq);
                     fb.next_seq = first_seq;
                     while let Some((pkt, _)) = fb.buffered.remove(&fb.next_seq) {
-                        self.current_bytes = self.current_bytes.saturating_sub(pkt.len());
+                        *current_bytes = current_bytes.saturating_sub(pkt.len());
                         ready.push(pkt);
                         fb.next_seq += 1;
                     }
@@ -204,17 +212,11 @@ impl ReorderBuffer {
                     break;
                 }
             }
-            if fb.buffered.is_empty()
+            !(fb.buffered.is_empty()
                 && now.saturating_duration_since(*fb.last_active.get_or_insert(now))
-                    >= Duration::from_millis(250)
-            {
-                stale_flows.push(flow_id);
-            }
-        }
+                    >= Duration::from_millis(250))
+        });
 
-        for fid in stale_flows {
-            self.flows.remove(&fid);
-        }
         ready
     }
 }

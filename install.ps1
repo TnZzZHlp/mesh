@@ -27,7 +27,7 @@ $dest = Join-Path $env:ProgramFiles 'Mesh'
 $tmp = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
 try {
     $zip = Join-Path $tmp.FullName 'wintun.zip'
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest -UseBasicParsing -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip
     if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
         throw 'Wintun SHA256 mismatch'
@@ -42,9 +42,9 @@ try {
 $state = Join-Path $env:ProgramData 'Mesh'
 if (!(Test-Path -LiteralPath $state)) {
     New-Item -ItemType Directory -Path $state | Out-Null
-    icacls.exe $state /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-    if ($LASTEXITCODE) { throw 'Failed to secure Mesh state directory' }
 }
+icacls.exe $state /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE) { throw 'Failed to secure Mesh state directory' }
 $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 if (($path -split ';') -notcontains $dest) {
     [Environment]::SetEnvironmentVariable('Path', "$path;$dest", 'Machine')

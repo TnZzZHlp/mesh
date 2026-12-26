@@ -26,6 +26,12 @@ use management::*;
 
 const SESSION_COOKIE_NAME: &str = "mesh_session";
 const SESSION_TTL_SECS: i64 = 86400;
+const MAX_PENDING_CHALLENGES: usize = 128;
+const MAX_ACTIVE_SESSIONS: usize = 1024;
+const AUTH_RATE_WINDOW_SECS: i64 = 60;
+const AUTH_RATE_MAX_REQUESTS: usize = 30;
+const AUTH_RATE_MAX_KEYS: usize = 2048;
+const MAX_SETUP_TOKEN_LEN: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredPasskeyRecord {
@@ -42,32 +48,56 @@ struct StoredPasskeys {
 }
 
 impl StoredPasskeys {
-    fn load_or_new(path: &Path) -> Self {
-        if let Ok(raw) = std::fs::read_to_string(path)
-            && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
-        {
-            return parsed;
-        }
-        Self {
-            user_id: Uuid::new_v4(),
-            credentials: Vec::new(),
+    fn load_or_new(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str::<Self>(&raw)
+                .with_context(|| format!("failed to parse passkeys file {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                user_id: Uuid::new_v4(),
+                credentials: Vec::new(),
+            }),
+            Err(e) => {
+                Err(e).with_context(|| format!("failed to read passkeys file {}", path.display()))
+            }
         }
     }
 
     fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4()));
+        let payload = serde_json::to_string_pretty(self)?;
+        let write_res = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            let mut f = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?
+            };
+            #[cfg(not(unix))]
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(payload.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        std::fs::rename(&tmp, path)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 }
@@ -75,6 +105,7 @@ impl StoredPasskeys {
 struct PendingReg {
     state: PasskeyRegistration,
     label: String,
+    is_initial_setup: bool,
     expires_at: i64,
 }
 
@@ -91,10 +122,14 @@ struct WebState {
     passkeys_path: PathBuf,
     db_path: PathBuf,
     daemon_admin: SocketAddr,
+    trusted_proxies: Arc<Vec<ipnet::IpNet>>,
+    setup_token: Arc<Mutex<Option<String>>>,
     passkeys: Arc<Mutex<StoredPasskeys>>,
+    passkeys_io: Arc<tokio::sync::Mutex<()>>,
     pending_regs: Arc<Mutex<HashMap<String, PendingReg>>>,
     pending_auths: Arc<Mutex<HashMap<String, PendingAuth>>>,
     sessions: Arc<Mutex<HashMap<String, i64>>>,
+    auth_rate: Arc<Mutex<HashMap<String, Vec<i64>>>>,
 }
 
 impl WebState {
@@ -102,14 +137,134 @@ impl WebState {
         self.passkeys.lock().unwrap().credentials.is_empty()
     }
 
+    fn has_setup_token(&self) -> bool {
+        self.setup_token.lock().unwrap().is_some()
+    }
+
+    fn cookie_secure_attr(&self) -> &'static str {
+        if self.rp_origin.starts_with("https://") {
+            "; Secure"
+        } else {
+            ""
+        }
+    }
+
+    fn is_trusted_proxy(&self, ip: std::net::IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|net| net.contains(&ip))
+    }
+
+    fn rate_limit_key(&self, peer_ip: Option<std::net::IpAddr>, headers: &HeaderMap) -> String {
+        if let Some(ip) = peer_ip {
+            if self.is_trusted_proxy(ip)
+                && let Some(forwarded) = headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+            {
+                // Walk right-to-left skipping trusted proxy hops to resist spoofed leftmost headers.
+                let client = forwarded
+                    .split(',')
+                    .rev()
+                    .map(str::trim)
+                    .find(|part| {
+                        part.parse::<std::net::IpAddr>()
+                            .ok()
+                            .is_some_and(|parsed| !self.is_trusted_proxy(parsed))
+                    })
+                    .or_else(|| {
+                        forwarded
+                            .split(',')
+                            .map(str::trim)
+                            .find(|part| part.parse::<std::net::IpAddr>().is_ok())
+                    })
+                    .filter(|s| !s.is_empty());
+                if let Some(c) = client {
+                    return format!("xff:{c}");
+                }
+            }
+            return format!("ip:{ip}");
+        }
+        "local-test".to_string()
+    }
+
+    fn check_auth_rate(
+        &self,
+        peer_ip: Option<std::net::IpAddr>,
+        headers: &HeaderMap,
+    ) -> Result<(), ApiError> {
+        let key = self.rate_limit_key(peer_ip, headers);
+        let now = Utc::now().timestamp();
+        let cutoff = now - AUTH_RATE_WINDOW_SECS;
+        let mut map = self.auth_rate.lock().unwrap();
+        if map.len() >= AUTH_RATE_MAX_KEYS && !map.contains_key(&key) {
+            map.retain(|_, hits| {
+                hits.retain(|&ts| ts > cutoff);
+                !hits.is_empty()
+            });
+            if map.len() >= AUTH_RATE_MAX_KEYS {
+                return Err(api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many authentication attempts; retry shortly",
+                ));
+            }
+        }
+        let hits = map.entry(key).or_default();
+        hits.retain(|&ts| ts > cutoff);
+        if hits.len() >= AUTH_RATE_MAX_REQUESTS {
+            return Err(api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many authentication attempts; retry shortly",
+            ));
+        }
+        hits.push(now);
+        Ok(())
+    }
+
+    fn verify_setup_token(&self, provided: Option<&str>) -> bool {
+        use subtle::ConstantTimeEq;
+        let guard = self.setup_token.lock().unwrap();
+        let Some(expected) = guard.as_deref() else {
+            return true;
+        };
+        let Some(given) = provided.map(str::trim) else {
+            return false;
+        };
+        given.len() == expected.len() && bool::from(given.as_bytes().ct_eq(expected.as_bytes()))
+    }
+
+    /// Execute a passkey state mutation + atomic disk persistence inside a detached task so
+    /// cancelling the calling HTTP request cannot release `passkeys_io` while disk I/O is in flight.
+    async fn mutate_passkeys<F, R>(&self, mutate: F) -> Result<R, ApiError>
+    where
+        F: FnOnce(&mut StoredPasskeys) -> Result<R, ApiError> + Send + 'static,
+        R: Send + 'static,
+    {
+        let st = self.clone();
+        tokio::spawn(async move {
+            let _io_guard = st.passkeys_io.lock().await;
+            let mut next = st.passkeys.lock().unwrap().clone();
+            let result = mutate(&mut next)?;
+            let save_copy = next.clone();
+            let path = st.passkeys_path.clone();
+            tokio::task::spawn_blocking(move || save_copy.save(&path))
+                .await
+                .map_err(internal)?
+                .map_err(internal)?;
+            *st.passkeys.lock().unwrap() = next;
+            Ok(result)
+        })
+        .await
+        .map_err(internal)?
+    }
+
     fn extract_session_token(headers: &HeaderMap) -> Option<String> {
         let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
+        let prefix = format!("{SESSION_COOKIE_NAME}=");
         for part in cookie_hdr.split(';') {
             let trimmed = part.trim();
-            if let Some(val) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
+            if let Some(val) = trimmed.strip_prefix(&prefix)
+                && !val.is_empty()
+            {
+                return Some(val.to_string());
             }
         }
         None
@@ -132,10 +287,27 @@ impl WebState {
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
-        let exp = Utc::now().timestamp() + SESSION_TTL_SECS;
-        self.sessions.lock().unwrap().insert(token.clone(), exp);
+        let now = Utc::now().timestamp();
+        let exp = now + SESSION_TTL_SECS;
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.retain(|_, e| *e > now);
+            while sessions.len() >= MAX_ACTIVE_SESSIONS {
+                if let Some(oldest) = sessions
+                    .iter()
+                    .min_by_key(|(_, e)| **e)
+                    .map(|(k, _)| k.clone())
+                {
+                    sessions.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            sessions.insert(token.clone(), exp);
+        }
+        let secure = self.cookie_secure_attr();
         let cookie = format!(
-            "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SECS}"
+            "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SECS}{secure}"
         );
         HeaderValue::from_str(&cookie).unwrap()
     }
@@ -194,27 +366,107 @@ fn panel_state(args: &WebPanelArgs) -> Result<WebState> {
 
     let passkeys_path = args.data_dir.join("passkeys.json");
     let db_path = args.data_dir.join("control.db");
-    let stored = StoredPasskeys::load_or_new(&passkeys_path);
+    let stored = StoredPasskeys::load_or_new(&passkeys_path)?;
+    let setup_token = if stored.credentials.is_empty() {
+        let configured = std::env::var("MESH_WEB_SETUP_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref tok) = configured {
+            anyhow::ensure!(
+                tok.len() <= MAX_SETUP_TOKEN_LEN,
+                "MESH_WEB_SETUP_TOKEN must be at most {MAX_SETUP_TOKEN_LEN} characters"
+            );
+        }
+        Some(configured.unwrap_or_else(|| {
+            let mut raw = [0u8; 24];
+            rand::rng().fill_bytes(&mut raw);
+            hex::encode(raw)
+        }))
+    } else {
+        None
+    };
+
+    let trusted_proxies: Vec<ipnet::IpNet> = std::env::var("MESH_TRUSTED_PROXIES")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            s.parse::<ipnet::IpNet>().ok().or_else(|| {
+                s.parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(ipnet::IpNet::from)
+            })
+        })
+        .collect();
 
     let state = WebState {
         webauthn: Arc::new(webauthn),
         rp_id: args.rp_id.clone(),
-        rp_origin: args.rp_origin.clone(),
+        rp_origin: args.rp_origin.trim_end_matches('/').to_string(),
         passkeys_path,
         db_path,
         daemon_admin: args.daemon_admin,
+        trusted_proxies: Arc::new(trusted_proxies),
+        setup_token: Arc::new(Mutex::new(setup_token)),
         passkeys: Arc::new(Mutex::new(stored)),
+        passkeys_io: Arc::new(tokio::sync::Mutex::new(())),
         pending_regs: Arc::new(Mutex::new(HashMap::new())),
         pending_auths: Arc::new(Mutex::new(HashMap::new())),
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        auth_rate: Arc::new(Mutex::new(HashMap::new())),
     };
 
     Ok(state)
 }
 
+async fn security_middleware(
+    State(st): State<WebState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let is_mutation = !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if is_mutation
+        && let Some(origin) = req
+            .headers()
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        && origin.trim_end_matches('/') != st.rp_origin
+    {
+        return api_error(StatusCode::FORBIDDEN, "Origin mismatch").into_response();
+    }
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        ),
+    );
+    resp
+}
+
 pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
     let state = panel_state(&args)?;
     let setup_required = state.is_setup_required();
+    let setup_token_banner = state.setup_token.lock().unwrap().clone();
+    let middleware_state = state.clone();
     let api_router = Router::new()
         .merge(upgrades::routes(state.clone()))
         .route("/api/onboarding", get(onboarding))
@@ -252,7 +504,12 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
         .route("/api/routes/approve", post(api_route_approve))
         .with_state(state);
 
-    let app = api_router.fallback_service(get(assets::serve).with_state(args.static_dir.clone()));
+    let app = api_router
+        .fallback_service(get(assets::serve).with_state(args.static_dir.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            middleware_state,
+            security_middleware,
+        ));
 
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     println!("============================================================");
@@ -270,14 +527,30 @@ pub async fn run_web_panel(args: WebPanelArgs) -> Result<()> {
     );
     if setup_required {
         println!("  Auth Status:    FIRST-TIME SETUP — Passkey binding required!");
+        if let Some(tok) = setup_token_banner {
+            println!("  Setup Token:    {tok}");
+        }
     } else {
         println!("  Auth Status:    Passkey bound (unlock with hardware/platform Passkey)");
     }
     println!("============================================================");
     info!(listen = %args.listen, rp_origin = %args.rp_origin, "mesh web panel listening");
 
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = crate::upgrade::shutdown().await;
+        info!("mesh web panel received shutdown signal");
+    })
+    .await?;
     Ok(())
+}
+
+fn peer_ip_from_ext(ext: &axum::http::Extensions) -> Option<std::net::IpAddr> {
+    ext.get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
 }
 
 async fn auth_status(State(st): State<WebState>, headers: HeaderMap) -> Json<serde_json::Value> {
@@ -286,6 +559,7 @@ async fn auth_status(State(st): State<WebState>, headers: HeaderMap) -> Json<ser
     let authenticated = st.is_authenticated(&headers);
     Json(serde_json::json!({
         "setup_required": setup_required,
+        "setup_token_required": setup_required && st.has_setup_token(),
         "authenticated": authenticated,
         "passkeys_count": creds_count,
         "rp_id": st.rp_id,
@@ -296,15 +570,27 @@ async fn auth_status(State(st): State<WebState>, headers: HeaderMap) -> Json<ser
 #[derive(Deserialize)]
 struct RegisterStartReq {
     label: Option<String>,
+    #[serde(default)]
+    setup_token: Option<String>,
 }
 
 async fn auth_register_start(
     State(st): State<WebState>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Json(req): Json<RegisterStartReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    // Allowed ONLY during first-time setup OR when already authenticated with an existing Passkey!
-    if !st.is_setup_required() && !st.is_authenticated(&headers) {
+    st.check_auth_rate(peer_ip_from_ext(&ext), &headers)?;
+    let setup_required = st.is_setup_required();
+    // Allowed ONLY during first-time setup (with valid setup token) OR when already authenticated with an existing Passkey!
+    if setup_required {
+        if !st.verify_setup_token(req.setup_token.as_deref()) {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "Invalid or missing first-time setup token",
+            ));
+        }
+    } else if !st.is_authenticated(&headers) {
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -326,12 +612,7 @@ async fn auth_register_start(
     let (ccr, reg_state) = st
         .webauthn
         .start_passkey_registration(user_id, "admin", "Mesh Admin", exclude_ids)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("start_passkey_registration: {e}") })),
-            )
-        })?;
+        .map_err(internal)?;
 
     let mut id_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut id_bytes);
@@ -344,11 +625,18 @@ async fn auth_register_start(
     {
         let mut pending = st.pending_regs.lock().unwrap();
         pending.retain(|_, v| v.expires_at > now);
+        if pending.len() >= MAX_PENDING_CHALLENGES {
+            return Err(api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many pending registrations; retry shortly",
+            ));
+        }
         pending.insert(
             reg_id.clone(),
             PendingReg {
                 state: reg_state,
                 label,
+                is_initial_setup: setup_required,
                 expires_at: now + 300,
             },
         );
@@ -368,10 +656,13 @@ struct RegisterFinishReq {
 
 async fn auth_register_finish(
     State(st): State<WebState>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Json(req): Json<RegisterFinishReq>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    if !st.is_setup_required() && !st.is_authenticated(&headers) {
+    st.check_auth_rate(peer_ip_from_ext(&ext), &headers)?;
+    let caller_authenticated = st.is_authenticated(&headers);
+    if !st.is_setup_required() && !caller_authenticated {
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "Unauthorized Passkey registration" })),
@@ -400,10 +691,8 @@ async fn auth_register_finish(
         .webauthn
         .finish_passkey_registration(&req.credential, &pending.state)
         .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("Passkey verification failed: {e}") })),
-            )
+            tracing::warn!(error = %e, "passkey registration verification failed");
+            api_error(StatusCode::BAD_REQUEST, "Passkey verification failed")
         })?;
 
     let mut rec_id_bytes = [0u8; 8];
@@ -414,18 +703,36 @@ async fn auth_register_finish(
         created_at: Utc::now().timestamp(),
         passkey,
     };
+    let is_initial_setup = pending.is_initial_setup;
 
-    {
-        let mut guard = st.passkeys.lock().unwrap();
-        let mut next = guard.clone();
-        next.credentials.push(rec);
-        next.save(&st.passkeys_path).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("save passkey: {e}") })),
-            )
-        })?;
-        *guard = next;
+    // Re-check setup/auth authorization atomically inside the serialized, cancellation-safe persistence task.
+    let completed_initial_setup = st
+        .mutate_passkeys(move |keys| {
+            let currently_uninitialized = keys.credentials.is_empty();
+            if currently_uninitialized {
+                if !is_initial_setup {
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "Unauthorized Passkey registration",
+                    ));
+                }
+            } else if !caller_authenticated || is_initial_setup {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "Initial setup already completed; authenticate to bind backup Passkeys",
+                ));
+            }
+            keys.credentials.push(rec);
+            Ok(currently_uninitialized)
+        })
+        .await?;
+
+    if completed_initial_setup {
+        *st.setup_token.lock().unwrap() = None;
+        st.pending_regs
+            .lock()
+            .unwrap()
+            .retain(|_, reg| !reg.is_initial_setup);
     }
 
     let cookie = st.issue_session_cookie();
@@ -440,7 +747,10 @@ async fn auth_register_finish(
 
 async fn auth_login_start(
     State(st): State<WebState>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    st.check_auth_rate(peer_ip_from_ext(&ext), &headers)?;
     let allow: Vec<Passkey> = st
         .passkeys
         .lock()
@@ -459,12 +769,7 @@ async fn auth_login_start(
     let (rcr, auth_state) = st
         .webauthn
         .start_passkey_authentication(&allow)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("start_passkey_authentication: {e}") })),
-            )
-        })?;
+        .map_err(internal)?;
 
     let mut id_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut id_bytes);
@@ -473,6 +778,12 @@ async fn auth_login_start(
     {
         let mut pending = st.pending_auths.lock().unwrap();
         pending.retain(|_, v| v.expires_at > now);
+        if pending.len() >= MAX_PENDING_CHALLENGES {
+            return Err(api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many pending login attempts; retry shortly",
+            ));
+        }
         pending.insert(
             auth_id.clone(),
             PendingAuth {
@@ -496,8 +807,11 @@ struct LoginFinishReq {
 
 async fn auth_login_finish(
     State(st): State<WebState>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
     Json(req): Json<LoginFinishReq>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    st.check_auth_rate(peer_ip_from_ext(&ext), &headers)?;
     let pending = st
         .pending_auths
         .lock()
@@ -520,22 +834,27 @@ async fn auth_login_finish(
         .webauthn
         .finish_passkey_authentication(&req.credential, &pending.state)
         .map_err(|e| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": format!("Passkey login failed: {e}") })),
-            )
+            tracing::warn!(error = %e, "passkey login verification failed");
+            api_error(StatusCode::UNAUTHORIZED, "Passkey login failed")
         })?;
 
-    // Update stored credential counter (anti-cloning check)
+    // Update stored credential counter (anti-cloning check) via cancellation-safe serialized persistence.
+    if let Err(err) = st
+        .mutate_passkeys(move |keys| {
+            let credential = keys
+                .credentials
+                .iter_mut()
+                .find(|c| c.passkey.cred_id() == auth_res.cred_id())
+                .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Passkey removed"))?;
+            let _ = credential.passkey.update_credential(&auth_res);
+            Ok(())
+        })
+        .await
     {
-        let mut guard = st.passkeys.lock().unwrap();
-        let credential = guard
-            .credentials
-            .iter_mut()
-            .find(|c| c.passkey.cred_id() == auth_res.cred_id())
-            .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Passkey removed"))?;
-        let _ = credential.passkey.update_credential(&auth_res);
-        let _ = guard.save(&st.passkeys_path);
+        if err.0 == StatusCode::UNAUTHORIZED {
+            return Err(err);
+        }
+        tracing::warn!("failed to persist passkey counter update");
     }
 
     let cookie = st.issue_session_cookie();
@@ -548,11 +867,13 @@ async fn auth_logout(State(st): State<WebState>, headers: HeaderMap) -> Response
     if let Some(token) = WebState::extract_session_token(&headers) {
         st.sessions.lock().unwrap().remove(&token);
     }
-    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
-    resp.headers_mut().insert(
-        SET_COOKIE,
-        HeaderValue::from_static("mesh_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+    let secure = st.cookie_secure_attr();
+    let clear = format!(
+        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure}"
     );
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    resp.headers_mut()
+        .insert(SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
     resp
 }
 
@@ -731,12 +1052,9 @@ async fn api_member_revoke(
             Json(serde_json::json!({ "error": format!("invalid node_id: {e}") })),
         )
     })?;
-    let rev = store.revoke_member(&uuid, &node_id).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
+    let rev = store
+        .revoke_member(&uuid, &node_id)
+        .map_err(management::map_control_error)?;
     Ok(Json(serde_json::json!({ "ok": true, "revision": rev })))
 }
 
@@ -818,11 +1136,14 @@ async fn api_peers(
     st.require_auth(&headers)?;
     match crate::fetch_admin_json(st.daemon_admin, "/admin/peers").await {
         Ok(v) => Ok(Json(v)),
-        Err(e) => Ok(Json(serde_json::json!({
-            "daemon_online": false,
-            "error": e.to_string(),
-            "peers": []
-        }))),
+        Err(e) => {
+            tracing::debug!(error = %e, "failed to fetch local daemon peers");
+            Ok(Json(serde_json::json!({
+                "daemon_online": false,
+                "error": "Local mesh daemon is offline or unreachable",
+                "peers": []
+            })))
+        }
     }
 }
 
@@ -844,12 +1165,7 @@ async fn api_route_approve(
     let (store, uuid) = st.open_store(query)?;
     let rev = store
         .approve_route(&uuid, &body.cidr, &body.gateway, body.snat)
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(management::map_control_error)?;
     Ok(Json(serde_json::json!({ "ok": true, "revision": rev })))
 }
 
@@ -1093,5 +1409,115 @@ mod restore_tests {
         )
         .unwrap_err();
         assert_eq!(full_err.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn panel_security_fail_closed_setup_token_and_secure_cookie() {
+        let addr = "127.0.0.1:9999".parse().unwrap();
+        let data_dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // 1. Corrupt passkeys.json MUST fail-closed instead of silently resetting to setup mode.
+        std::fs::write(data_dir.join("passkeys.json"), "{corrupt json").unwrap();
+        assert!(
+            panel_state(&WebPanelArgs {
+                listen: addr,
+                daemon_admin: addr,
+                rp_id: "mesh.example".into(),
+                rp_origin: "https://mesh.example".into(),
+                static_dir: None,
+                data_dir: data_dir.clone(),
+            })
+            .is_err()
+        );
+        std::fs::remove_file(data_dir.join("passkeys.json")).unwrap();
+
+        // 2. Fresh state generates a setup token and issues Secure cookies for HTTPS rp_origin.
+        let state = panel_state(&WebPanelArgs {
+            listen: addr,
+            daemon_admin: addr,
+            rp_id: "mesh.example".into(),
+            rp_origin: "https://mesh.example".into(),
+            static_dir: None,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        let token = state
+            .setup_token
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("setup token required");
+        assert!(
+            state
+                .issue_session_cookie()
+                .to_str()
+                .unwrap()
+                .contains("; Secure")
+        );
+
+        // 3. First-time registration rejects missing or wrong setup token, accepts exact token.
+        let missing = auth_register_start(
+            State(state.clone()),
+            axum::http::Extensions::new(),
+            HeaderMap::new(),
+            Json(RegisterStartReq {
+                label: Some("Mac".into()),
+                setup_token: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.0, StatusCode::FORBIDDEN);
+
+        let wrong = auth_register_start(
+            State(state.clone()),
+            axum::http::Extensions::new(),
+            HeaderMap::new(),
+            Json(RegisterStartReq {
+                label: Some("Mac".into()),
+                setup_token: Some("wrong-token".into()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wrong.0, StatusCode::FORBIDDEN);
+
+        let ok = auth_register_start(
+            State(state.clone()),
+            axum::http::Extensions::new(),
+            HeaderMap::new(),
+            Json(RegisterStartReq {
+                label: Some("Mac".into()),
+                setup_token: Some(token),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(ok.0["reg_id"].as_str().is_some());
+
+        // 4. Rate limit keying ignores spoofed X-Forwarded-For from BOTH untrusted remote peers
+        //    and unconfigured loopback peers; only explicitly configured trusted proxies are honored.
+        let mut xff = HeaderMap::new();
+        xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9, 127.0.0.1"),
+        );
+        assert_eq!(
+            state.rate_limit_key(Some("198.51.100.7".parse().unwrap()), &xff),
+            "ip:198.51.100.7"
+        );
+        assert_eq!(
+            state.rate_limit_key(Some("127.0.0.1".parse().unwrap()), &xff),
+            "ip:127.0.0.1"
+        );
+        let mut trusted_state = state.clone();
+        trusted_state.trusted_proxies = Arc::new(vec!["127.0.0.1/32".parse().unwrap()]);
+        assert_eq!(
+            trusted_state.rate_limit_key(Some("127.0.0.1".parse().unwrap()), &xff),
+            "xff:203.0.113.9"
+        );
+
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

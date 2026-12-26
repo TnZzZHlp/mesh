@@ -52,28 +52,152 @@ struct Publish {
     git_commit: String,
     path: Option<PathBuf>,
 }
+/// Open `rel` strictly beneath `base` without pathname TOCTOU races.
+/// On Unix, walks each validated normal path segment using `openat` + `O_NOFOLLOW` + `O_DIRECTORY`
+/// on every directory component and `O_NOFOLLOW` on the final file so symlinks or concurrent renames
+/// can never escape `base`.
+fn open_contained_incoming_file(base: &std::path::Path, rel: &std::path::Path) -> Result<std::fs::File, ApiError> {
+    use std::path::Component;
+    let mut segments = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) if !seg.is_empty() => segments.push(seg.to_os_string()),
+            _ => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "expected relative path under incoming without '..' or root",
+                ));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "expected artifact path under incoming",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let base_c = CString::new(base.as_os_str().as_bytes())
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid incoming path"))?;
+        let base_fd = unsafe {
+            libc::open(
+                base_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if base_fd < 0 {
+            return Err(internal(std::io::Error::last_os_error()));
+        }
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(base_fd) };
+        let last_idx = segments.len() - 1;
+        for (i, seg) in segments.iter().enumerate() {
+            let seg_c = CString::new(seg.as_bytes())
+                .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid artifact path segment"))?;
+            let is_last = i == last_idx;
+            let flags = if is_last {
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
+            } else {
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            };
+            let fd = unsafe {
+                use std::os::fd::AsRawFd;
+                libc::openat(dir_fd.as_raw_fd(), seg_c.as_ptr(), flags)
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return match err.raw_os_error() {
+                    Some(libc::ELOOP) | Some(libc::ENOTDIR) => Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "expected regular file under incoming (symlinks disallowed)",
+                    )),
+                    Some(libc::ENOENT) => Err(api_error(
+                        StatusCode::NOT_FOUND,
+                        "artifact not found under incoming",
+                    )),
+                    _ => Err(internal(err)),
+                };
+            }
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            if is_last {
+                let file = std::fs::File::from(owned);
+                let meta = file.metadata().map_err(internal)?;
+                if !meta.is_file() {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "expected regular file under incoming",
+                    ));
+                }
+                return Ok(file);
+            }
+            dir_fd = owned;
+        }
+        unreachable!()
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (base, segments);
+        Err(api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "local incoming path import is only supported on Unix; upload artifact body directly",
+        ))
+    }
+}
+
 async fn publish(
     State(st): State<WebState>,
     Query(q): Query<NetworkQuery>,
     Query(p): Query<Publish>,
     body: axum::body::Body,
 ) -> Reply {
+    const MAX_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
     let base = st.db_path.with_file_name("incoming");
     let (s, n) = open(st, q)?;
     let data = if let Some(path) = p.path {
-        let file = base.join(path).canonicalize().map_err(internal)?;
-        if !file.starts_with(base.canonicalize().map_err(internal)?) || !file.is_file() {
+        use tokio::io::AsyncReadExt;
+        let std_file = tokio::task::spawn_blocking(move || open_contained_incoming_file(&base, &path))
+            .await
+            .map_err(internal)??;
+        let f = tokio::fs::File::from_std(std_file);
+        let meta = f.metadata().await.map_err(internal)?;
+        if !meta.is_file() {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                "expected artifact under incoming",
+                "expected regular file under incoming",
             ));
         }
-        tokio::fs::read(file).await.map_err(internal)?
+        if meta.len() > MAX_ARTIFACT_BYTES as u64 {
+            return Err(api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "artifact exceeds maximum size limit",
+            ));
+        }
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+        let mut limited = f.take((MAX_ARTIFACT_BYTES as u64) + 1);
+        limited.read_to_end(&mut buf).await.map_err(internal)?;
+        if buf.len() > MAX_ARTIFACT_BYTES {
+            return Err(api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "artifact exceeds maximum size limit",
+            ));
+        }
+        buf
     } else {
-        axum::body::to_bytes(body, 256 * 1024 * 1024)
-            .await
-            .map_err(internal)?
-            .to_vec()
+        use http_body_util::BodyExt;
+        let limited = http_body_util::Limited::new(body, MAX_ARTIFACT_BYTES);
+        let collected = limited.collect().await.map_err(|_| {
+            api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "artifact exceeds maximum size limit",
+            )
+        })?;
+        collected.to_bytes().to_vec()
     };
     let m = tokio::task::spawn_blocking(move || {
         s.publish_release(

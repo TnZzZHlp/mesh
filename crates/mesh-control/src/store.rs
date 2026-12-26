@@ -95,9 +95,49 @@ pub struct ApprovedMemberResult {
 /// - Transactional IPAM with `UNIQUE(network_uuid, virtual_ip)` and revocation cooldown
 /// - Monotonic signed CBOR snapshots
 /// - Short-lived candidate endpoint store (decoupled from signed snapshots)
+#[derive(Default)]
+struct RpcReplayGuard {
+    /// Recently seen (node_id, nonce) pairs for read RPC replay rejection within the 120s window.
+    seen_reads: HashMap<(NodeId, u64), i64>,
+}
+
+impl RpcReplayGuard {
+    const MAX_ENTRIES: usize = 16_384;
+
+    fn check_and_record_read(
+        &mut self,
+        node_id: NodeId,
+        nonce: u64,
+        now: i64,
+    ) -> Result<(), ControlError> {
+        let ttl_cutoff = now - 150;
+        if self.seen_reads.len() >= Self::MAX_ENTRIES {
+            self.seen_reads.retain(|_, seen_at| *seen_at > ttl_cutoff);
+            if self.seen_reads.len() >= Self::MAX_ENTRIES {
+                // Evict oldest half if still full under burst load.
+                let mut entries: Vec<((NodeId, u64), i64)> =
+                    self.seen_reads.iter().map(|(&k, &t)| (k, t)).collect();
+                entries.sort_unstable_by_key(|&(_, t)| t);
+                for (k, _) in entries.into_iter().take(self.seen_reads.len() / 2) {
+                    self.seen_reads.remove(&k);
+                }
+            }
+        }
+        let key = (node_id, nonce);
+        if let Some(&seen_at) = self.seen_reads.get(&key)
+            && seen_at > ttl_cutoff
+        {
+            return Err(ControlError::Unauthorized("replayed RPC nonce".into()));
+        }
+        self.seen_reads.insert(key, now);
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct ControlStore {
     link_reports: Arc<Mutex<LinkReports>>,
+    rpc_replay: Arc<Mutex<RpcReplayGuard>>,
     pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
@@ -122,6 +162,79 @@ impl ControlStore {
             links,
             ttl_secs,
         )
+    }
+
+    /// Atomically authenticate a member, verify & persist the monotonic mutation nonce in SQLite,
+    /// and update the member's topology link report while holding the serialized store lock so
+    /// out-of-order requests can never overwrite a newer mutation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_links_with_caps_authed(
+        &self,
+        network_uuid_hex: &str,
+        node_id: NodeId,
+        timestamp: i64,
+        nonce: u64,
+        signature: &[u8],
+        payload: &[u8],
+        allow_relay: bool,
+        relay_up_mbps: Option<f32>,
+        relay_down_mbps: Option<f32>,
+        supports_forward_v2: bool,
+        links: Vec<LinkMetric>,
+        ttl_secs: u32,
+    ) -> Result<(), ControlError> {
+        if links.len() > 100 {
+            return Err(ControlError::BadRequest("too many links".into()));
+        }
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ip = Self::verify_and_advance_member_nonce_tx(
+            &tx,
+            network_uuid_hex,
+            &node_id,
+            timestamp,
+            nonce,
+            "report_links",
+            signature,
+            payload,
+            now,
+        )?;
+        let virtual_ip = ip
+            .parse()
+            .map_err(|_| ControlError::BadRequest("invalid member VIP".into()))?;
+        let links: Vec<LinkMetric> = links
+            .into_iter()
+            .filter(|m| {
+                m.neighbor_node_id != node_id
+                    && m.rtt_ms.is_finite()
+                    && m.rtt_ms >= 0.0
+                    && m.loss_rate.is_finite()
+                    && m.effective_mbps.is_finite()
+                    && m.jitter_ms.is_finite()
+                    && m.jitter_ms >= 0.0
+            })
+            .collect();
+        let ttl_secs = ttl_secs.min(300);
+        let report = NodeLinkReport {
+            node_id,
+            virtual_ip,
+            allow_relay,
+            relay_up_mbps: relay_up_mbps.filter(|v| v.is_finite() && *v > 0.0),
+            relay_down_mbps: relay_down_mbps.filter(|v| v.is_finite() && *v > 0.0),
+            links,
+            updated_at: now,
+            supports_forward_v2,
+        };
+        tx.commit()?;
+        // Still holding `conn` mutex so link_reports update preserves exact SQLite nonce commit order.
+        let mut reports = self.link_reports.lock().unwrap();
+        reports.retain(|_, (_, expires)| *expires > now);
+        reports.insert(
+            (network_uuid_hex.into(), node_id),
+            (report, now + i64::from(ttl_secs)),
+        );
+        Ok(())
     }
 
     pub fn report_links_with_caps(
@@ -192,19 +305,191 @@ impl ControlStore {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ControlError> {
+        let path = path.as_ref();
+        #[cfg(unix)]
+        if !path.exists() {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path);
+        }
         let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         let store = Self {
             link_reports: Default::default(),
+            rpc_replay: Default::default(),
             conn: Arc::new(Mutex::new(conn)),
         };
         store.init_schema()?;
         Ok(store)
     }
 
+    /// Verify signature, check member active/revoked status, and atomically advance the persistent
+    /// SQLite mutation high-water nonce inside an already-open `IMMEDIATE` transaction.
+    /// Returns the active member's `virtual_ip`.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_and_advance_member_nonce_tx(
+        tx: &rusqlite::Transaction<'_>,
+        network_uuid_hex: &str,
+        node_id: &NodeId,
+        timestamp: i64,
+        nonce: u64,
+        op: &'static str,
+        signature: &[u8],
+        payload: &[u8],
+        now: i64,
+    ) -> Result<String, ControlError> {
+        if timestamp.abs_diff(now) > 120 {
+            return Err(ControlError::Unauthorized("stale RPC authentication".into()));
+        }
+        if nonce == 0 || nonce > i64::MAX as u64 {
+            return Err(ControlError::Unauthorized("invalid RPC nonce".into()));
+        }
+        let sig: [u8; 64] = signature
+            .try_into()
+            .map_err(|_| ControlError::Unauthorized("invalid RPC signature length".into()))?;
+        let node_hex = node_id.to_hex();
+        let (status, pk_hex, vip): (String, String, String) = tx
+            .query_row(
+                "SELECT status, ed25519_pubkey_hex, virtual_ip FROM members
+                 WHERE network_uuid = ?1 AND node_id = ?2",
+                params![network_uuid_hex, &node_hex],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::Unauthorized("not a member".into()))?;
+        let pubkey = Self::decode_hex_array::<32>(&pk_hex, "member ed25519 pubkey")?;
+        verify_with_domain(&pubkey, crate::rpc::RPC_AUTH_DOMAIN, payload, &sig)
+            .map_err(|_| ControlError::Unauthorized("invalid RPC signature".into()))?;
+        if status == "revoked" {
+            return Err(ControlError::MemberRevoked(
+                "member revoked from network".into(),
+            ));
+        }
+        if status != "active" {
+            return Err(ControlError::Unauthorized("not an active member".into()));
+        }
+        let nonce_i64 = nonce as i64;
+        let prev: Option<i64> = tx
+            .query_row(
+                "SELECT last_nonce FROM rpc_member_nonces
+                 WHERE network_uuid = ?1 AND node_id = ?2 AND op = ?3",
+                params![network_uuid_hex, &node_hex, op],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(prev_nonce) = prev
+            && nonce_i64 <= prev_nonce
+        {
+            return Err(ControlError::Unauthorized(
+                "replayed or out-of-order RPC nonce".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO rpc_member_nonces (network_uuid, node_id, op, last_nonce, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(network_uuid, node_id, op) DO UPDATE SET
+                last_nonce = excluded.last_nonce,
+                updated_at = excluded.updated_at",
+            params![network_uuid_hex, &node_hex, op, nonce_i64, now],
+        )?;
+        Ok(vip)
+    }
+
+    /// Verify a signed RPC authentication envelope from a member of `network_uuid_hex`.
+    /// Verifies signature BEFORE distinguishing active vs revoked status so unauthenticated callers
+    /// cannot probe membership status, while genuinely revoked members receive `MemberRevoked`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_active_member_rpc_auth(
+        &self,
+        network_uuid_hex: &str,
+        node_id: &NodeId,
+        timestamp: i64,
+        nonce: u64,
+        op: &'static str,
+        is_mutation: bool,
+        signature: &[u8],
+        payload: &[u8],
+    ) -> Result<(), ControlError> {
+        let now = Utc::now().timestamp();
+        if is_mutation {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            Self::verify_and_advance_member_nonce_tx(
+                &tx,
+                network_uuid_hex,
+                node_id,
+                timestamp,
+                nonce,
+                op,
+                signature,
+                payload,
+                now,
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+        if timestamp.abs_diff(now) > 120 {
+            return Err(ControlError::Unauthorized("stale RPC authentication".into()));
+        }
+        if nonce == 0 || nonce > i64::MAX as u64 {
+            return Err(ControlError::Unauthorized("invalid RPC nonce".into()));
+        }
+        let sig: [u8; 64] = signature
+            .try_into()
+            .map_err(|_| ControlError::Unauthorized("invalid RPC signature length".into()))?;
+        let (status, pk_hex): (String, String) = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT status, ed25519_pubkey_hex FROM members
+                 WHERE network_uuid = ?1 AND node_id = ?2",
+                params![network_uuid_hex, node_id.to_hex()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ControlError::Unauthorized("not a member".into()))?
+        };
+        let pubkey = Self::decode_hex_array::<32>(&pk_hex, "member ed25519 pubkey")?;
+        verify_with_domain(&pubkey, crate::rpc::RPC_AUTH_DOMAIN, payload, &sig)
+            .map_err(|_| ControlError::Unauthorized("invalid RPC signature".into()))?;
+        if status == "revoked" {
+            return Err(ControlError::MemberRevoked(
+                "member revoked from network".into(),
+            ));
+        }
+        if status != "active" {
+            return Err(ControlError::Unauthorized("not an active member".into()));
+        }
+        self.rpc_replay
+            .lock()
+            .unwrap()
+            .check_and_record_read(*node_id, nonce, now)?;
+        Ok(())
+    }
+
+    fn decode_hex_array<const N: usize>(hex_str: &str, field: &str) -> Result<[u8; N], ControlError> {
+        hex::decode(hex_str)
+            .map_err(|e| ControlError::BadRequest(format!("corrupt {field} hex: {e}")))?
+            .try_into()
+            .map_err(|_| ControlError::BadRequest(format!("corrupt {field} length")))
+    }
+
     pub fn open_in_memory() -> Result<Self, ControlError> {
         let conn = Connection::open_in_memory()?;
         let store = Self {
             link_reports: Default::default(),
+            rpc_replay: Default::default(),
             conn: Arc::new(Mutex::new(conn)),
         };
         store.init_schema()?;
@@ -243,6 +528,14 @@ impl ControlStore {
                 network_uuid TEXT NOT NULL,
                 expires_at INTEGER NOT NULL,
                 used INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS rpc_member_nonces (
+                network_uuid TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                op TEXT NOT NULL,
+                last_nonce INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (network_uuid, node_id, op)
             );
 
             CREATE TABLE IF NOT EXISTS join_requests (
@@ -332,7 +625,7 @@ impl ControlStore {
     fn migrate_schema(conn: &mut Connection) -> Result<(), ControlError> {
         conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
         let res = (|| -> Result<(), ControlError> {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
             // 1. Add ip_config_json column to existing networks tables if missing.
             let network_columns = {
@@ -862,11 +1155,35 @@ impl ControlStore {
 
     /// Issue a short-lived single-use challenge for join proof-of-possession.
     pub fn issue_challenge(&self, network_uuid_hex: &str) -> Result<String, ControlError> {
+        const MAX_ACTIVE_CHALLENGES_PER_NETWORK: i64 = 1024;
+        let now = Utc::now().timestamp();
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
         let challenge_hex = hex::encode(bytes);
-        let expires_at = Utc::now().timestamp() + 120;
+        let expires_at = now + 120;
         let conn = self.conn.lock().unwrap();
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM networks WHERE network_uuid = ?1)",
+            params![network_uuid_hex],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(ControlError::NetworkNotFound(network_uuid_hex.to_string()));
+        }
+        conn.execute(
+            "DELETE FROM challenges WHERE expires_at < ?1 OR used = 1",
+            params![now],
+        )?;
+        let active_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM challenges WHERE network_uuid = ?1",
+            params![network_uuid_hex],
+            |r| r.get(0),
+        )?;
+        if active_count >= MAX_ACTIVE_CHALLENGES_PER_NETWORK {
+            return Err(ControlError::BadRequest(
+                "too many pending join challenges; retry shortly".into(),
+            ));
+        }
         conn.execute(
             "INSERT INTO challenges (challenge_hex, network_uuid, expires_at, used) VALUES (?1, ?2, ?3, 0)",
             params![challenge_hex, network_uuid_hex, expires_at],
@@ -887,7 +1204,7 @@ impl ControlStore {
         let now = Utc::now().timestamp();
         let node_id = NodeId::from_ed25519_pubkey_bytes(&ed25519_pubkey);
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // Validate and consume single-use challenge
         let ch_row: Option<(i64, i64)> = tx
@@ -976,7 +1293,7 @@ impl ControlStore {
         let now = Utc::now().timestamp();
         let uuid_bytes = Self::decode_uuid(network_uuid_hex)?;
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let (cfg, inner_mtu) = Self::load_ip_config(&tx, network_uuid_hex)?;
 
@@ -1191,7 +1508,7 @@ impl ControlStore {
     ) -> Result<u64, ControlError> {
         let now = Utc::now().timestamp();
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let (policy_ttl, current_rev): (i64, i64) = tx
             .query_row(
@@ -1291,7 +1608,7 @@ impl ControlStore {
         let now = Utc::now().timestamp();
         let uuid_bytes = Self::decode_uuid(network_uuid_hex)?;
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let (cfg, inner_mtu) = Self::load_ip_config(&tx, network_uuid_hex)?;
 
@@ -1619,7 +1936,7 @@ impl ControlStore {
         validate_relay_path(*src, *dst, &relays)
             .map_err(|e| ControlError::BadRequest(e.to_string()))?;
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for id in [src, dst].into_iter().chain(&relays) {
             let active: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM members
@@ -1660,7 +1977,7 @@ impl ControlStore {
         dst: &NodeId,
     ) -> Result<u64, ControlError> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let deleted = tx.execute(
             "DELETE FROM peer_path_overrides
              WHERE network_uuid=?1 AND src_node_id=?2 AND dst_node_id=?3",
@@ -1747,7 +2064,7 @@ impl ControlStore {
         let uuid_bytes = Self::decode_uuid(uuid)?;
         let now = Utc::now().timestamp();
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let node = node_id.to_hex();
 
         let exists: bool = tx.query_row(
@@ -1912,7 +2229,7 @@ impl ControlStore {
         let uuid_bytes = Self::decode_uuid(uuid)?;
         let now = Utc::now().timestamp();
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let node = node_id.to_hex();
 
         let exists: bool = tx.query_row(
@@ -1980,7 +2297,7 @@ impl ControlStore {
         let uuid_bytes = Self::decode_uuid(uuid)?;
         let now = Utc::now().timestamp();
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let node = node_id.to_hex();
 
         let exists: bool = tx.query_row(
@@ -2039,7 +2356,7 @@ impl ControlStore {
 
     pub fn delete_route(&self, uuid: &str, cidr: &str) -> Result<u64, ControlError> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         Self::remove_route(&tx, uuid, cidr)?;
         Self::commit_revision(tx, uuid)
     }
@@ -2082,7 +2399,7 @@ impl ControlStore {
     ) -> Result<u64, ControlError> {
         let uuid_bytes = Self::decode_uuid(network_uuid_hex)?;
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let net: IpNet = cidr
             .trim()
             .parse()
@@ -2296,8 +2613,8 @@ impl ControlStore {
             .map_err(|e| ControlError::BadRequest(e.to_string()))?
             .try_into()
             .map_err(|_| ControlError::BadRequest("invalid network uuid".into()))?;
-        let root_secret: [u8; 32] = hex::decode(root_key_hex).unwrap().try_into().unwrap();
-        let snap_secret: [u8; 32] = hex::decode(snap_key_hex).unwrap().try_into().unwrap();
+        let root_secret: [u8; 32] = Self::decode_hex_array(&root_key_hex, "root_key_hex")?;
+        let snap_secret: [u8; 32] = Self::decode_hex_array(&snap_key_hex, "snapshot_key_hex")?;
         let root_key = SigningKey::from_bytes(&root_secret);
         let snap_key = SigningKey::from_bytes(&snap_secret);
         let root_fp = RootKeyFingerprint::from_verifying_key(&root_key.verifying_key());
@@ -2322,7 +2639,7 @@ impl ControlStore {
             for row in rows {
                 let (nid_s, pk_s, ip_s, roles_s, nick) = row?;
                 let node_id: NodeId = nid_s.parse()?;
-                let pk: [u8; 32] = hex::decode(pk_s).unwrap().try_into().unwrap();
+                let pk: [u8; 32] = Self::decode_hex_array(&pk_s, "ed25519_pubkey_hex")?;
                 let managed_nets = Self::load_member_ips(&tx, network_uuid_hex, &nid_s)?;
                 let managed_ips: Vec<String> =
                     managed_nets.iter().map(ToString::to_string).collect();
@@ -2410,6 +2727,62 @@ impl ControlStore {
         Ok(signed)
     }
 
+    /// Atomically authenticate a member, verify & persist the monotonic mutation nonce, and
+    /// update short-lived candidate endpoints inside a single SQLite `IMMEDIATE` transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_candidates_authed(
+        &self,
+        network_uuid_hex: &str,
+        node_id: &NodeId,
+        timestamp: i64,
+        nonce: u64,
+        signature: &[u8],
+        payload: &[u8],
+        candidates: Vec<EndpointCandidate>,
+        ttl_secs: u32,
+    ) -> Result<(), ControlError> {
+        if candidates.len() > MAX_CANDIDATES_PER_NODE {
+            return Err(ControlError::BadRequest(format!(
+                "too many candidates (max {MAX_CANDIDATES_PER_NODE})"
+            )));
+        }
+        let now = Utc::now().timestamp();
+        let capped_ttl = i64::from(ttl_secs.clamp(10, 600));
+        let json = serde_json::to_string(&candidates)
+            .map_err(|e| ControlError::BadRequest(e.to_string()))?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::verify_and_advance_member_nonce_tx(
+            &tx,
+            network_uuid_hex,
+            node_id,
+            timestamp,
+            nonce,
+            "put_endpoints",
+            signature,
+            payload,
+            now,
+        )?;
+        tx.execute("DELETE FROM candidates WHERE expires_at < ?1", params![now])?;
+        tx.execute(
+            "INSERT INTO candidates (network_uuid, node_id, candidates_json, updated_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(network_uuid, node_id) DO UPDATE SET
+                candidates_json = excluded.candidates_json,
+                updated_at = excluded.updated_at,
+                expires_at = excluded.expires_at",
+            params![
+                network_uuid_hex,
+                node_id.to_hex(),
+                json,
+                now,
+                now + capped_ttl
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Update short-lived candidate endpoints for an active member (decoupled from signed snapshots).
     pub fn put_candidates(
         &self,
@@ -2440,6 +2813,10 @@ impl ControlStore {
             ));
         }
 
+        conn.execute(
+            "DELETE FROM candidates WHERE expires_at < ?1",
+            params![now],
+        )?;
         let json = serde_json::to_string(&candidates)
             .map_err(|e| ControlError::BadRequest(e.to_string()))?;
         conn.execute(
@@ -2558,12 +2935,13 @@ impl ControlStore {
             )
             .optional()?
             .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
-        let snap_secret: [u8; 32] = hex::decode(snap_key_hex).unwrap().try_into().unwrap();
+        let snap_secret: [u8; 32] = Self::decode_hex_array(&snap_key_hex, "snapshot_key_hex")?;
         let snap_key = SigningKey::from_bytes(&snap_secret);
         let ca = NetworkCa::from_pem(&ca_cert_pem, &ca_key_pem)?;
         let bundle = ca.issue_cert_for_key(&snap_key, &["control.mesh.local", "localhost"])?;
         let spki = cert_spki_sha256(bundle.leaf_cert_der.as_ref())?;
-        let srv_cfg = build_control_server_config(bundle.leaf_cert_der, bundle.leaf_key_der)?;
+        let srv_cfg =
+            build_control_server_config(bundle.leaf_cert_der.clone(), bundle.leaf_key_der.clone())?;
         Ok((srv_cfg, spki))
     }
 
@@ -2584,8 +2962,8 @@ impl ControlStore {
             )
             .optional()?
             .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
-        let uuid_bytes: [u8; 16] = hex::decode(network_uuid_hex).unwrap().try_into().unwrap();
-        let root_secret: [u8; 32] = hex::decode(root_key_hex).unwrap().try_into().unwrap();
+        let uuid_bytes: [u8; 16] = Self::decode_hex_array(network_uuid_hex, "network_uuid")?;
+        let root_secret: [u8; 32] = Self::decode_hex_array(&root_key_hex, "root_key_hex")?;
         let root_key = SigningKey::from_bytes(&root_secret);
         let root_fp = RootKeyFingerprint::from_verifying_key(&root_key.verifying_key());
 
@@ -2648,7 +3026,7 @@ impl ControlStore {
             )
             .optional()?
             .ok_or_else(|| ControlError::NetworkNotFound(network_uuid_hex.to_string()))?;
-        let snap_secret: [u8; 32] = hex::decode(snap_key_hex).unwrap().try_into().unwrap();
+        let snap_secret: [u8; 32] = Self::decode_hex_array(&snap_key_hex, "snapshot_key_hex")?;
         Ok(SigningKey::from_bytes(&snap_secret)
             .verifying_key()
             .to_bytes())

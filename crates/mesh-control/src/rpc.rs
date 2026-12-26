@@ -23,6 +23,34 @@ use crate::store::{ControlStore, JoinRequestRecord};
 use mesh_protocol::{LinkMetric, NodeLinkReport};
 const MAX_RPC_FRAME_BYTES: usize = 256 * 1024;
 const MAX_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RPC_CONCURRENT_CONNS: usize = 128;
+const RPC_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const RPC_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const RPC_AUTH_DOMAIN: &[u8] = b"mesh-rpc-auth-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcAuth {
+    pub node_id: NodeId,
+    pub timestamp: i64,
+    #[serde(default)]
+    pub nonce: u64,
+    pub signature: Vec<u8>,
+}
+
+impl ControlRpcRequest {
+    /// Strict allowlist of pure read-only RPCs that are safe to silently retry on a stale pooled
+    /// connection. All mutations and challenge-allocating calls are excluded.
+    fn is_idempotent(&self) -> bool {
+        matches!(
+            self,
+            Self::GetSnapshot { .. }
+                | Self::GetEndpoints { .. }
+                | Self::GetTopology { .. }
+                | Self::GetUpgradeDirective { .. }
+                | Self::FetchReleaseChunk { .. }
+        )
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ControlRpcRequest {
@@ -45,6 +73,8 @@ pub enum ControlRpcRequest {
         target: String,
         offset: u64,
         len: u32,
+        #[serde(default)]
+        auth: Option<RpcAuth>,
     },
     ReportLinks {
         network_uuid: String,
@@ -58,9 +88,13 @@ pub enum ControlRpcRequest {
         supports_forward_v2: bool,
         links: Vec<LinkMetric>,
         ttl_secs: u32,
+        #[serde(default)]
+        auth: Option<RpcAuth>,
     },
     GetTopology {
         network_uuid: String,
+        #[serde(default)]
+        auth: Option<RpcAuth>,
     },
     RequestChallenge {
         network_uuid: String,
@@ -81,15 +115,21 @@ pub enum ControlRpcRequest {
     },
     GetSnapshot {
         network_uuid: String,
+        #[serde(default)]
+        auth: Option<RpcAuth>,
     },
     PutEndpoints {
         network_uuid: String,
         node_id: NodeId,
         candidates: Vec<EndpointCandidate>,
         ttl_secs: u32,
+        #[serde(default)]
+        auth: Option<RpcAuth>,
     },
     GetEndpoints {
         network_uuid: String,
+        #[serde(default)]
+        auth: Option<RpcAuth>,
     },
 }
 
@@ -173,25 +213,41 @@ pub async fn serve_control_rpc(
     let acceptor = TlsAcceptor::from(server_tls);
 
     let handle = tokio::spawn(async move {
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_RPC_CONCURRENT_CONNS));
         loop {
             match listener.accept().await {
                 Ok((stream, remote)) => {
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        debug!(%remote, "rejected control rpc connection: concurrency limit reached");
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let acc = acceptor.clone();
                     let st = store.clone();
                     tokio::spawn(async move {
-                        let mut tls = match acc.accept(stream).await {
-                            Ok(s) => s,
-                            Err(e) => {
-                                debug!(%remote, error = %e, "control rpc tls handshake failed");
-                                return;
-                            }
-                        };
+                        let _permit = permit;
+                        let mut tls =
+                            match tokio::time::timeout(RPC_HANDSHAKE_TIMEOUT, acc.accept(stream))
+                                .await
+                            {
+                                Ok(Ok(s)) => s,
+                                Ok(Err(e)) => {
+                                    debug!(%remote, error = %e, "control rpc tls handshake failed");
+                                    return;
+                                }
+                                Err(_) => {
+                                    debug!(%remote, "control rpc tls handshake timed out");
+                                    return;
+                                }
+                            };
                         // Serve multiple sequential RPC frames on the same TLS connection
                         loop {
                             let mut len_buf = [0u8; 4];
-                            if tls.read_exact(&mut len_buf).await.is_err() {
-                                break;
+                            match tokio::time::timeout(RPC_IO_TIMEOUT, tls.read_exact(&mut len_buf))
+                                .await
+                            {
+                                Ok(Ok(_)) => {}
+                                _ => break,
                             }
                             let len = u32::from_be_bytes(len_buf) as usize;
                             if len == 0 || len > MAX_RPC_FRAME_BYTES {
@@ -199,11 +255,27 @@ pub async fn serve_control_rpc(
                                 break;
                             }
                             let mut buf = vec![0u8; len];
-                            if tls.read_exact(&mut buf).await.is_err() {
-                                break;
+                            match tokio::time::timeout(RPC_IO_TIMEOUT, tls.read_exact(&mut buf))
+                                .await
+                            {
+                                Ok(Ok(_)) => {}
+                                _ => break,
                             }
                             let resp = match from_cbor::<ControlRpcRequest>(&buf) {
-                                Ok(req) => dispatch_rpc(&st, req),
+                                Ok(req) => {
+                                    let st_blocking = st.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        dispatch_rpc(&st_blocking, req)
+                                    })
+                                    .await
+                                    {
+                                        Ok(r) => r,
+                                        Err(_) => ControlRpcResponse::Error {
+                                            code: 500,
+                                            message: "internal RPC worker failure".into(),
+                                        },
+                                    }
+                                }
                                 Err(e) => ControlRpcResponse::Error {
                                     code: 400,
                                     message: format!("invalid CBOR RPC request: {e}"),
@@ -213,21 +285,21 @@ pub async fn serve_control_rpc(
                                 Ok(b) if b.len() <= MAX_RPC_RESPONSE_BYTES => b,
                                 _ => break,
                             };
-                            if tls
-                                .write_all(&(encoded.len() as u32).to_be_bytes())
-                                .await
-                                .is_err()
-                                || tls.write_all(&encoded).await.is_err()
-                                || tls.flush().await.is_err()
-                            {
+                            let write_res = tokio::time::timeout(RPC_IO_TIMEOUT, async {
+                                tls.write_all(&(encoded.len() as u32).to_be_bytes()).await?;
+                                tls.write_all(&encoded).await?;
+                                tls.flush().await
+                            })
+                            .await;
+                            if !matches!(write_res, Ok(Ok(()))) {
                                 break;
                             }
                         }
                     });
                 }
                 Err(e) => {
-                    debug!(error = %e, "control rpc accept error");
-                    break;
+                    debug!(error = %e, "control rpc accept error; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }
         }
@@ -244,6 +316,7 @@ fn map_err(e: ControlError) -> ControlRpcResponse {
     let code = match &e {
         ControlError::NetworkNotFound(_) | ControlError::MemberNotFound(_) => 404,
         ControlError::Unauthorized(_) => 403,
+        ControlError::MemberRevoked(_) => 410,
         ControlError::Conflict(_) => 409,
         ControlError::BadRequest(_) | ControlError::Protocol(_) => 400,
         _ => 500,
@@ -252,6 +325,56 @@ fn map_err(e: ControlError) -> ControlRpcResponse {
         code,
         message: e.to_string(),
     }
+}
+
+fn extract_rpc_auth<'a, T: Serialize>(
+    network_uuid: &str,
+    auth: Option<&'a RpcAuth>,
+    expected_node: Option<NodeId>,
+    payload: &T,
+) -> Result<(&'a RpcAuth, Vec<u8>), ControlError> {
+    let Some(auth) = auth else {
+        return Err(ControlError::Unauthorized(
+            "missing RPC authentication (upgrade node binary to a version supporting signed control RPCs)".into(),
+        ));
+    };
+    if let Some(expected) = expected_node
+        && auth.node_id != expected
+    {
+        return Err(ControlError::Unauthorized(
+            "RPC signer does not match target node_id".into(),
+        ));
+    }
+    let bytes = to_deterministic_cbor(&(
+        network_uuid,
+        auth.node_id,
+        auth.timestamp,
+        auth.nonce,
+        payload,
+    ))?;
+    Ok((auth, bytes))
+}
+
+fn verify_rpc_auth<T: Serialize>(
+    store: &ControlStore,
+    network_uuid: &str,
+    auth: Option<&RpcAuth>,
+    expected_node: Option<NodeId>,
+    op: &'static str,
+    is_mutation: bool,
+    payload: &T,
+) -> Result<(), ControlError> {
+    let (auth, bytes) = extract_rpc_auth(network_uuid, auth, expected_node, payload)?;
+    store.verify_active_member_rpc_auth(
+        network_uuid,
+        &auth.node_id,
+        auth.timestamp,
+        auth.nonce,
+        op,
+        is_mutation,
+        &auth.signature,
+        &bytes,
+    )
 }
 
 fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcResponse {
@@ -288,10 +411,24 @@ fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcRespo
             target,
             offset,
             len,
-        } => store
-            .fetch_release_chunk(&network_uuid, &version, &target, offset, len)
-            .map(|(data, total_size)| ControlRpcResponse::ReleaseChunk { data, total_size })
-            .unwrap_or_else(map_err),
+            auth,
+        } => {
+            if let Err(e) = verify_rpc_auth(
+                store,
+                &network_uuid,
+                auth.as_ref(),
+                None,
+                "fetch_release_chunk",
+                false,
+                &("fetch_release_chunk", &version, &target, offset, len),
+            ) {
+                return map_err(e);
+            }
+            store
+                .fetch_release_chunk(&network_uuid, &version, &target, offset, len)
+                .map(|(data, total_size)| ControlRpcResponse::ReleaseChunk { data, total_size })
+                .unwrap_or_else(map_err)
+        }
         ControlRpcRequest::ReportLinks {
             network_uuid,
             node_id,
@@ -301,23 +438,60 @@ fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcRespo
             supports_forward_v2,
             links,
             ttl_secs,
-        } => store
-            .report_links_with_caps(
+            auth,
+        } => {
+            let (auth, bytes) = match extract_rpc_auth(
                 &network_uuid,
-                node_id,
-                allow_relay,
-                relay_up_mbps,
-                relay_down_mbps,
-                supports_forward_v2,
-                links,
-                ttl_secs,
-            )
-            .map(|_| ControlRpcResponse::Ok)
-            .unwrap_or_else(map_err),
-        ControlRpcRequest::GetTopology { network_uuid } => store
-            .get_topology(&network_uuid)
-            .map(ControlRpcResponse::Topology)
-            .unwrap_or_else(map_err),
+                auth.as_ref(),
+                Some(node_id),
+                &(
+                    "report_links",
+                    allow_relay,
+                    relay_up_mbps,
+                    relay_down_mbps,
+                    supports_forward_v2,
+                    &links,
+                    ttl_secs,
+                ),
+            ) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            store
+                .report_links_with_caps_authed(
+                    &network_uuid,
+                    node_id,
+                    auth.timestamp,
+                    auth.nonce,
+                    &auth.signature,
+                    &bytes,
+                    allow_relay,
+                    relay_up_mbps,
+                    relay_down_mbps,
+                    supports_forward_v2,
+                    links,
+                    ttl_secs,
+                )
+                .map(|_| ControlRpcResponse::Ok)
+                .unwrap_or_else(map_err)
+        }
+        ControlRpcRequest::GetTopology { network_uuid, auth } => {
+            if let Err(e) = verify_rpc_auth(
+                store,
+                &network_uuid,
+                auth.as_ref(),
+                None,
+                "get_topology",
+                false,
+                &"get_topology",
+            ) {
+                return map_err(e);
+            }
+            store
+                .get_topology(&network_uuid)
+                .map(ControlRpcResponse::Topology)
+                .unwrap_or_else(map_err)
+        }
         ControlRpcRequest::RequestChallenge { network_uuid } => {
             match store.issue_challenge(&network_uuid) {
                 Ok(challenge_hex) => ControlRpcResponse::Challenge { challenge_hex },
@@ -371,7 +545,18 @@ fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcRespo
                 Err(e) => map_err(e),
             }
         }
-        ControlRpcRequest::GetSnapshot { network_uuid } => {
+        ControlRpcRequest::GetSnapshot { network_uuid, auth } => {
+            if let Err(e) = verify_rpc_auth(
+                store,
+                &network_uuid,
+                auth.as_ref(),
+                None,
+                "get_snapshot",
+                false,
+                &"get_snapshot",
+            ) {
+                return map_err(e);
+            }
             match store.build_signed_snapshot(&network_uuid) {
                 Ok(snap) => ControlRpcResponse::Snapshot(snap),
                 Err(e) => map_err(e),
@@ -382,11 +567,43 @@ fn dispatch_rpc(store: &ControlStore, req: ControlRpcRequest) -> ControlRpcRespo
             node_id,
             candidates,
             ttl_secs,
-        } => match store.put_candidates(&network_uuid, &node_id, candidates, ttl_secs) {
-            Ok(()) => ControlRpcResponse::Ok,
-            Err(e) => map_err(e),
-        },
-        ControlRpcRequest::GetEndpoints { network_uuid } => {
+            auth,
+        } => {
+            let (auth, bytes) = match extract_rpc_auth(
+                &network_uuid,
+                auth.as_ref(),
+                Some(node_id),
+                &("put_endpoints", &candidates, ttl_secs),
+            ) {
+                Ok(v) => v,
+                Err(e) => return map_err(e),
+            };
+            match store.put_candidates_authed(
+                &network_uuid,
+                &node_id,
+                auth.timestamp,
+                auth.nonce,
+                &auth.signature,
+                &bytes,
+                candidates,
+                ttl_secs,
+            ) {
+                Ok(()) => ControlRpcResponse::Ok,
+                Err(e) => map_err(e),
+            }
+        }
+        ControlRpcRequest::GetEndpoints { network_uuid, auth } => {
+            if let Err(e) = verify_rpc_auth(
+                store,
+                &network_uuid,
+                auth.as_ref(),
+                None,
+                "get_endpoints",
+                false,
+                &"get_endpoints",
+            ) {
+                return map_err(e);
+            }
             match store.get_candidates(&network_uuid) {
                 Ok(list) => ControlRpcResponse::Endpoints(list),
                 Err(e) => map_err(e),
@@ -402,9 +619,54 @@ pub struct ControlClient {
     dialer: Arc<crate::dial::Dialer>,
     spki_sha256: [u8; 32],
     connector: TlsConnector,
+    identity: Option<Arc<DeviceIdentity>>,
+    next_nonce: Arc<std::sync::atomic::AtomicU64>,
+    conn: Arc<tokio::sync::Mutex<Option<tokio_rustls::client::TlsStream<TcpStream>>>>,
 }
 
 impl ControlClient {
+    fn next_monotonic_nonce(&self) -> u64 {
+        let now_us = (chrono::Utc::now().timestamp_micros().max(1)) as u64;
+        let mut cur = self.next_nonce.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(1).max(now_us);
+            match self.next_nonce.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn sign_auth<T: Serialize>(
+        &self,
+        network_uuid: &str,
+        payload: &T,
+    ) -> Result<Option<RpcAuth>, ControlError> {
+        let Some(ref id) = self.identity else {
+            return Ok(None);
+        };
+        let node_id = id.node_id();
+        let timestamp = chrono::Utc::now().timestamp();
+        let nonce = self.next_monotonic_nonce();
+        let bytes = to_deterministic_cbor(&(network_uuid, node_id, timestamp, nonce, payload))?;
+        let signature = id.sign_domain(RPC_AUTH_DOMAIN, &bytes).to_vec();
+        Ok(Some(RpcAuth {
+            node_id,
+            timestamp,
+            nonce,
+            signature,
+        }))
+    }
+
+    pub fn with_identity(mut self, identity: Arc<DeviceIdentity>) -> Self {
+        self.identity = Some(identity);
+        self
+    }
     pub async fn report_upgrade_status(
         &self,
         n: &str,
@@ -469,12 +731,15 @@ impl ControlClient {
         len: u32,
     ) -> Result<(Vec<u8>, u64), ControlError> {
         match self
-            .call(&ControlRpcRequest::FetchReleaseChunk {
-                network_uuid: n.into(),
-                version: v.into(),
-                target: t.into(),
-                offset,
-                len,
+            .call_with(|| {
+                Ok(ControlRpcRequest::FetchReleaseChunk {
+                    network_uuid: n.into(),
+                    version: v.into(),
+                    target: t.into(),
+                    offset,
+                    len,
+                    auth: self.sign_auth(n, &("fetch_release_chunk", v, t, offset, len))?,
+                })
             })
             .await?
         {
@@ -493,15 +758,30 @@ impl ControlClient {
         ttl_secs: u32,
     ) -> Result<(), ControlError> {
         match self
-            .call(&ControlRpcRequest::ReportLinks {
-                network_uuid: uuid.into(),
-                node_id,
-                allow_relay,
-                relay_up_mbps,
-                relay_down_mbps,
-                supports_forward_v2: true,
-                links,
-                ttl_secs,
+            .call_with(|| {
+                let auth = self.sign_auth(
+                    uuid,
+                    &(
+                        "report_links",
+                        allow_relay,
+                        relay_up_mbps,
+                        relay_down_mbps,
+                        true,
+                        &links,
+                        ttl_secs,
+                    ),
+                )?;
+                Ok(ControlRpcRequest::ReportLinks {
+                    network_uuid: uuid.into(),
+                    node_id,
+                    allow_relay,
+                    relay_up_mbps,
+                    relay_down_mbps,
+                    supports_forward_v2: true,
+                    links: links.clone(),
+                    ttl_secs,
+                    auth,
+                })
             })
             .await?
         {
@@ -512,8 +792,11 @@ impl ControlClient {
 
     pub async fn get_topology(&self, uuid: &str) -> Result<Vec<NodeLinkReport>, ControlError> {
         match self
-            .call(&ControlRpcRequest::GetTopology {
-                network_uuid: uuid.into(),
+            .call_with(|| {
+                Ok(ControlRpcRequest::GetTopology {
+                    network_uuid: uuid.into(),
+                    auth: self.sign_auth(uuid, &"get_topology")?,
+                })
             })
             .await?
         {
@@ -528,6 +811,9 @@ impl ControlClient {
             dialer: crate::dial::Dialer::new(server_addr, &[], None),
             spki_sha256,
             connector: TlsConnector::from(tls_cfg),
+            identity: None,
+            next_nonce: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            conn: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -541,6 +827,7 @@ impl ControlClient {
 
     pub fn with_alternatives(mut self, addresses: &[SocketAddr]) -> Self {
         self.dialer = crate::dial::Dialer::new(self.server_addr(), addresses, None);
+        self.conn = Arc::new(tokio::sync::Mutex::new(None));
         self
     }
 
@@ -554,6 +841,7 @@ impl ControlClient {
             &self.addresses(),
             Some(Box::new(move || Box::pin(refresh()))),
         );
+        self.conn = Arc::new(tokio::sync::Mutex::new(None));
         self
     }
 
@@ -562,27 +850,136 @@ impl ControlClient {
     }
 
     async fn call(&self, req: &ControlRpcRequest) -> Result<ControlRpcResponse, ControlError> {
-        let tls = self.dialer.connect(&self.connector).await?;
-        tokio::time::timeout(std::time::Duration::from_secs(15), self.exchange(req, tls))
-            .await
-            .map_err(|_| {
-                ControlError::Transport(TransportError::Io(std::io::ErrorKind::TimedOut.into()))
-            })?
-    }
-
-    async fn exchange(
-        &self,
-        req: &ControlRpcRequest,
-        mut tls: tokio_rustls::client::TlsStream<TcpStream>,
-    ) -> Result<ControlRpcResponse, ControlError> {
         let body = to_deterministic_cbor(req)?;
         if body.len() > MAX_RPC_FRAME_BYTES {
             return Err(ControlError::BadRequest("RPC request too large".into()));
         }
+        // Non-idempotent requests (e.g. SubmitJoin consuming a single-use challenge) MUST NOT
+        // silently retry on a stale pooled socket; use a fresh connection directly.
+        if !req.is_idempotent() {
+            let mut tls = self.dialer.connect(&self.connector).await?;
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.exchange_encoded(&body, &mut tls),
+            )
+            .await
+            .map_err(|_| {
+                ControlError::Transport(TransportError::Io(std::io::ErrorKind::TimedOut.into()))
+            })??;
+            *self.conn.lock().await = Some(tls);
+            return self.unwrap_response(resp);
+        }
+        let cached = self.conn.lock().await.take();
+        if let Some(mut tls) = cached {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.exchange_encoded(&body, &mut tls),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => {
+                    *self.conn.lock().await = Some(tls);
+                    return self.unwrap_response(resp);
+                }
+                Ok(Err(ControlError::Transport(_))) | Err(_) => {}
+                Ok(Err(e)) => return Err(e),
+            }
+        }
+        let mut tls = self.dialer.connect(&self.connector).await?;
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.exchange_encoded(&body, &mut tls),
+        )
+        .await
+        .map_err(|_| {
+            ControlError::Transport(TransportError::Io(std::io::ErrorKind::TimedOut.into()))
+        })??;
+        *self.conn.lock().await = Some(tls);
+        self.unwrap_response(resp)
+    }
+
+    async fn call_with<F>(&self, mut build: F) -> Result<ControlRpcResponse, ControlError>
+    where
+        F: FnMut() -> Result<ControlRpcRequest, ControlError>,
+    {
+        let first_req = build()?;
+        let idempotent = first_req.is_idempotent();
+        let first_body = to_deterministic_cbor(&first_req)?;
+        if first_body.len() > MAX_RPC_FRAME_BYTES {
+            return Err(ControlError::BadRequest("RPC request too large".into()));
+        }
+        // Non-idempotent mutations (e.g. PutEndpoints, ReportLinks) MUST NOT silently retry on a
+        // stale pooled socket; send once over a fresh connection directly.
+        if !idempotent {
+            let mut tls = self.dialer.connect(&self.connector).await?;
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.exchange_encoded(&first_body, &mut tls),
+            )
+            .await
+            .map_err(|_| {
+                ControlError::Transport(TransportError::Io(std::io::ErrorKind::TimedOut.into()))
+            })??;
+            *self.conn.lock().await = Some(tls);
+            return self.unwrap_response(resp);
+        }
+        let cached = self.conn.lock().await.take();
+        if let Some(mut tls) = cached {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.exchange_encoded(&first_body, &mut tls),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => {
+                    *self.conn.lock().await = Some(tls);
+                    return self.unwrap_response(resp);
+                }
+                Ok(Err(ControlError::Transport(_))) | Err(_) => {
+                    // Pure read-only RPC: re-sign with a fresh monotonic nonce on retry.
+                }
+                Ok(Err(e)) => return Err(e),
+            }
+            let retry_req = build()?;
+            let retry_body = to_deterministic_cbor(&retry_req)?;
+            if retry_body.len() > MAX_RPC_FRAME_BYTES {
+                return Err(ControlError::BadRequest("RPC request too large".into()));
+            }
+            let mut tls = self.dialer.connect(&self.connector).await?;
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.exchange_encoded(&retry_body, &mut tls),
+            )
+            .await
+            .map_err(|_| {
+                ControlError::Transport(TransportError::Io(std::io::ErrorKind::TimedOut.into()))
+            })??;
+            *self.conn.lock().await = Some(tls);
+            return self.unwrap_response(resp);
+        }
+
+        let mut tls = self.dialer.connect(&self.connector).await?;
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.exchange_encoded(&first_body, &mut tls),
+        )
+        .await
+        .map_err(|_| {
+            ControlError::Transport(TransportError::Io(std::io::ErrorKind::TimedOut.into()))
+        })??;
+        *self.conn.lock().await = Some(tls);
+        self.unwrap_response(resp)
+    }
+
+    async fn exchange_encoded(
+        &self,
+        body: &[u8],
+        tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    ) -> Result<ControlRpcResponse, ControlError> {
         tls.write_all(&(body.len() as u32).to_be_bytes())
             .await
             .map_err(|e| ControlError::Transport(TransportError::Io(e)))?;
-        tls.write_all(&body)
+        tls.write_all(body)
             .await
             .map_err(|e| ControlError::Transport(TransportError::Io(e)))?;
         tls.flush()
@@ -604,12 +1001,16 @@ impl ControlClient {
             .await
             .map_err(|e| ControlError::Transport(TransportError::Io(e)))?;
 
-        let resp: ControlRpcResponse = from_cbor(&resp_buf)?;
+        Ok(from_cbor(&resp_buf)?)
+    }
+
+    fn unwrap_response(&self, resp: ControlRpcResponse) -> Result<ControlRpcResponse, ControlError> {
         if let ControlRpcResponse::Error { code, message } = resp {
             return match code {
                 403 => Err(ControlError::Unauthorized(message)),
                 404 => Err(ControlError::NetworkNotFound(message)),
                 409 => Err(ControlError::Conflict(message)),
+                410 => Err(ControlError::MemberRevoked(message)),
                 _ => Err(ControlError::BadRequest(format!("RPC {code}: {message}"))),
             };
         }
@@ -693,8 +1094,11 @@ impl ControlClient {
         network_uuid_hex: &str,
     ) -> Result<SignedSnapshot, ControlError> {
         match self
-            .call(&ControlRpcRequest::GetSnapshot {
-                network_uuid: network_uuid_hex.to_string(),
+            .call_with(|| {
+                Ok(ControlRpcRequest::GetSnapshot {
+                    network_uuid: network_uuid_hex.to_string(),
+                    auth: self.sign_auth(network_uuid_hex, &"get_snapshot")?,
+                })
             })
             .await?
         {
@@ -711,11 +1115,18 @@ impl ControlClient {
         ttl_secs: u32,
     ) -> Result<(), ControlError> {
         match self
-            .call(&ControlRpcRequest::PutEndpoints {
-                network_uuid: network_uuid_hex.to_string(),
-                node_id,
-                candidates,
-                ttl_secs,
+            .call_with(|| {
+                let auth = self.sign_auth(
+                    network_uuid_hex,
+                    &("put_endpoints", &candidates, ttl_secs),
+                )?;
+                Ok(ControlRpcRequest::PutEndpoints {
+                    network_uuid: network_uuid_hex.to_string(),
+                    node_id,
+                    candidates: candidates.clone(),
+                    ttl_secs,
+                    auth,
+                })
             })
             .await?
         {
@@ -729,8 +1140,11 @@ impl ControlClient {
         network_uuid_hex: &str,
     ) -> Result<Vec<(NodeId, Vec<EndpointCandidate>)>, ControlError> {
         match self
-            .call(&ControlRpcRequest::GetEndpoints {
-                network_uuid: network_uuid_hex.to_string(),
+            .call_with(|| {
+                Ok(ControlRpcRequest::GetEndpoints {
+                    network_uuid: network_uuid_hex.to_string(),
+                    auth: self.sign_auth(network_uuid_hex, &"get_endpoints")?,
+                })
             })
             .await?
         {

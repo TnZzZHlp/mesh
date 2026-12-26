@@ -535,25 +535,59 @@ pub trait AndroidPlatformCallback: Send + Sync {
 }
 
 enum Event {
-    Routes(Vec<String>),
+    Routes,
     State(&'static str, String),
 }
 
-fn callbacks(callback: Box<dyn AndroidPlatformCallback>) -> Result<mpsc::Sender<Event>> {
+struct CallbackQueue {
+    tx: mpsc::Sender<Event>,
+    latest_routes: Arc<Mutex<Option<Vec<String>>>>,
+}
+
+impl CallbackQueue {
+    fn send_routes(&self, routes: Vec<String>) {
+        let mut guard = self
+            .latest_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let was_empty = guard.is_none();
+        *guard = Some(routes);
+        drop(guard);
+        if was_empty {
+            let _ = self.tx.send(Event::Routes);
+        }
+    }
+
+    fn send_state(&self, state: &'static str, message: String) {
+        let _ = self.tx.send(Event::State(state, message));
+    }
+}
+
+fn callbacks(callback: Box<dyn AndroidPlatformCallback>) -> Result<Arc<CallbackQueue>> {
     let (tx, rx) = mpsc::channel();
+    let latest_routes: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    let consumer_routes = latest_routes.clone();
     std::thread::Builder::new()
         .name("mesh-callback".into())
         .spawn(move || {
             for event in rx {
                 match event {
-                    Event::Routes(routes) => callback.on_routes_changed(routes),
+                    Event::Routes => {
+                        let next = consumer_routes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(routes) = next {
+                            callback.on_routes_changed(routes);
+                        }
+                    }
                     Event::State(state, message) => {
                         callback.on_state_changed(state.into(), message)
                     }
                 }
             }
         })?;
-    Ok(tx)
+    Ok(Arc::new(CallbackQueue { tx, latest_routes }))
 }
 
 fn take_fd(fd: i32) -> Result<OwnedFd> {
@@ -599,6 +633,7 @@ pub fn start_tunnel(
         config.config.dns_enabled,
         config.config.upstreams.clone(),
     )?);
+    dns.set_mtu(config.mtu);
     let ips: Vec<IpNet> = if !config.managed_ips.is_empty() {
         config
             .managed_ips
@@ -621,9 +656,10 @@ pub fn start_tunnel(
     let events = callbacks(callback)?;
     let routes = events.clone();
     struct AndroidRouteReconciler {
-        events: mpsc::Sender<Event>,
+        events: Arc<CallbackQueue>,
         tun: Arc<Mutex<TunConfig>>,
         live_config: Arc<Mutex<TunnelConfig>>,
+        dns: Arc<LocalDns>,
     }
     impl mesh_node::RouteReconciler for AndroidRouteReconciler {
         fn reconcile(&self, _: Option<&MeshTun>, desired: &BTreeSet<IpNet>) -> Result<()> {
@@ -632,13 +668,14 @@ pub fn start_tunnel(
                 let mut cfg = self.live_config.lock().unwrap_or_else(|e| e.into_inner());
                 cfg.approved_subnets = subnets.clone();
             }
-            self.events.send(Event::Routes(subnets))?;
+            self.events.send_routes(subnets);
             Ok(())
         }
         fn on_state_persisted(&self) {
-            let _ = self.events.send(Event::State("persisted", String::new()));
+            self.events.send_state("persisted", String::new());
         }
         fn on_local_config_changed(&self, ips: &[IpNet], overlay_cidrs: &[IpNet], mtu: u16) {
+            self.dns.set_mtu(mtu);
             {
                 let mut guard = self.tun.lock().unwrap_or_else(|e| e.into_inner());
                 guard.ips = ips.to_vec();
@@ -676,10 +713,10 @@ pub fn start_tunnel(
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(",");
-                let _ = self.events.send(Event::State(
+                self.events.send_state(
                     "reconfigure",
                     format!("ips={summary};mtu={mtu}"),
-                ));
+                );
             }
         }
     }
@@ -690,6 +727,7 @@ pub fn start_tunnel(
             events: routes,
             tun: tun.clone(),
             live_config: live_config.clone(),
+            dns: dns.clone(),
         }),
         open_tun: Box::new(move |cfg| {
             // If policy drifted between prepareTunnel() and start_node(), discard the stale
@@ -703,7 +741,7 @@ pub fn start_tunnel(
         }),
     };
     let rt = runtime()?;
-    let _ = events.send(Event::State("starting", String::new()));
+    events.send_state("starting", String::new());
     let identity = DeviceIdentity::from_pkcs8_pem(
         &std::fs::read_to_string(&args.identity_path).context("read device identity")?,
     )
@@ -712,11 +750,11 @@ pub fn start_tunnel(
     let node = match rt.block_on(mesh_node::start_node(args, platform)) {
         Ok(node) => node,
         Err(err) => {
-            let _ = events.send(Event::State("error", format!("{err:#}")));
+            events.send_state("error", format!("{err:#}"));
             return Err(err.into());
         }
     };
-    let _ = events.send(Event::State("running", String::new()));
+    events.send_state("running", String::new());
     let stopped = Arc::new(AtomicBool::new(false));
     let handle = Arc::new(MeshAndroidHandle {
         node: node.clone(),
@@ -732,17 +770,17 @@ pub fn start_tunnel(
     rt.spawn(async move {
         let result = node.wait().await;
         stopped.store(true, Ordering::Release);
-        let _ = events.send(match result {
-            Ok(()) => Event::State("stopped", String::new()),
+        match result {
+            Ok(()) => events.send_state("stopped", String::new()),
             Err(err) => {
                 let msg = format!("{err:#}");
                 if msg.contains("node revoked from network") {
-                    Event::State("revoked", msg)
+                    events.send_state("revoked", msg);
                 } else {
-                    Event::State("error", msg)
+                    events.send_state("error", msg);
                 }
             }
-        });
+        }
     });
     Ok(handle)
 }
@@ -893,13 +931,14 @@ impl MeshAndroidHandle {
 
 impl Drop for MeshAndroidHandle {
     fn drop(&mut self) {
-        if !self.stopped.swap(true, Ordering::AcqRel)
-            && let Ok(rt) = runtime()
-        {
-            let node = self.node.clone();
-            rt.spawn(async move {
-                let _ = node.shutdown().await;
-            });
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            let _ = self.dns.configure(false, vec![]);
+            if let Ok(rt) = runtime() {
+                let node = self.node.clone();
+                rt.spawn(async move {
+                    let _ = node.shutdown().await;
+                });
+            }
         }
     }
 }

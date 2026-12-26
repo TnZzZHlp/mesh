@@ -19,19 +19,53 @@ pub fn can_self_update() -> Result<()> {
 }
 pub fn switch(exe: &Path, stage: &Path) -> Result<()> {
     let prev = sibling(exe, ".prev");
-    if prev.try_exists()? {
-        fs::remove_file(&prev)?
-    }
     #[cfg(unix)]
-    fs::hard_link(exe, &prev)?;
+    {
+        let prev_tmp = sibling(exe, &format!(".prev.tmp-{}", uuid::Uuid::new_v4()));
+        if fs::hard_link(exe, &prev_tmp).is_err() {
+            fs::copy(exe, &prev_tmp)?;
+        }
+        if let Err(e) = fs::rename(&prev_tmp, &prev) {
+            let _ = fs::remove_file(&prev_tmp);
+            return Err(e.into());
+        }
+    }
     #[cfg(windows)]
-    fs::rename(exe, &prev)?;
+    {
+        if prev.try_exists()? {
+            fs::remove_file(&prev)?;
+        }
+        fs::rename(exe, &prev)?;
+    }
     if let Err(e) = fs::rename(stage, exe) {
         #[cfg(windows)]
-        fs::rename(prev, exe)?;
+        let _ = fs::rename(prev, exe);
         return Err(e.into());
     }
     Ok(())
+}
+pub fn cleanup_bad_backups(exe: &Path) {
+    #[cfg(windows)]
+    {
+        let Some(parent) = exe.parent() else { return };
+        let Some(prefix) = exe.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let bad_prefix = format!("{prefix}.bad-");
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&bad_prefix))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = exe;
 }
 pub fn restore(exe: &Path) -> Result<()> {
     #[cfg(windows)]

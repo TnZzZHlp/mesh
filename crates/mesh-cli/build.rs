@@ -75,24 +75,39 @@ fn main() -> io::Result<()> {
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let is_release = env::var("PROFILE").as_deref() == Ok("release");
+    let br_quality: u32 = if is_release { 11 } else { 6 };
+
     let mut manifest = fs::File::create(out.join("assets.rs"))?;
     writeln!(manifest, "&[")?;
-    for (i, (name, path)) in entries.iter().enumerate() {
+    for (name, path) in &entries {
         let data = fs::read(path)?;
-        let mut compressed = Vec::new();
-        io::copy(
-            &mut brotli::CompressorReader::new(&data[..], 4096, 11, 22),
-            &mut compressed,
-        )?;
-        let br = compressed.len() < data.len();
-        fs::write(
-            out.join(format!("asset-{i}")),
-            if br { &compressed } else { &data },
-        )?;
         let hash = hex::encode(Sha256::digest(&data));
+        let br_file = format!("asset-{hash}-q{br_quality}.br");
+        let raw_file = format!("asset-{hash}-raw.bin");
+        let br_path = out.join(&br_file);
+        let raw_path = out.join(&raw_file);
+        let (chosen, br) = if br_path.exists() {
+            (br_file, true)
+        } else if raw_path.exists() {
+            (raw_file, false)
+        } else {
+            let mut compressed = Vec::new();
+            io::copy(
+                &mut brotli::CompressorReader::new(&data[..], 4096, br_quality, 22),
+                &mut compressed,
+            )?;
+            if compressed.len() < data.len() {
+                fs::write(&br_path, &compressed)?;
+                (br_file, true)
+            } else {
+                fs::write(&raw_path, &data)?;
+                (raw_file, false)
+            }
+        };
         writeln!(
             manifest,
-            "({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/asset-{i}\")), {br}, {hash:?}),"
+            "({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{chosen}\")), {br}, {hash:?}),"
         )?;
     }
     writeln!(manifest, "]")

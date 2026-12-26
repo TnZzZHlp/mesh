@@ -182,6 +182,17 @@ pub fn validate_and_normalize_ip_config(
         });
     }
 
+    for i in 0..overlay_nets.len() {
+        for j in (i + 1)..overlay_nets.len() {
+            if nets_overlap(overlay_nets[i], overlay_nets[j]) {
+                return Err(ControlError::Conflict(format!(
+                    "overlay pool {} overlaps overlay pool {}",
+                    overlay_nets[i], overlay_nets[j]
+                )));
+            }
+        }
+    }
+
     for route in existing_routes {
         for overlay in &overlay_nets {
             if nets_overlap(*route, *overlay) {
@@ -390,8 +401,9 @@ pub fn allocate_random_v4(
             }
         }
         // Phase 2: fallback linear scan from a random starting offset (handles dense pools)
+        let max_steps = span.min((unavailable.len() as u64).saturating_add(64));
         let first = rng.random_range(0..span) as u32;
-        for step in 0..span {
+        for step in 0..max_steps {
             let offset = ((u64::from(first) + step) % span) as u32;
             let cand = Ipv4Addr::from(start + offset);
             if !unavailable.contains(&IpAddr::V4(cand)) && !is_protected_ip(IpAddr::V4(cand)) {

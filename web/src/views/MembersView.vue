@@ -9,7 +9,12 @@ import ConfirmDialog from '@/components/ConfirmDialog.vue'
 
 import { useUpgrades } from '@/composables/useUpgrades'
 const props = defineProps<{ mesh: MeshStore }>()
-const { nodes } = useUpgrades(props.mesh)
+const { nodes, refresh: refreshUpgrades } = useUpgrades(props.mesh, { poll: true })
+watch(() => props.mesh.overview.value?.revision, (rev, prev) => {
+  if (rev !== undefined && prev !== undefined && rev !== prev) {
+    void refreshUpgrades()
+  }
+})
 const { navigate } = useRouter()
 
 async function raiseMtuForIpv6() {

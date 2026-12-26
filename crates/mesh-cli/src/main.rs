@@ -444,7 +444,7 @@ enum DaemonCmd {
     /// Run full M1/M2 dynamic daemon backed by controller HTTPS & cached state
     Run {
         #[command(flatten)]
-        exit: ExitArgs,
+        exit: Box<ExitArgs>,
         #[arg(long)]
         no_relay: bool,
         #[arg(long)]
@@ -620,9 +620,9 @@ async fn main() -> Result<()> {
                 }
             };
 
-            let (_ctrl_addr, _ctrl_handle) =
+            let (_ctrl_addr, ctrl_handle) =
                 serve_control_rpc(https_listen, srv_tls, store.clone()).await?;
-            let (_bs_addr, _bs_handle) = serve_live_tcp(bs_listen, feed.clone()).await?;
+            let (_bs_addr, bs_handle) = serve_live_tcp(bs_listen, feed.clone()).await?;
             publication.maintain(store.clone(), uuid_hex.clone(), spki, feed, urls)?;
             upgrade::admin::schedule(store.clone(), uuid_hex.clone());
 
@@ -666,21 +666,29 @@ async fn main() -> Result<()> {
             println!("    mesh approve <PEER_NODE_ID>");
             println!("============================================================");
 
-            run_dynamic_daemon(DynamicDaemonArgs {
-                exit: Default::default(),
-                identity_path: id_path,
-                state_path,
-                tun_name,
-                quic_port,
-                tcp_port,
-                admin_listen,
-                poll_secs: 5,
-                paths,
-                per_flow_fallback: false,
-                allow_relay: true,
-                skip_conflict_check: false,
-            })
-            .await?;
+            let daemon_res = tokio::select! {
+                res = run_dynamic_daemon(DynamicDaemonArgs {
+                    exit: Default::default(),
+                    identity_path: id_path,
+                    state_path,
+                    tun_name,
+                    quic_port,
+                    tcp_port,
+                    admin_listen,
+                    poll_secs: 5,
+                    paths,
+                    per_flow_fallback: false,
+                    allow_relay: true,
+                    skip_conflict_check: false,
+                }) => res,
+                ctrl = ctrl_handle => {
+                    Err(anyhow::anyhow!("control RPC server exited unexpectedly: {ctrl:?}"))
+                }
+                bs = bs_handle => {
+                    Err(anyhow::anyhow!("TCP bootstrap server exited unexpectedly: {bs:?}"))
+                }
+            };
+            daemon_res?;
         }
         Commands::Exit { admin, action } => exit::run(admin, action).await?,
         Commands::Join {
@@ -785,8 +793,8 @@ async fn main() -> Result<()> {
             let uuid = resolve_default_network_uuid(&store, None)?;
             let reqs = store.list_join_requests(&uuid)?;
             println!(
-                "{:<14} {:<10} {:<16} {}",
-                "NODE_SHORT", "STATUS", "NICKNAME", "NODE_ID"
+                "{:<14} {:<10} {:<16} NODE_ID",
+                "NODE_SHORT", "STATUS", "NICKNAME"
             );
             for r in reqs {
                 println!(
@@ -968,8 +976,8 @@ async fn main() -> Result<()> {
                 let uuid = resolve_default_network_uuid(&store, network_uuid)?;
                 let reqs = store.list_join_requests(&uuid)?;
                 println!(
-                    "{:<14} {:<10} {:<16} {}",
-                    "NODE_SHORT", "STATUS", "NICKNAME", "NODE_ID"
+                    "{:<14} {:<10} {:<16} NODE_ID",
+                    "NODE_SHORT", "STATUS", "NICKNAME"
                 );
                 for r in reqs {
                     println!(
@@ -1053,8 +1061,8 @@ async fn main() -> Result<()> {
                 );
                 if let Some(peers) = v["peers"].as_array() {
                     println!(
-                        "{:<12} {:<16} {:<8} {}",
-                        "NICK", "VIRTUAL_IP", "PATHS", "NODE_ID"
+                        "{:<12} {:<16} {:<8} NODE_ID",
+                        "NICK", "VIRTUAL_IP", "PATHS"
                     );
                     for p in peers {
                         let count = p["paths"].as_array().map(|a| a.len()).unwrap_or(0);
@@ -1135,7 +1143,7 @@ async fn main() -> Result<()> {
                     .map(|x| x["tx_bytes"].as_u64().unwrap_or(0))
                     .sum();
                 println!(
-                    "{:<4} {:<9} {:<4} {:<10} {:<22} {:<8} {:<8} {:<10} {:<10} {}",
+                    "{:<4} {:<9} {:<4} {:<10} {:<22} {:<8} {:<8} {:<10} {:<10} SHARE",
                     "ID",
                     "PROTO",
                     "FAM",
@@ -1144,8 +1152,7 @@ async fn main() -> Result<()> {
                     "RTT_MS",
                     "MBPS",
                     "TX_BYTES",
-                    "RX_BYTES",
-                    "SHARE"
+                    "RX_BYTES"
                 );
                 for x in paths {
                     let tx = x["tx_bytes"].as_u64().unwrap_or(0);
@@ -1258,7 +1265,7 @@ async fn main() -> Result<()> {
             } => {
                 upgrade::health::guard(&state.clone().unwrap_or_else(default_state_path), false)?;
                 run_dynamic_daemon(DynamicDaemonArgs {
-                    exit,
+                    exit: *exit,
                     allow_relay: !no_relay,
                     identity_path: identity.unwrap_or_else(default_identity_path),
                     state_path: state.unwrap_or_else(default_state_path),
@@ -1343,8 +1350,8 @@ async fn main() -> Result<()> {
 
             let path_a = out_dir.join("node-a.json");
             let path_b = out_dir.join("node-b.json");
-            std::fs::write(&path_a, serde_json::to_string_pretty(&cfg_a)?)?;
-            std::fs::write(&path_b, serde_json::to_string_pretty(&cfg_b)?)?;
+            write_restricted_file(&path_a, serde_json::to_string_pretty(&cfg_a)?.as_bytes())?;
+            write_restricted_file(&path_b, serde_json::to_string_pretty(&cfg_b)?.as_bytes())?;
             println!("Generated static M0 pair in {}:", out_dir.display());
             println!(
                 "  Node A ({}) -> {}",
@@ -1420,40 +1427,67 @@ async fn admin_json(
     method: Method,
     payload: Vec<u8>,
 ) -> Result<serde_json::Value> {
-    let stream = tokio::net::TcpStream::connect(admin)
-        .await
-        .with_context(|| format!("connect local daemon admin API at {admin}"))?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let req = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("host", "127.0.0.1")
-        .header("content-type", "application/json")
-        .body(Full::new(bytes::Bytes::from(payload)))?;
-    let resp = sender.send_request(req).await?;
-    let status = resp.status();
-    let body = resp.into_body().collect().await?.to_bytes();
-    if !status.is_success() {
-        anyhow::bail!("{}", String::from_utf8_lossy(&body))
-    }
-    Ok(serde_json::from_slice(&body)?)
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let stream = tokio::net::TcpStream::connect(admin)
+            .await
+            .with_context(|| format!("connect local daemon admin API at {admin}"))?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .body(Full::new(bytes::Bytes::from(payload)))?;
+        let resp = sender.send_request(req).await?;
+        let status = resp.status();
+        let body = resp.into_body().collect().await?.to_bytes();
+        if !status.is_success() {
+            anyhow::bail!("{}", String::from_utf8_lossy(&body))
+        }
+        Ok(serde_json::from_slice(&body)?)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("local daemon admin API request timed out ({admin}{path})"))?
 }
 
 fn write_restricted_file(path: &PathBuf, data: &[u8]) -> Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     Ok(())
 }

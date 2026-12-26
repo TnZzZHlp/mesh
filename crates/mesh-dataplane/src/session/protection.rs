@@ -17,7 +17,7 @@ pub(super) struct Tails {
 
 fn segment(frame: &[u8]) -> Option<(u32, u32)> {
     let ip = frame.get(mesh_protocol::DATA_HEADER_LEN..)?;
-    if ip.get(9) != Some(&mesh_protocol::IPPROTO_TCP) {
+    if ip.first().is_none_or(|b| b >> 4 != 4) || ip.get(9) != Some(&mesh_protocol::IPPROTO_TCP) {
         return None;
     }
     let ihl = usize::from(ip[0] & 15) * 4;
@@ -32,7 +32,7 @@ fn segment(frame: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn pure_ack(ip: &[u8]) -> bool {
-    if ip.len() < 40 || ip[9] != mesh_protocol::IPPROTO_TCP {
+    if ip.len() < 40 || (ip[0] >> 4) != 4 || ip[9] != mesh_protocol::IPPROTO_TCP {
         return false;
     }
     let ihl = usize::from(ip[0] & 15) * 4;
@@ -51,6 +51,29 @@ impl Tails {
         interactive: bool,
         now: Instant,
     ) -> bool {
+        self.protect_inner(path, flow, frame, interactive, now, true)
+    }
+
+    pub(super) fn protect_owned(
+        &mut self,
+        path: &PathStats,
+        flow: u32,
+        frame: Bytes,
+        interactive: bool,
+        now: Instant,
+    ) -> bool {
+        self.protect_inner(path, flow, &frame, interactive, now, false)
+    }
+
+    fn protect_inner(
+        &mut self,
+        path: &PathStats,
+        flow: u32,
+        frame: &Bytes,
+        interactive: bool,
+        now: Instant,
+        detach_slab: bool,
+    ) -> bool {
         if path.identity.transport != TransportKind::Quic
             || frame.first() != Some(&(mesh_protocol::FrameKind::Data as u8))
         {
@@ -63,12 +86,21 @@ impl Tails {
             return false;
         }
         let silent = now.saturating_duration_since(path.last_rx_at) >= SILENCE;
+        let mut owned: Option<Bytes> = None;
+        let mut take_stored = || -> Bytes {
+            if !detach_slab {
+                return frame.clone();
+            }
+            owned
+                .get_or_insert_with(|| Bytes::copy_from_slice(frame))
+                .clone()
+        };
         if path.shared_underlay && flow != 0 && !silent && segment(frame).is_some() {
             if self.history.len() == HISTORY_FRAMES {
                 self.history.pop_front();
             }
             self.history
-                .push_back((now, path.path_id, flow, Bytes::copy_from_slice(frame)));
+                .push_back((now, path.path_id, flow, take_stored()));
         }
         if path.state == PathState::Degraded || silent {
             let mut tail = self
@@ -84,7 +116,7 @@ impl Tails {
             if tail.len() == 2 {
                 tail.pop_front();
             }
-            tail.push_back((now, path.path_id, Bytes::copy_from_slice(frame)));
+            tail.push_back((now, path.path_id, take_stored()));
             if self.pending.len() == MAX_FLOWS {
                 self.pending.pop_front();
             }
@@ -166,6 +198,7 @@ impl TxState {
         let tcp = &self.path_stats[idx];
         if !tcp.shared_underlay
             || (tcp.srtt_us < 1_000. && now.saturating_duration_since(tcp.last_rx_at) < SILENCE)
+            || payload.first().is_none_or(|b| b >> 4 != 4)
             || payload.get(9) != Some(&mesh_protocol::IPPROTO_TCP)
             || pure_ack(payload)
         {
@@ -181,7 +214,8 @@ impl TxState {
         }) && let Ok(frame) =
             mesh_protocol::encode_data_datagram(header, payload, self.inner_mtu)
         {
-            self.tails.protect(path, header.flow_id, &frame, false, now);
+            self.tails
+                .protect_owned(path, header.flow_id, frame, false, now);
         }
     }
 

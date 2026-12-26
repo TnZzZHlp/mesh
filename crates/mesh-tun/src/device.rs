@@ -226,10 +226,8 @@ impl MeshTun {
         Ok(fd)
     }
     fn set_cloexec(fd: i32, on: bool) -> io::Result<()> {
-        unsafe extern "C" {
-            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        }
-        if unsafe { fcntl(fd, 2, i32::from(on)) } < 0 {
+        let flags = if on { libc::FD_CLOEXEC } else { 0 };
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -688,11 +686,17 @@ impl MeshTun {
                             continue;
                         }
                     }
-                    let count = split::unpack(
+                    let count = match split::unpack(
                         &mut batch.original[HEADROOM..HEADROOM + n],
                         &mut batch.buffers[end..],
                         &mut batch.sizes[end..],
-                    )?;
+                    ) {
+                        Ok(count) => count,
+                        Err(err) => {
+                            tracing::debug!(error = %err, bytes = n, "dropped malformed TUN offload packet");
+                            continue;
+                        }
+                    };
                     let cur_mtu = self.mtu.load(Ordering::Relaxed);
                     if batch.sizes[end..end + count]
                         .iter()

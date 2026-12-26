@@ -81,6 +81,9 @@ enum Prepared<'a> {
     Raw(Bytes, bool),
 }
 
+const MAX_TX_FLOW_IDS: usize = 8192;
+const TX_FLOW_IDLE_TTL: Duration = Duration::from_secs(60);
+
 /// TX-side hot-path state: contiguous `path_stats` slice and reusable `tx_slab` enable
 /// zero-allocation per-packet framing and EED scheduling.
 struct TxState {
@@ -90,7 +93,7 @@ struct TxState {
     inner_mtu: u16,
     next_packet_seq: u64,
     next_flow_id: u32,
-    flow_ids: mesh_protocol::packet_map::PacketMap<FlowKey, (u32, u64)>,
+    flow_ids: mesh_protocol::packet_map::PacketMap<FlowKey, (u32, u64, Instant)>,
     fragment_flow_seq: u64,
     scheduler: EedScheduler,
     /// Reusable 256 KiB slab for zero-malloc per-packet frame creation (`split().freeze()`).
@@ -341,6 +344,8 @@ pub struct PeerSession {
     idle_waiters: Arc<AtomicUsize>,
     probe_interval: watch::Sender<Duration>,
     paths_closed: watch::Sender<()>,
+    peer_epoch: watch::Sender<Option<u64>>,
+    revoked: AtomicBool,
     next_path_id: AtomicU64,
     inner_mtu: AtomicU16,
     recent_packets: [AtomicU64; 1024],
@@ -379,8 +384,9 @@ impl<'a> IpBatch<'a> {
 
     pub fn push(&mut self, peer: &Arc<PeerSession>, pkt: &'a [u8], parsed: ParsedIp) -> usize {
         if self.direct {
+            let now = Instant::now();
             return usize::from(
-                peer.send_scheduled(|st| PeerSession::prepare_ip(st, pkt, &parsed))
+                peer.send_scheduled(|st| PeerSession::prepare_ip(st, pkt, &parsed, now))
                     .is_err(),
             );
         }
@@ -450,6 +456,8 @@ impl PeerSession {
             idle_waiters: Arc::new(AtomicUsize::new(0)),
             probe_interval: watch::Sender::new(Duration::from_secs(1)),
             paths_closed: watch::Sender::new(()),
+            peer_epoch: watch::Sender::new(None),
+            revoked: AtomicBool::new(false),
             peer_node_id,
             next_path_id: AtomicU64::new(1),
             inner_mtu: AtomicU16::new(inner_mtu),
@@ -550,8 +558,7 @@ impl PeerSession {
     ) -> Arc<Self> {
         let s = Self::new(local, epoch, peer, net, root, mtu, cfg, tx);
         if let Some(seq) = old_seq {
-            s.tx.lock().unwrap().next_packet_seq =
-                seq.checked_add(65536).expect("packet sequence exhausted")
+            s.tx.lock().unwrap().next_packet_seq = seq.saturating_add(65536);
         }
         s
     }
@@ -623,6 +630,11 @@ impl PeerSession {
         identity: PathIdentity,
         network_change: bool,
     ) -> Result<u64, TransportError> {
+        const PEER_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+        if self.revoked.load(Ordering::Acquire) {
+            conn.close("session revoked");
+            return Err(TransportError::Closed("session revoked".into()));
+        }
         let generation = self.paths_closed.subscribe();
         let peer_id = conn.peer_node_id();
         let (expected_peer, inner_mtu) = {
@@ -647,33 +659,54 @@ impl PeerSession {
 
         let hello = self.build_peer_hello(inner_mtu);
         let handshake_idle = hello.capabilities & mesh_protocol::CAP_PEER_IDLE != 0;
-        conn.send_control(&ControlMessage::PeerHello(hello)).await?;
-        let remote_msg = conn.recv_control().await?;
-        let remote_idle = matches!(
-            &remote_msg,
-            ControlMessage::PeerHello(h) if h.capabilities & mesh_protocol::CAP_PEER_IDLE != 0
-        );
-        let remote_warm = matches!(&remote_msg,ControlMessage::PeerHello(h) if h.capabilities&mesh_protocol::control::CAP_WARM_PATH!=0);
-        self.validate_peer_hello(remote_msg, peer_id)?;
+        let remote_msg = tokio::time::timeout(PEER_HELLO_TIMEOUT, async {
+            conn.send_control(&ControlMessage::PeerHello(hello)).await?;
+            conn.recv_control().await
+        })
+        .await
+        .map_err(|_| {
+            conn.close("peer hello timeout");
+            TransportError::Closed("QUIC PeerHello handshake timed out".into())
+        })??;
+        let remote_hello = self.parse_peer_hello(remote_msg, peer_id)?;
+        let remote_idle = remote_hello.capabilities & mesh_protocol::CAP_PEER_IDLE != 0;
+        let remote_warm = remote_hello.capabilities & mesh_protocol::control::CAP_WARM_PATH != 0;
 
         let mut removed_ids = Vec::new();
         let mut removed_senders = Vec::new();
+        let epoch_changed;
+        let attached_epoch = Some(remote_hello.boot_epoch);
         let path_id;
         let initial_activity_seq;
         let rx = Arc::new(PathRxCounters::default());
         let conn = Arc::new(conn);
         {
             let mut st = self.tx.lock().unwrap();
-            let Some(standby) = st.handover_slot(&identity, network_change, remote_warm) else {
-                debug!(%peer_id, ?identity, "deduplicating simultaneous QUIC path");
-                conn.close("duplicate path");
-                return Ok(0);
-            };
+            if self.revoked.load(Ordering::Acquire) {
+                drop(st);
+                conn.close("session revoked");
+                return Err(TransportError::Closed("session revoked".into()));
+            }
             if generation.has_changed().unwrap_or(true) {
+                drop(st);
+                conn.close("paths reset during handshake");
                 return Err(TransportError::Closed(
                     "paths reset during handshake".into(),
                 ));
             }
+            epoch_changed = self.apply_peer_hello_locked(
+                &mut st,
+                &remote_hello,
+                peer_id,
+                &mut removed_ids,
+                &mut removed_senders,
+            );
+            let Some(standby) = st.handover_slot(&identity, network_change, remote_warm) else {
+                drop(st);
+                debug!(%peer_id, ?identity, "deduplicating simultaneous QUIC path");
+                conn.close("duplicate path");
+                return Ok(0);
+            };
             initial_activity_seq = self.activity_seq.load(Ordering::SeqCst);
             path_id = self.next_path_id.fetch_add(1, Ordering::Relaxed);
             let now = Instant::now();
@@ -707,8 +740,22 @@ impl PeerSession {
             });
             st.refresh_underlays();
             self.recompute_peer_idle_locked(&st);
+            // Publish epoch transition and clear old probe waiters strictly inside the tx lock
+            // so concurrent epoch updates can never publish notifications out of commit order.
+            if epoch_changed {
+                self.peer_epoch.send_replace(attached_epoch);
+                self.probe_waiters.clear();
+            }
         }
-        self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
+        self.cleanup_removed_paths(
+            removed_ids,
+            removed_senders,
+            if epoch_changed {
+                "peer boot epoch changed"
+            } else {
+                "pruned down path"
+            },
+        );
         info!(%peer_id, path_id, ?identity, "attached QUIC path to PeerSession");
 
         self.spawn_quic_path_loops(
@@ -717,6 +764,7 @@ impl PeerSession {
             rx,
             handshake_idle,
             generation,
+            attached_epoch,
             initial_activity_seq,
         );
         Ok(path_id)
@@ -738,6 +786,10 @@ impl PeerSession {
         identity: PathIdentity,
         network_change: bool,
     ) -> Result<u64, TransportError> {
+        const PEER_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(TransportError::Closed("session revoked".into()));
+        }
         let generation = self.paths_closed.subscribe();
         let peer_id = conn.peer_node_id();
         let (expected_peer, inner_mtu) = {
@@ -759,39 +811,39 @@ impl PeerSession {
                 mesh_protocol::gso::CAP_TCP_GSO | mesh_protocol::CAP_TCP_MULTI_LANE;
         }
         let nonce = hello.conn_nonce;
-        conn.send_control(&ControlMessage::PeerHello(hello)).await?;
-        let remote_msg = conn.recv_control().await?;
-        let remote_idle = matches!(
-            &remote_msg,
-            ControlMessage::PeerHello(h) if h.capabilities & mesh_protocol::CAP_PEER_IDLE != 0
-        );
-        let remote_warm = matches!(&remote_msg,ControlMessage::PeerHello(h) if h.capabilities&mesh_protocol::control::CAP_WARM_PATH!=0);
-        let (remote_mtu, remote_gso) = match &remote_msg {
-            ControlMessage::PeerHello(h) => (
-                h.max_recv_payload,
-                h.capabilities & mesh_protocol::gso::CAP_TCP_GSO != 0,
-            ),
-            _ => (0, false),
-        };
+        let remote_msg = tokio::time::timeout(PEER_HELLO_TIMEOUT, async {
+            conn.send_control(&ControlMessage::PeerHello(hello)).await?;
+            conn.recv_control().await
+        })
+        .await
+        .map_err(|_| TransportError::Closed("TCP PeerHello handshake timed out".into()))??;
+        let remote_hello = self.parse_peer_hello(remote_msg, peer_id)?;
+        let remote_idle = remote_hello.capabilities & mesh_protocol::CAP_PEER_IDLE != 0;
+        let remote_warm = remote_hello.capabilities & mesh_protocol::control::CAP_WARM_PATH != 0;
+        let remote_mtu = remote_hello.max_recv_payload;
+        let remote_gso = remote_hello.capabilities & mesh_protocol::gso::CAP_TCP_GSO != 0;
         let tcp_gso = local && remote_gso && remote_mtu == inner_mtu;
         let mut lanes = None;
-        if let ControlMessage::PeerHello(h) = &remote_msg {
-            if h.capabilities & mesh_protocol::CAP_TCP_DATA_LANE != 0 {
-                if !tcp_gso || conn.dial.is_some() {
-                    return Err(TransportError::Tls("incompatible data lane".into()));
-                }
-                return self
-                    .accept_lane(conn, h, nonce, identity.remote_addr.ip())
-                    .await;
+        if remote_hello.capabilities & mesh_protocol::CAP_TCP_DATA_LANE != 0 {
+            if !tcp_gso || conn.dial.is_some() {
+                return Err(TransportError::Tls("incompatible data lane".into()));
             }
-            if tcp_gso && h.capabilities & mesh_protocol::CAP_TCP_MULTI_LANE != 0 {
-                lanes = Some(Box::new(Lanes::new(conn.dial.take(), nonce, h.conn_nonce)));
-            }
+            return self
+                .accept_lane(conn, &remote_hello, nonce, identity.remote_addr.ip())
+                .await;
         }
-        self.validate_peer_hello(remote_msg, peer_id)?;
+        if tcp_gso && remote_hello.capabilities & mesh_protocol::CAP_TCP_MULTI_LANE != 0 {
+            lanes = Some(Box::new(Lanes::new(
+                conn.dial.take(),
+                nonce,
+                remote_hello.conn_nonce,
+            )));
+        }
 
         let mut removed_ids = Vec::new();
         let mut removed_senders = Vec::new();
+        let epoch_changed;
+        let attached_epoch = Some(remote_hello.boot_epoch);
         let path_id;
         let initial_activity_seq;
         let rx = Arc::new(PathRxCounters::default());
@@ -802,15 +854,25 @@ impl PeerSession {
         let tcp_gso_rx;
         {
             let mut st = self.tx.lock().unwrap();
-            let Some(standby) = st.handover_slot(&identity, network_change, remote_warm) else {
-                debug!(%peer_id, ?identity, "deduplicating simultaneous TCP path");
-                return Ok(0);
-            };
+            if self.revoked.load(Ordering::Acquire) {
+                return Err(TransportError::Closed("session revoked".into()));
+            }
             if generation.has_changed().unwrap_or(true) {
                 return Err(TransportError::Closed(
                     "paths reset during handshake".into(),
                 ));
             }
+            epoch_changed = self.apply_peer_hello_locked(
+                &mut st,
+                &remote_hello,
+                peer_id,
+                &mut removed_ids,
+                &mut removed_senders,
+            );
+            let Some(standby) = st.handover_slot(&identity, network_change, remote_warm) else {
+                debug!(%peer_id, ?identity, "deduplicating simultaneous TCP path");
+                return Ok(0);
+            };
             initial_activity_seq = self.activity_seq.load(Ordering::SeqCst);
             tx_mtu = st.inner_mtu;
             effective_gso = local && remote_gso && remote_mtu == tx_mtu;
@@ -856,13 +918,28 @@ impl PeerSession {
             });
             st.refresh_underlays();
             self.recompute_peer_idle_locked(&st);
+            // Publish epoch transition and clear old probe waiters strictly inside the tx lock
+            // so concurrent epoch updates can never publish notifications out of commit order.
+            if epoch_changed {
+                self.peer_epoch.send_replace(attached_epoch);
+                self.probe_waiters.clear();
+            }
         }
-        self.cleanup_removed_paths(removed_ids, removed_senders, "pruned down path");
+        self.cleanup_removed_paths(
+            removed_ids,
+            removed_senders,
+            if epoch_changed {
+                "peer boot epoch changed"
+            } else {
+                "pruned down path"
+            },
+        );
         info!(%peer_id, path_id, ?identity, "attached TCP/TLS path to PeerSession");
 
         self.spawn_tcp_path_loops(
             path_id,
             generation,
+            attached_epoch,
             sender,
             receiver,
             rx,
@@ -921,13 +998,14 @@ impl PeerSession {
         ip_pkt: &[u8],
         parsed: &ParsedIp,
     ) -> Result<u64, TransportError> {
-        self.send_scheduled(|st| Self::prepare_ip(st, ip_pkt, parsed))
+        self.send_scheduled(|st| Self::prepare_ip(st, ip_pkt, parsed, Instant::now()))
     }
 
     fn prepare_ip<'a>(
         st: &mut TxState,
         ip_pkt: &'a [u8],
         parsed: &ParsedIp,
+        now: Instant,
     ) -> Result<Prepared<'a>, TransportError> {
         if ip_pkt.len() > usize::from(st.inner_mtu) {
             return Err(mesh_protocol::ProtocolError::FrameTooLarge {
@@ -937,7 +1015,7 @@ impl PeerSession {
             .into());
         }
 
-        let hdr = Self::next_ip_header(st, parsed);
+        let hdr = Self::next_ip_header(st, parsed, now);
         Ok(Prepared::Ip(
             hdr,
             ip_pkt,
@@ -945,7 +1023,7 @@ impl PeerSession {
         ))
     }
 
-    fn next_ip_header(st: &mut TxState, parsed: &ParsedIp) -> DataHeader {
+    fn next_ip_header(st: &mut TxState, parsed: &ParsedIp, now: Instant) -> DataHeader {
         let (flow_id, flow_seq, flags) = if parsed.is_fragment || parsed.flow_key.is_none() {
             let seq = st.fragment_flow_seq;
             st.fragment_flow_seq += 1;
@@ -957,16 +1035,29 @@ impl PeerSession {
             (0u32, seq, f)
         } else {
             let fk = parsed.flow_key.unwrap();
+            if !st.flow_ids.contains_key(&fk) && st.flow_ids.len() >= MAX_TX_FLOW_IDS {
+                st.flow_ids
+                    .retain(|_, (_, _, at)| now.saturating_duration_since(*at) < TX_FLOW_IDLE_TTL);
+                if st.flow_ids.len() >= MAX_TX_FLOW_IDS {
+                    let mut entries: Vec<(FlowKey, Instant)> =
+                        st.flow_ids.iter().map(|(&k, &(_, _, at))| (k, at)).collect();
+                    entries.sort_unstable_by_key(|&(_, at)| at);
+                    for (k, _) in entries.into_iter().take(st.flow_ids.len() / 2) {
+                        st.flow_ids.remove(&k);
+                    }
+                }
+            }
             let next_fid = st.next_flow_id;
             let (fid, fseq, inserted) = {
                 let mut inserted = false;
                 let entry = st.flow_ids.entry(fk).or_insert_with(|| {
                     inserted = true;
-                    (next_fid, 0)
+                    (next_fid, 0, now)
                 });
                 let fid = entry.0;
                 let fseq = entry.1;
                 entry.1 += 1;
+                entry.2 = now;
                 (fid, fseq, inserted)
             };
             if inserted {
@@ -1051,7 +1142,7 @@ impl PeerSession {
     ) -> Result<u64, TransportError> {
         self.note_data_activity();
         let now = Instant::now();
-        let (id, copy) = {
+        let (path_id, lane, sender, frame, copy) = {
             let mut st = self.tx.lock().unwrap();
             let mut prepared = prepare(&mut st)?;
             let decision = Self::schedule(&mut st, &mut prepared, now, 1)
@@ -1060,15 +1151,16 @@ impl PeerSession {
             let sender = sender.clone();
             let (frame, duplicate) = Self::datagram(&mut st, prepared, decision.path_idx, now);
             let copy = duplicate.map(|backup| (backup, frame.clone()));
-            sender.send_data(frame).inspect_err(|err| {
-                Self::record_failure(&mut st, decision.path_id, lane, err, now);
-            })?;
-            (decision.path_id, copy)
+            (decision.path_id, lane, sender, frame, copy)
         };
+        if let Err(err) = sender.send_data(frame) {
+            Self::record_failure(&mut self.tx.lock().unwrap(), path_id, lane, &err, now);
+            return Err(err);
+        }
         if let Some((backup, copy)) = copy {
             let _ = backup.send_data(copy);
         }
-        Ok(id)
+        Ok(path_id)
     }
 
     fn record_failure(st: &mut TxState, id: u64, lane: usize, err: &TransportError, now: Instant) {
@@ -1378,6 +1470,12 @@ impl PeerSession {
         });
     }
 
+    /// Irreversibly revoke this session so no concurrent/stale handshake can attach paths after removal.
+    pub async fn revoke(&self, reason: &str) {
+        self.revoked.store(true, Ordering::Release);
+        self.close_all_paths(reason).await;
+    }
+
     pub async fn close_all_paths(&self, reason: &str) {
         let mut st = self.tx.lock().unwrap();
         self.paths_closed.send_replace(());
@@ -1511,11 +1609,11 @@ impl PeerSession {
         }
     }
 
-    fn validate_peer_hello(
+    fn parse_peer_hello(
         &self,
         msg: ControlMessage,
         tls_peer_id: NodeId,
-    ) -> Result<(), TransportError> {
+    ) -> Result<PeerHello, TransportError> {
         let ControlMessage::PeerHello(hello) = msg else {
             return Err(TransportError::Tls(
                 "expected PeerHello as first control message".into(),
@@ -1532,29 +1630,43 @@ impl PeerSession {
                 actual: hello.node_id.to_hex(),
             });
         }
-        let mut st = self.tx.lock().unwrap();
+        Ok(hello)
+    }
+
+    fn apply_peer_hello_locked(
+        &self,
+        st: &mut TxState,
+        hello: &PeerHello,
+        tls_peer_id: NodeId,
+        removed_ids: &mut Vec<u64>,
+        removed_senders: &mut Vec<PathSender>,
+    ) -> bool {
         self.peer_capabilities
             .store(hello.capabilities, Ordering::Relaxed);
         match st.peer_boot_epoch {
             None => {
                 st.peer_boot_epoch = Some(hello.boot_epoch);
+                self.peer_epoch.send_replace(Some(hello.boot_epoch));
+                false
             }
             Some(existing) if existing != hello.boot_epoch => {
                 info!(%tls_peer_id, old_epoch = existing, new_epoch = hello.boot_epoch, "peer boot epoch changed, resetting session state");
                 st.peer_boot_epoch = Some(hello.boot_epoch);
                 st.tails = Default::default();
+                st.flow_ids.clear();
                 for seq in &self.recent_packets {
                     seq.store(0, Ordering::Relaxed);
                 }
-                st.path_stats.clear();
-                st.path_senders.clear();
+                removed_ids.extend(st.path_stats.drain(..).map(|p| p.path_id));
+                removed_senders.extend(st.path_senders.drain(..).map(|io| io.sender));
                 *self.rx.lock().unwrap() = ReorderBuffer::default();
+                true
             }
-            Some(_) => {}
+            Some(_) => false,
         }
-        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_quic_path_loops(
         self: &Arc<Self>,
         path_id: u64,
@@ -1562,15 +1674,32 @@ impl PeerSession {
         rx: Arc<PathRxCounters>,
         handshake_idle: bool,
         generation: watch::Receiver<()>,
+        my_epoch: Option<u64>,
         initial_activity_seq: u64,
     ) {
         let mut state = RxLoop::new(self.handlers.subscribe());
         let sess = self.clone();
         let c_data = conn.clone();
+        let mut data_gen = generation.clone();
+        let mut data_epoch = self.peer_epoch.subscribe();
         tokio::spawn(async move {
             let mut frames = Vec::with_capacity(64);
             loop {
-                match c_data.recv_data().await {
+                if *data_epoch.borrow_and_update() != my_epoch {
+                    break;
+                }
+                let recv = tokio::select! {
+                    biased;
+                    _ = data_gen.changed() => break,
+                    res = data_epoch.changed() => {
+                        if res.is_err() || *data_epoch.borrow_and_update() != my_epoch {
+                            break;
+                        }
+                        continue;
+                    }
+                    r = c_data.recv_data() => r,
+                };
+                match recv {
                     Ok(dgram) => {
                         if dgram.is_empty() {
                             sess.record_inbound(path_id, Instant::now(), None);
@@ -1604,9 +1733,25 @@ impl PeerSession {
 
         let sess_c = self.clone();
         let c_ctrl = conn.clone();
+        let mut ctrl_gen = generation.clone();
+        let mut ctrl_epoch = self.peer_epoch.subscribe();
         tokio::spawn(async move {
             loop {
-                match c_ctrl.recv_control().await {
+                if *ctrl_epoch.borrow_and_update() != my_epoch {
+                    break;
+                }
+                let recv = tokio::select! {
+                    biased;
+                    _ = ctrl_gen.changed() => break,
+                    res = ctrl_epoch.changed() => {
+                        if res.is_err() || *ctrl_epoch.borrow_and_update() != my_epoch {
+                            break;
+                        }
+                        continue;
+                    }
+                    r = c_ctrl.recv_control() => r,
+                };
+                match recv {
                     Ok(msg) => {
                         sess_c.handle_control_msg(path_id, msg).await;
                     }
@@ -1627,6 +1772,7 @@ impl PeerSession {
         self: &Arc<Self>,
         path_id: u64,
         generation: watch::Receiver<()>,
+        my_epoch: Option<u64>,
         sender: mesh_transport::TcpPeerSender,
         receiver: mesh_transport::TcpPeerReceiver,
         rx: Arc<PathRxCounters>,
@@ -1636,25 +1782,38 @@ impl PeerSession {
         initial_activity_seq: u64,
     ) {
         let probe_generation = generation.clone();
+        let mut epoch_rx = self.peer_epoch.subscribe();
         let sess = self.clone();
         tokio::spawn(async move {
             let mesh_transport::TcpPeerReceiver {
                 ctrl_rx, data_rx, ..
             } = receiver;
-            sess.drive_tcp_path_loop(
-                path_id,
-                generation,
-                move |msg| {
-                    let sender = sender.clone();
-                    async move { sender.send_control(&msg).await }
-                },
-                ctrl_rx,
-                data_rx,
-                rx,
-                tcp_gso,
-                mtu_rx,
-            )
-            .await;
+            tokio::select! {
+                biased;
+                _ = async {
+                    loop {
+                        if *epoch_rx.borrow_and_update() != my_epoch {
+                            break;
+                        }
+                        if epoch_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => {}
+                _ = sess.drive_tcp_path_loop(
+                    path_id,
+                    generation,
+                    move |msg| {
+                        let sender = sender.clone();
+                        async move { sender.send_control(&msg).await }
+                    },
+                    ctrl_rx,
+                    data_rx,
+                    rx,
+                    tcp_gso,
+                    mtu_rx,
+                ) => {}
+            }
         });
 
         self.spawn_probe_and_report_loop(
@@ -2831,4 +2990,38 @@ async fn entering_idle_with_unacked_probe_arms_verify_deadline() {
         remaining <= Duration::from_millis(1200),
         "must preserve earliest probe deadline (~1s), got {remaining:?}"
     );
+}
+
+#[tokio::test]
+async fn revoked_session_stays_revoked_and_clears_paths() {
+    let (in_tx, _in_rx) = mpsc::channel(8);
+    let peer = PeerSession::new(
+        NodeId([1u8; 32]),
+        1,
+        NodeId([2u8; 32]),
+        [3u8; 16],
+        RootKeyFingerprint([4u8; 32]),
+        1280,
+        default_scheduler_config(),
+        in_tx,
+    );
+    let now = Instant::now();
+    let mut p = PathStats::new(
+        1,
+        PathIdentity {
+            transport: TransportKind::Quic,
+            family: crate::path::AddressFamily::V4,
+            local_addr: None,
+            remote_addr: "1.1.1.1:443".parse().unwrap(),
+        },
+        1280,
+        now,
+    );
+    p.state = PathState::Healthy;
+    peer.tx.lock().unwrap().path_stats.push(p);
+    assert!(!peer.revoked.load(Ordering::Acquire));
+
+    peer.revoke("member revoked").await;
+    assert!(peer.revoked.load(Ordering::Acquire));
+    assert!(peer.tx.lock().unwrap().path_stats.is_empty());
 }

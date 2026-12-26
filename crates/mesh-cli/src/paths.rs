@@ -68,24 +68,15 @@ pub fn default_data_dir() -> PathBuf {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn is_unix_root() -> bool {
-    if let Ok(uid) = std::env::var("EUID")
-        && uid == "0"
-    {
-        return true;
-    }
-    if let Ok(user) = std::env::var("USER")
-        && user == "root"
-    {
-        return true;
-    }
-    // Check /proc/self/status Uid line on Linux
+    // Check Effective UID (2nd column of `Uid: real effective saved fs` in /proc/self/status)
+    // rather than trusting spoofable environment variables like EUID/USER.
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("Uid:") {
-                if rest.split_whitespace().next() == Some("0") {
-                    return true;
-                }
-                break;
+                let mut cols = rest.split_whitespace();
+                let real = cols.next();
+                let effective = cols.next().or(real);
+                return effective == Some("0");
             }
         }
     }
@@ -117,11 +108,26 @@ pub fn ensure_identity(path: &Path) -> Result<DeviceIdentity> {
     }
     let id = DeviceIdentity::generate();
     let pem = id.to_pkcs8_pem()?;
-    std::fs::write(path, pem.as_bytes())?;
+    use std::io::Write;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(pem.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(pem.as_bytes())?;
+        f.sync_all()?;
     }
     Ok(id)
 }

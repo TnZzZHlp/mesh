@@ -40,8 +40,12 @@ pub async fn join(node: &NodeRuntimeHandle) -> Result<()> {
         }
     })
     .await;
-    sock.write_all(b"R")?;
-    let tun = mesh_transport::rights::recv(&sock)?;
+    let (sock, tun) = tokio::task::spawn_blocking(move || -> Result<(UnixStream, std::os::fd::OwnedFd)> {
+        sock.write_all(b"R")?;
+        let tun = mesh_transport::rights::recv(&sock)?;
+        Ok((sock, tun))
+    })
+    .await??;
     let state: mesh_node::HandoverState = serde_json::from_slice(&fs::read(
         std::env::var_os("MESH_HANDOVER_STATE").context("missing state")?,
     )?)?;
@@ -50,8 +54,15 @@ pub async fn join(node: &NodeRuntimeHandle) -> Result<()> {
         mesh_tun::MeshTun::from_inherited_fd(tun.into_raw_fd(), node.tun_config(), state.offload)?;
     state.adopt_routes(&device)?;
     node.replace_tun(device).await?;
-    sock.write_all(b"A")?;
-    sock.read_exact(&mut [0])?;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut sock = sock;
+        sock.write_all(b"A")?;
+        let mut commit = [0u8; 1];
+        sock.read_exact(&mut commit)?;
+        anyhow::ensure!(commit == *b"C", "invalid handover commit byte");
+        Ok(())
+    })
+    .await??;
     Ok(())
 }
 #[cfg(target_os = "linux")]
@@ -81,11 +92,22 @@ async fn warm(
         node.detach_tun().await?;
         state.peer_tx_seqs = node.export_handover_state().await.peer_tx_seqs;
         health::save(path, &state)?;
-        mesh_transport::rights::send(&socket, tun.handover_fd())?;
-        socket.read_exact(&mut [0])?;
+        let tun_fd = tun.handover_fd();
+        let mut socket = tokio::task::spawn_blocking(move || -> Result<UnixStream> {
+            mesh_transport::rights::send(&socket, tun_fd)?;
+            let mut ack = [0u8; 1];
+            socket.read_exact(&mut ack)?;
+            anyhow::ensure!(ack == *b"A", "invalid handover ack byte");
+            Ok(socket)
+        })
+        .await??;
         health::launch_rescue(path.parent().context("upgrade directory")?, exe, child.id())?;
         notify(&format!("MAINPID={}\nREADY=1", child.id()))?;
-        socket.write_all(b"C")?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            socket.write_all(b"C")?;
+            Ok(())
+        })
+        .await??;
         tun.detach_for_handover();
         node.go_away().await;
         std::process::exit(0)
