@@ -20,9 +20,16 @@ fun appRules(mode: SplitTunnelMode, packages: Set<String>, self: String): AppRul
 
 data class Route(val address: String, val prefix: Int)
 
-fun routes(overlays: List<String>, subnets: List<String>, dns: String?, exitNode: Boolean = false): Set<Route> = buildSet {
+fun routes(
+    overlays: List<String>,
+    subnets: List<String>,
+    dns: String?,
+    exitNode: Boolean = false,
+    hasIpv6: Boolean = false
+): Set<Route> = buildSet {
     if (exitNode) {
         add(Route("0.0.0.0", 0))
+        if (hasIpv6) add(Route("::", 0))
     } else {
         for (cidr in subnets + overlays) {
             val trimmed = cidr.trim()
@@ -53,7 +60,8 @@ fun buildRoutePlan(
     dns: String?,
     exitActive: Boolean,
     bypass: BypassInputs = BypassInputs(),
-    supportsExcludeRoute: Boolean = android.os.Build.VERSION.SDK_INT >= 33
+    supportsExcludeRoute: Boolean = android.os.Build.VERSION.SDK_INT >= 33,
+    hasIpv6: Boolean = false
 ): VpnRoutePlan {
     if (!exitActive) {
         val plan = VpnRoutePlan(routes(overlays, subnets, dns), emptySet())
@@ -63,11 +71,12 @@ fun buildRoutePlan(
     val plan = uniffi.mesh_android_ffi.computeAndroidExitRoutes(
         overlays,
         subnets,
-        dnsServers("", false, true),
+        dnsServers("", false, true, hasIpv6),
         bypass.bypassPrivate,
         bypass.pinnedManualCidrs,
         bypass.optionalSourceCidrs,
-        supportsExcludeRoute
+        supportsExcludeRoute,
+        hasIpv6
     )
     fun parse(values: List<String>) = values.mapTo(linkedSetOf()) {
         Route(it.substringBefore('/'), it.substringAfter('/').toInt())
@@ -85,8 +94,14 @@ fun buildRoutePlan(
 fun needsTunRebuild(old: VpnRoutePlan, next: VpnRoutePlan) =
     old.addRoutes != next.addRoutes || old.excludeRoutes != next.excludeRoutes
 
-fun dnsServers(dnsIp: String, dnsEnabled: Boolean, exitNode: Boolean): List<String> = when {
+fun dnsServers(
+    dnsIp: String,
+    dnsEnabled: Boolean,
+    exitNode: Boolean,
+    hasIpv6: Boolean = false
+): List<String> = when {
     dnsEnabled -> listOf(dnsIp)
+    exitNode && hasIpv6 -> listOf("1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "2001:4860:4860::8888")
     exitNode -> listOf("1.1.1.1", "8.8.8.8")
     else -> emptyList()
 }

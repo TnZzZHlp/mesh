@@ -20,7 +20,9 @@ pub use tcp::{
     TcpPeerConn, TcpPeerListener, TcpPeerReceiver, TcpPeerSender, accept_tls_stream,
     connect_tcp_peer, connect_tcp_peer_from, connect_tls_stream, normalize_socket_addr,
 };
-pub use underlay::{protect_underlay_socket, set_windows_underlay_if_index};
+pub use underlay::{
+    protect_underlay_socket, set_windows_underlay_if_index, set_windows_underlay_if_indices,
+};
 
 #[cfg(test)]
 mod tests {

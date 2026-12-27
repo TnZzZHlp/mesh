@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use mesh_tun::{MeshTun, TunConfig};
 use std::{
     collections::BTreeSet,
@@ -60,8 +60,8 @@ pub trait RouteReconciler: Send + Sync {
     fn reconcile_exit(
         &self,
         _tun: Option<&MeshTun>,
-        _active: bool,
-        _nets: &[Ipv4Net],
+        _v4: Option<&[Ipv4Net]>,
+        _v6: Option<&[Ipv6Net]>,
     ) -> Result<()> {
         Ok(())
     }
@@ -73,15 +73,20 @@ pub trait RouteReconciler: Send + Sync {
 }
 pub struct SystemRoutes;
 impl RouteReconciler for SystemRoutes {
-    fn reconcile_exit(&self, tun: Option<&MeshTun>, active: bool, nets: &[Ipv4Net]) -> Result<()> {
+    fn reconcile_exit(
+        &self,
+        tun: Option<&MeshTun>,
+        v4: Option<&[Ipv4Net]>,
+        v6: Option<&[Ipv6Net]>,
+    ) -> Result<()> {
         if let Some(t) = tun {
-            t.reconcile_exit_routes_with_underlay(active, nets, |idx| {
-                mesh_transport::set_windows_underlay_if_index(idx).map_err(|e| {
-                    mesh_tun::TunError::RouteCommand(format!("set Windows IP_UNICAST_IF: {e}"))
+            t.reconcile_exit_routes_dual_with_underlay(v4, v6, |v4_if, v6_if| {
+                mesh_transport::set_windows_underlay_if_indices(v4_if, v6_if).map_err(|e| {
+                    mesh_tun::TunError::RouteCommand(format!("set Windows IP/IPV6_UNICAST_IF: {e}"))
                 })
             })?
-        } else if !active {
-            let _ = mesh_transport::set_windows_underlay_if_index(None);
+        } else if v4.is_none() && v6.is_none() {
+            let _ = mesh_transport::set_windows_underlay_if_indices(None, None);
         }
         Ok(())
     }

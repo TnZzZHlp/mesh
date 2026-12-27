@@ -34,6 +34,7 @@ data class BypassRuleSource(
     val autoUpdateHours: Int = 24,
     val lastUpdatedEpochSec: Long = 0,
     val entryCount: Int = 0,
+    val ipv6Count: Int = 0,
     val skippedV6Count: Int = 0,
     val lastError: String? = null
 )

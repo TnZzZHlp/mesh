@@ -13,7 +13,15 @@ use std::{
 
 #[test]
 fn bypass_plans() {
-    assert!(normalize_bypass_cidrs(vec!["::1".into()]).is_err());
+    assert_eq!(
+        normalize_bypass_cidrs(vec!["::1".into(), "2400:da00::/32".into()]).unwrap(),
+        vec!["::1/128", "2400:da00::/32"]
+    );
+    let parsed = parse_bypass_list_text("1.2.3.4\n2400:da00::/32\ninvalid".into());
+    assert_eq!(parsed.ipv4_count, 1);
+    assert_eq!(parsed.ipv6_count, 1);
+    assert_eq!(parsed.ipv6_skipped, 0);
+    assert_eq!(parsed.invalid_count, 1);
     let plan = |modern, pinned, optional| {
         compute_android_exit_routes(
             vec!["10.203.0.0/24".into(), "10.204.0.0/24".into()],
@@ -23,6 +31,7 @@ fn bypass_plans() {
             pinned,
             optional,
             modern,
+            false,
         )
     };
     for modern in [true, false] {
@@ -56,6 +65,7 @@ fn bypass_plans() {
         false,
         vec!["126.0.0.0/8".into()],
         vec![],
+        false,
         false,
     )
     .unwrap();
@@ -96,6 +106,7 @@ fn loopback_local_dp_constraint_preserves_other_compaction() {
         vec![],
         optional,
         true,
+        false,
     )
     .unwrap();
     assert_eq!(p.dropped_bypass_count, 0);
@@ -149,6 +160,7 @@ fn budget_trim_keeps_pinned_and_matches_rust_routing_table() {
             vec![manual.clone()],
             optional.clone(),
             modern,
+            false,
         )
         .unwrap();
         assert!(p.add_routes.len() + p.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
@@ -217,6 +229,7 @@ fn pinned_over_budget_alone_succeeds_when_optional_fills_holes() {
         pinned.clone(),
         vec!["30.0.0.0/16".into()],
         true,
+        false,
     )
     .unwrap();
     assert_eq!(p.dropped_bypass_count, 0);
@@ -240,6 +253,7 @@ fn pinned_over_budget_alone_succeeds_when_optional_fills_holes() {
         pinned,
         optional_overflow,
         true,
+        false,
     )
     .unwrap();
     assert!(p2.add_routes.len() + p2.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
@@ -276,6 +290,7 @@ fn non_monotonic_same_prefix_bucket_finds_hole_filling_subset() {
         pinned,
         optional,
         true,
+        false,
     )
     .unwrap();
     assert!(p.add_routes.len() + p.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
@@ -307,6 +322,7 @@ fn non_monotonic_same_prefix_bucket_finds_hole_filling_subset() {
         vec!["30.0.0.0/32".into(), "30.0.0.2/31".into()],
         vec!["30.0.0.1/32".into(), "40.0.0.1/32".into()],
         true,
+        false,
     )
     .unwrap();
     assert!(p_inner.add_routes.len() + p_inner.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
@@ -337,6 +353,7 @@ fn non_monotonic_same_prefix_bucket_finds_hole_filling_subset() {
         vec!["30.0.0.0/32".into(), "30.0.0.2/31".into()],
         large_bucket_opt,
         true,
+        false,
     )
     .unwrap();
     assert!(p_large.add_routes.len() + p_large.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
@@ -361,6 +378,7 @@ fn protected_loopback_never_leaks_into_legacy_complement() {
         vec![],
         vec![],
         false,
+        false,
     )
     .unwrap();
     assert!(
@@ -377,8 +395,113 @@ fn ipv6_routes_filling_budget_are_rejected() {
         .map(|i| format!("fd00:{i:x}::/64"))
         .collect();
     assert!(
-        compute_android_exit_routes(v6s, vec![], vec![], false, vec![], vec![], true).is_err()
+        compute_android_exit_routes(v6s, vec![], vec![], false, vec![], vec![], true, false)
+            .is_err()
     );
+}
+
+fn android_lpm_routes_via_vpn_v6(plan: &AndroidVpnRoutePlan, ip: std::net::Ipv6Addr) -> bool {
+    let best_match = |routes: &[String]| -> Option<u8> {
+        routes
+            .iter()
+            .filter_map(|r| r.parse::<ipnet::Ipv6Net>().ok())
+            .filter(|net| net.contains(&ip))
+            .map(|net| net.prefix_len())
+            .max()
+    };
+    let best_add = best_match(&plan.add_routes);
+    let best_exc = best_match(&plan.exclude_routes);
+    match (best_add, best_exc) {
+        (Some(a), Some(e)) => a > e,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn dual_stack_ipv6_exit_plans_and_budget() {
+    let mut optional = Vec::new();
+    for i in 0..2000u32 {
+        optional.push(format!("20.{}.{}.0/24", i / 128, (i % 128) * 2));
+    }
+    for i in 0..300u32 {
+        optional.push(format!("2400:{:x}::/32", i * 2 + 1));
+    }
+    let exit_id = DeviceIdentity::generate().node_id();
+    for modern in [true, false] {
+        let p = compute_android_exit_routes(
+            vec![
+                "10.203.0.0/24".into(),
+                "fd85:22b4:953b:d1ec:c599:9300::/88".into(),
+            ],
+            vec!["fd12:3456::/48".into()],
+            vec![
+                "1.1.1.1".into(),
+                "8.8.8.8".into(),
+                "2606:4700:4700::1111".into(),
+                "2001:4860:4860::8888".into(),
+            ],
+            true,
+            vec!["2409:8000::/20".into(), "198.51.100.42/32".into()],
+            optional.clone(),
+            modern,
+            true,
+        )
+        .unwrap();
+        assert!(p.add_routes.len() + p.exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
+        if modern {
+            assert!(p.add_routes.contains(&"0.0.0.0/0".to_string()));
+            assert!(p.add_routes.contains(&"::/0".to_string()));
+        }
+        // Loopback ::1/128 must never be emitted as a non-/0 route
+        for r in p.add_routes.iter().chain(p.exclude_routes.iter()) {
+            if let Ok(v6) = r.parse::<ipnet::Ipv6Net>()
+                && v6.prefix_len() > 0
+            {
+                assert!(
+                    !v6.contains(&std::net::Ipv6Addr::LOCALHOST),
+                    "emitted loopback-covering IPv6 route {v6} (modern={modern})"
+                );
+            }
+        }
+        let parsed_eff = mesh_tun::parse_bypass_text(&p.effective_bypass_cidrs.join("\n"));
+        let eff_v6_set = mesh_tun::Ipv6RangeSet::new(&parsed_eff.ipv6_nets);
+        let rt = mesh_tun::RoutingTable::new(
+            std::iter::empty::<(std::net::IpAddr, mesh_protocol::NodeId)>(),
+            vec![("fd12:3456::/48".parse().unwrap(), exit_id)],
+        )
+        .with_overlay_cidrs(vec![
+            "10.203.0.0/24".parse().unwrap(),
+            "fd85:22b4:953b:d1ec:c599:9300::/88".parse().unwrap(),
+        ])
+        .with_exit_node(Some(exit_id))
+        .with_exit_bypass(&parsed_eff.ipv4_nets)
+        .with_exit_bypass_v6(&parsed_eff.ipv6_nets);
+
+        for ip_s in [
+            "2409:8000::1",                         // pinned manual v6 bypass
+            "fc00::1",                              // private ULA bypassed
+            "fd85:22b4:953b:d1ec:c599:9300::1",     // protected overlay
+            "fd12:3456::1",                         // protected subnet
+            "2606:4700:4700::1111",                 // protected DNS v6
+            "2607:f8b0:4005:80b::200e",             // public non-bypass v6
+        ] {
+            let ip: std::net::Ipv6Addr = ip_s.parse().unwrap();
+            assert_eq!(
+                android_lpm_routes_via_vpn_v6(&p, ip),
+                !eff_v6_set.contains(ip),
+                "cross-layer v6 mismatch for {ip} (modern={modern})"
+            );
+        }
+        assert_eq!(
+            rt.lookup_with_kind("2409:8000::1".parse::<std::net::Ipv6Addr>().unwrap()),
+            None
+        );
+        assert_eq!(
+            rt.lookup_with_kind("2607:f8b0:4005:80b::200e".parse::<std::net::Ipv6Addr>().unwrap()),
+            Some((exit_id, true))
+        );
+    }
 }
 struct Callback(mpsc::Sender<String>);
 impl AndroidPlatformCallback for Callback {

@@ -233,4 +233,88 @@ mod tests {
         assert!(!rt.is_source_authorized(&gw, v6_a));
         assert!(rt.is_source_authorized(&gw, "fd00:cafe::42".parse::<Ipv6Addr>().unwrap()));
     }
+
+    #[test]
+    fn routing_table_ipv6_exit_precedence_anti_spoof_and_family_gating() {
+        use std::net::{IpAddr, Ipv6Addr};
+        let a = DeviceIdentity::from_secret_bytes([31u8; 32]).node_id();
+        let gw = DeviceIdentity::from_secret_bytes([32u8; 32]).node_id();
+        let exit = DeviceIdentity::from_secret_bytes([33u8; 32]).node_id();
+
+        let v6_a: Ipv6Addr = "fd12:3456::1".parse().unwrap();
+        let v6_exit: Ipv6Addr = "fd12:3456::99".parse().unwrap();
+        let mut rt = RoutingTable::new(
+            [
+                (IpAddr::V4(Ipv4Addr::new(10, 203, 0, 1)), a),
+                (IpAddr::V6(v6_a), a),
+                (IpAddr::V6(v6_exit), exit),
+            ],
+            vec![("fd00:cafe::/48".parse().unwrap(), gw)],
+        )
+        .with_overlay_cidrs(vec![
+            "10.203.0.0/24".parse().unwrap(),
+            "fd12:3456::/64".parse().unwrap(),
+        ])
+        .with_exit_node(Some(exit))
+        .with_exit_bypass_v6(&["2400:da00::/32".parse().unwrap()]);
+
+        // Member VIP and approved IPv6 subnet beat exit node
+        assert_eq!(rt.lookup_with_kind(v6_a), Some((a, false)));
+        assert_eq!(
+            rt.lookup_with_kind("fd00:cafe::1".parse::<Ipv6Addr>().unwrap()),
+            Some((gw, false))
+        );
+        // Unassigned overlay IPv6 must never leak to exit node
+        assert_eq!(
+            rt.lookup_with_kind("fd12:3456::dead".parse::<Ipv6Addr>().unwrap()),
+            None
+        );
+        assert!(!rt.is_source_authorized(&exit, "fd12:3456::dead".parse::<Ipv6Addr>().unwrap()));
+
+        // Bypassed IPv6 prefix is dropped and unauthorized from exit
+        let bypassed: Ipv6Addr = "2400:da00::1".parse().unwrap();
+        assert_eq!(rt.lookup_with_kind(bypassed), None);
+        assert!(!rt.is_source_authorized(&exit, bypassed));
+
+        // Public IPv6 routes via exit node and authorizes return traffic
+        let pub_v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        assert_eq!(rt.lookup_with_kind(pub_v6), Some((exit, true)));
+        assert!(rt.is_source_authorized(&exit, pub_v6));
+        assert!(!rt.is_member_or_subnet_source_authorized(&exit, pub_v6));
+        // Exit cannot spoof member VIPs or another gateway's IPv6 subnet
+        assert!(!rt.is_source_authorized(&exit, v6_a));
+        assert!(!rt.is_source_authorized(&exit, "fd00:cafe::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!rt.is_source_authorized(&a, pub_v6));
+
+        // Non-routable IPv6 ranges must never route via exit or be authorized
+        for blocked in [
+            "::",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:1.2.3.4",
+            "100::1",
+            "2001:db8::1",
+        ] {
+            let ip: Ipv6Addr = blocked.parse().unwrap();
+            assert_eq!(rt.lookup_with_kind(ip), None, "expected {ip} dropped");
+            assert!(!rt.is_source_authorized(&exit, ip));
+        }
+
+        // Family gating: disabling IPv6 exit (e.g. IPv4-only local TUN or MTU < 1280) blocks IPv6 exit & anti-spoof
+        rt.set_exit_families(true, false);
+        assert_eq!(rt.lookup_with_kind(pub_v6), None);
+        assert!(!rt.is_source_authorized(&exit, pub_v6));
+        assert_eq!(
+            rt.lookup_with_kind(Ipv4Addr::new(1, 1, 1, 1)),
+            Some((exit, true))
+        );
+
+        // Family gating: IPv6-only local TUN disables IPv4 exit while keeping IPv6 exit active
+        rt.set_exit_families(false, true);
+        assert_eq!(rt.lookup_with_kind(Ipv4Addr::new(1, 1, 1, 1)), None);
+        assert!(!rt.is_source_authorized(&exit, Ipv4Addr::new(1, 1, 1, 1)));
+        assert_eq!(rt.lookup_with_kind(pub_v6), Some((exit, true)));
+        assert!(rt.is_source_authorized(&exit, pub_v6));
+    }
 }

@@ -4,7 +4,7 @@ use crate::{
     runtime, validate_paths,
 };
 use anyhow::{Context, Result, ensure};
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use mesh_node::{InjectedInterfaces, NodeConfig, NodePlatform, NodeRuntimeHandle, PowerMode};
 use mesh_protocol::{DeviceIdentity, NetworkId, NodeId};
 use mesh_tun::{MeshTun, TunConfig};
@@ -35,6 +35,7 @@ pub struct AndroidConfig {
 pub struct ParsedBypassList {
     pub cidrs: Vec<String>,
     pub ipv4_count: u32,
+    pub ipv6_count: u32,
     pub ipv6_skipped: u32,
     pub invalid_count: u32,
 }
@@ -46,23 +47,40 @@ pub struct AndroidVpnRoutePlan {
     pub effective_bypass_count: u32,
     pub dropped_bypass_count: u32,
 }
-fn strings(n: &[Ipv4Net]) -> Vec<String> {
+fn strings<T: ToString>(n: &[T]) -> Vec<String> {
     n.iter().map(ToString::to_string).collect()
 }
-fn strict(v: &[String]) -> Result<Vec<Ipv4Net>> {
+fn strict(v: &[String]) -> Result<Vec<IpNet>> {
     let r = mesh_tun::parse_bypass_text(&v.join("\n"));
     ensure!(
-        r.invalid_lines.is_empty() && r.ipv6_skipped == 0,
-        "请输入有效的 IPv4 地址或 CIDR"
+        r.invalid_lines.is_empty(),
+        "请输入有效的 IPv4 或 IPv6 地址/CIDR"
     );
-    Ok(r.ipv4_nets)
+    let mut out = Vec::with_capacity(r.ipv4_nets.len() + r.ipv6_nets.len());
+    out.extend(r.ipv4_nets.into_iter().map(IpNet::V4));
+    out.extend(r.ipv6_nets.into_iter().map(IpNet::V6));
+    Ok(out)
+}
+fn split_ip_nets(nets: Vec<IpNet>) -> (Vec<Ipv4Net>, Vec<Ipv6Net>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for n in nets {
+        match n {
+            IpNet::V4(a) => v4.push(a),
+            IpNet::V6(b) => v6.push(b),
+        }
+    }
+    (v4, v6)
 }
 #[uniffi::export]
 pub fn parse_bypass_list_text(text: String) -> ParsedBypassList {
     let r = mesh_tun::parse_bypass_text(&text);
+    let mut cidrs = strings(&r.ipv4_nets);
+    cidrs.extend(strings(&r.ipv6_nets));
     ParsedBypassList {
-        cidrs: strings(&r.ipv4_nets),
+        cidrs,
         ipv4_count: r.ipv4_nets.len() as _,
+        ipv6_count: r.ipv6_nets.len() as _,
         ipv6_skipped: r.ipv6_skipped as _,
         invalid_count: r.invalid_lines.len() as _,
     }
@@ -73,7 +91,11 @@ pub fn normalize_bypass_cidrs(values: Vec<String>) -> Result<Vec<String>, MeshEr
 }
 #[uniffi::export]
 pub fn private_bypass_cidrs() -> Vec<String> {
-    mesh_tun::PRIVATE_BYPASS_CIDRS.map(String::from).to_vec()
+    mesh_tun::PRIVATE_BYPASS_CIDRS
+        .into_iter()
+        .chain(mesh_tun::PRIVATE_BYPASS_CIDRS_V6)
+        .map(String::from)
+        .collect()
 }
 
 /// Android ConnectivityService dispatches LinkProperties via oneway Binder (508 KB cap).
@@ -229,7 +251,267 @@ fn compact_v4_exclusions(excludes: &[Ipv4Net], emit_routes: bool) -> (usize, Vec
     (add.len() + exc.len(), add, exc)
 }
 
+fn contains_loopback_v6(ip: u128, depth: u8) -> bool {
+    if depth == 0 {
+        true
+    } else if depth == 128 {
+        ip == 1u128
+    } else {
+        let shift = 128 - depth;
+        (ip >> shift) == (1u128 >> shift)
+    }
+}
+
+/// Minimum longest-prefix table for disjoint IPv6 exclusions under a fixed `::/0` VPN route,
+/// with local DP constraint that no excluded or restored prefix ever covers/emits `::1/128`.
+fn compact_v6_exclusions(
+    excludes: &[Ipv6Net],
+    emit_routes: bool,
+) -> (usize, Vec<Ipv6Net>, Vec<Ipv6Net>) {
+    let default_v6 = Ipv6Net::default();
+    if excludes.is_empty() {
+        return (
+            1,
+            if emit_routes {
+                vec![default_v6]
+            } else {
+                vec![]
+            },
+            vec![],
+        );
+    }
+    let mut nodes = Vec::with_capacity(excludes.len().saturating_mul(8) + 1);
+    nodes.push(CompactNode::default());
+    for net in excludes {
+        let prefix = net.prefix_len();
+        if prefix == 0 {
+            continue;
+        }
+        let ip = u128::from(net.network());
+        let mut cur = 0usize;
+        for bit in (128 - prefix..128).rev() {
+            let k = ((ip >> bit) & 1) as usize;
+            let next = nodes[cur].child[k] as usize;
+            if next == 0 {
+                let id = nodes.len() as u32;
+                nodes.push(CompactNode::default());
+                nodes[cur].child[k] = id;
+                cur = id as usize;
+            } else {
+                cur = next;
+            }
+        }
+        nodes[cur].excluded = true;
+    }
+
+    fn solve(nodes: &mut [CompactNode], idx: usize, ip: u128, depth: u8) {
+        let c0 = nodes[idx].child[0] as usize;
+        let c1 = nodes[idx].child[1] as usize;
+        if c0 != 0 {
+            solve(nodes, c0, ip, depth + 1);
+        }
+        if c1 != 0 {
+            solve(nodes, c1, ip | (1u128 << (127 - depth)), depth + 1);
+        }
+        if nodes[idx].excluded {
+            nodes[idx].cost = [1, 0];
+            return;
+        }
+        let mut cost = [0u32; 2];
+        for (side, child_idx) in [(0u128, c0), (1u128, c1)] {
+            if child_idx != 0 {
+                cost[0] = cost[0]
+                    .saturating_add(nodes[child_idx].cost[0])
+                    .min(COMPACT_INF);
+                cost[1] = cost[1]
+                    .saturating_add(nodes[child_idx].cost[1])
+                    .min(COMPACT_INF);
+            } else {
+                let child_ip = ip | (side << (127 - depth));
+                let child_depth = depth + 1;
+                let restore_cost = if contains_loopback_v6(child_ip, child_depth) {
+                    COMPACT_INF
+                } else {
+                    1
+                };
+                cost[1] = cost[1].saturating_add(restore_cost).min(COMPACT_INF);
+            }
+        }
+        let mut flip = [false; 2];
+        if depth > 0
+            && !contains_loopback_v6(ip, depth)
+            && cost[0] > 1u32.saturating_add(cost[1])
+        {
+            cost[0] = 1 + cost[1];
+            flip[0] = true;
+        }
+        if depth > 0 && cost[1] > 1u32.saturating_add(cost[0]) {
+            cost[1] = 1 + cost[0];
+            flip[1] = true;
+        }
+        nodes[idx].cost = cost;
+        nodes[idx].flip = flip;
+    }
+
+    solve(&mut nodes, 0, 0, 0);
+    let total = 1 + nodes[0].cost[0] as usize;
+    if !emit_routes {
+        return (total, vec![], vec![]);
+    }
+
+    let mut add = vec![default_v6];
+    let mut exc = Vec::new();
+    fn emit(
+        nodes: &[CompactNode],
+        idx: usize,
+        ip: u128,
+        depth: u8,
+        inherited: usize,
+        add: &mut Vec<Ipv6Net>,
+        exc: &mut Vec<Ipv6Net>,
+    ) {
+        let node = &nodes[idx];
+        let state = if node.excluded {
+            1
+        } else if depth > 0 && node.flip[inherited] {
+            1 - inherited
+        } else {
+            inherited
+        };
+        if state != inherited {
+            let net = Ipv6Net::new(ip.into(), depth).expect("valid v6 trie prefix");
+            if state == 0 {
+                add.push(net);
+            } else {
+                exc.push(net);
+            }
+        }
+        if node.excluded {
+            return;
+        }
+        for (side, child_idx) in [(0u128, node.child[0] as usize), (1u128, node.child[1] as usize)]
+        {
+            let child_ip = ip | (side << (127 - depth));
+            let child_depth = depth + 1;
+            if child_idx != 0 {
+                emit(nodes, child_idx, child_ip, child_depth, state, add, exc);
+            } else if state == 1 {
+                add.push(
+                    Ipv6Net::new(child_ip.into(), child_depth).expect("valid v6 restore prefix"),
+                );
+            }
+        }
+    }
+
+    emit(&nodes, 0, 0, 0, 0, &mut add, &mut exc);
+    (add.len() + exc.len(), add, exc)
+}
+
+fn fit_family_budget<N, FCost, FCombine, FKey>(
+    pinned: &[N],
+    mut optional: Vec<N>,
+    budget: usize,
+    route_cost: FCost,
+    combine: FCombine,
+    sort_key: FKey,
+    prefix_len: impl Fn(&N) -> u8,
+) -> Result<(Vec<N>, u32, usize), MeshError>
+where
+    N: Copy,
+    FCost: Fn(&[N]) -> usize,
+    FCombine: Fn(&[N]) -> Vec<N>,
+    FKey: Fn(&N) -> (u8, u128),
+{
+    let all_nets = combine(&optional);
+    let full_cost = route_cost(&all_nets);
+    if full_cost <= budget {
+        return Ok((all_nets, 0, full_cost));
+    }
+    optional.sort_unstable_by_key(sort_key);
+    let mut bucket_ends = Vec::with_capacity(130);
+    bucket_ends.push(0usize);
+    for i in 0..optional.len() {
+        if i + 1 == optional.len() || prefix_len(&optional[i]) != prefix_len(&optional[i + 1]) {
+            bucket_ends.push(i + 1);
+        }
+    }
+    let mut best_k: Option<usize> = None;
+    for w in bucket_ends.windows(2).rev() {
+        let (start, end) = (w[0], w[1]);
+        if end < optional.len() && route_cost(&combine(&optional[..end])) <= budget {
+            best_k = Some(end);
+            break;
+        }
+        let span = end - start;
+        if span <= 64 {
+            for k in (start + 1..end).rev() {
+                if route_cost(&combine(&optional[..k])) <= budget {
+                    best_k = Some(k);
+                    break;
+                }
+            }
+            if best_k.is_some() {
+                break;
+            }
+        } else if route_cost(&combine(&optional[..start])) <= budget {
+            let mut lo = start;
+            let mut hi = end - 1;
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if route_cost(&combine(&optional[..mid])) <= budget {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            best_k = Some(lo);
+            break;
+        }
+    }
+    if best_k.is_none() && route_cost(pinned) <= budget {
+        best_k = Some(0);
+    }
+    if best_k.is_none() {
+        'fallback: for w in bucket_ends.windows(2) {
+            let (start, end) = (w[0], w[1]);
+            if end - start <= 64 {
+                continue;
+            }
+            for k in start + 1..end {
+                if route_cost(&combine(&optional[..k])) <= budget {
+                    let mut lo = k;
+                    let mut hi = end - 1;
+                    while lo < hi {
+                        let mid = (lo + hi).div_ceil(2);
+                        if route_cost(&combine(&optional[..mid])) <= budget {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    best_k = Some(lo);
+                    break 'fallback;
+                }
+            }
+        }
+    }
+    let Some(chosen_k) = best_k else {
+        let pinned_cost = route_cost(pinned);
+        return Err(anyhow::anyhow!(
+            "必须保留的手动/私有直连规则产生 {} 条路由，超过 Android 安全上限 {}，请精简手动规则",
+            pinned_cost,
+            budget
+        )
+        .into());
+    };
+    let dropped = (optional.len() - chosen_k) as u32;
+    let chosen = combine(&optional[..chosen_k]);
+    let cost = route_cost(&chosen);
+    Ok((chosen, dropped, cost))
+}
+
 #[uniffi::export]
+#[allow(clippy::too_many_arguments)]
 pub fn compute_android_exit_routes(
     overlay_cidrs: Vec<String>,
     approved_subnets: Vec<String>,
@@ -238,196 +520,227 @@ pub fn compute_android_exit_routes(
     pinned_bypass_cidrs: Vec<String>,
     optional_bypass_cidrs: Vec<String>,
     supports_exclude_route: bool,
+    has_ipv6: bool,
 ) -> Result<AndroidVpnRoutePlan, MeshError> {
-    // Exit Node is IPv4-only: separate IPv4 vs IPv6 routes so IPv6 subnets/host routes
-    // pass straight through to add_routes without failing strict IPv4 complement math.
-    let mut protected_v4 = Vec::new();
+    let mut protected_v4_raw = Vec::new();
+    let mut protected_v6_raw = Vec::new();
     let mut passthrough_v6 = Vec::new();
     for cidr in approved_subnets.into_iter().chain(overlay_cidrs) {
         match cidr.trim().parse::<IpNet>() {
-            Ok(IpNet::V4(v4)) => protected_v4.push(v4.trunc().to_string()),
-            Ok(IpNet::V6(v6)) => passthrough_v6.push(v6.trunc().to_string()),
+            Ok(IpNet::V4(v4)) => protected_v4_raw.push(v4.trunc()),
+            Ok(IpNet::V6(v6)) => {
+                protected_v6_raw.push(v6.trunc());
+                passthrough_v6.push(v6.trunc().to_string());
+            }
             Err(_) if !cidr.trim().is_empty() => {
                 return Err(anyhow::anyhow!("无效的子网路由：{cidr}").into());
             }
             Err(_) => {}
         }
     }
-    passthrough_v6.sort();
-    passthrough_v6.dedup();
-    if passthrough_v6.len() >= MAX_ANDROID_VPN_ROUTES {
-        return Err(anyhow::anyhow!(
-            "IPv6 路由数量（{}）已超过 Android 系统安全上限（{}）",
-            passthrough_v6.len(),
-            MAX_ANDROID_VPN_ROUTES
-        )
-        .into());
-    }
-    let v4_budget = MAX_ANDROID_VPN_ROUTES - passthrough_v6.len();
+    let (dns_v4, dns_v6) = split_ip_nets(strict(&dns_ips)?);
+    protected_v4_raw.extend(dns_v4);
+    protected_v6_raw.extend(dns_v6);
 
-    protected_v4.extend(dns_ips);
-    let loopback: Ipv4Net = "127.0.0.0/8".parse().unwrap();
-    // Never allow loopback ranges into protected or complement routes (Android rejects 127.0.0.0/8).
-    let protected = mesh_tun::subtract_ipv4_nets(&strict(&protected_v4)?, &[loopback]);
+    let (pinned_raw_v4, pinned_raw_v6) = split_ip_nets(strict(&pinned_bypass_cidrs)?);
+    let (optional_raw_v4, optional_raw_v6) = split_ip_nets(strict(&optional_bypass_cidrs)?);
 
-    // Pinned rules (manual bypass + optional private CIDRs) must never be silently dropped.
-    let pinned = mesh_tun::subtract_ipv4_nets(
-        &mesh_tun::compute_effective_bypass(&strict(&pinned_bypass_cidrs)?, bypass_private, &protected),
-        &[loopback],
+    let loopback_v4: Ipv4Net = "127.0.0.0/8".parse().unwrap();
+    let protected_v4 = mesh_tun::subtract_ipv4_nets(&protected_v4_raw, &[loopback_v4]);
+    let pinned_v4 = mesh_tun::subtract_ipv4_nets(
+        &mesh_tun::compute_effective_bypass(&pinned_raw_v4, bypass_private, &protected_v4),
+        &[loopback_v4],
     );
-    // Optional rules (subscribed lists) are normalized and disjoint from protected/loopback,
-    // keeping their original broad prefixes intact (without shattering them against pinned)
-    // so hole-filling prefixes stay in their natural prefix bucket before fail-closed trimming.
-    let mut optional = mesh_tun::subtract_ipv4_nets(
-        &mesh_tun::compute_effective_bypass(&strict(&optional_bypass_cidrs)?, false, &protected),
-        &[loopback],
+    let mut optional_v4 = mesh_tun::subtract_ipv4_nets(
+        &mesh_tun::compute_effective_bypass(&optional_raw_v4, false, &protected_v4),
+        &[loopback_v4],
     );
-    // Drop optional entries already completely covered by pinned so dropped_count is accurate.
-    let pinned_set = mesh_tun::Ipv4RangeSet::new(&pinned);
-    optional.retain(|net| {
-        !(pinned_set.contains(net.network())
-            && pinned_set.contains(net.broadcast())
-            && mesh_tun::subtract_ipv4_nets(&[*net], &pinned).is_empty())
+    let pinned_v4_set = mesh_tun::Ipv4RangeSet::new(&pinned_v4);
+    optional_v4.retain(|net| {
+        !(pinned_v4_set.contains(net.network())
+            && pinned_v4_set.contains(net.broadcast())
+            && mesh_tun::subtract_ipv4_nets(&[*net], &pinned_v4).is_empty())
     });
 
-    let route_cost = |nets: &[Ipv4Net]| -> usize {
+    let route_cost_v4 = |nets: &[Ipv4Net]| -> usize {
         if supports_exclude_route {
             compact_v4_exclusions(nets, false).0
         } else {
             let mut without_loopback = nets.to_vec();
-            without_loopback.push(loopback);
-            mesh_tun::compute_exit_complement(&without_loopback, &protected).len()
+            without_loopback.push(loopback_v4);
+            mesh_tun::compute_exit_complement(&without_loopback, &protected_v4).len()
         }
     };
-
-    let combine = |opt_slice: &[Ipv4Net]| -> Vec<Ipv4Net> {
+    let combine_v4 = |opt_slice: &[Ipv4Net]| -> Vec<Ipv4Net> {
         if opt_slice.is_empty() {
-            return pinned.clone();
+            return pinned_v4.clone();
         }
-        let mut merged = Vec::with_capacity(pinned.len() + opt_slice.len());
-        merged.extend_from_slice(&pinned);
+        let mut merged = Vec::with_capacity(pinned_v4.len() + opt_slice.len());
+        merged.extend_from_slice(&pinned_v4);
         merged.extend_from_slice(opt_slice);
         mesh_tun::collapse_ipv4_nets(&merged)
     };
 
-    // Always evaluate the full set first: optional rules may fill holes in pinned rules
-    // and make the combined plan cheaper than pinned alone.
-    let all_nets = combine(&optional);
-    let (effective_nets, dropped_count) = if route_cost(&all_nets) <= v4_budget {
-        (all_nets, 0u32)
-    } else {
-        optional.sort_unstable_by_key(|n| (n.prefix_len(), u32::from(n.network())));
-        // Scan all prefix-length bucket boundaries from largest down to 0 (<= 33 checks).
-        // Checking from the top down ensures we find feasible hole-filling prefix buckets
-        // even when `pinned` alone exceeds `v4_budget`.
-        let mut bucket_ends = Vec::with_capacity(34);
-        bucket_ends.push(0usize);
-        for i in 0..optional.len() {
-            if i + 1 == optional.len() || optional[i].prefix_len() != optional[i + 1].prefix_len() {
-                bucket_ends.push(i + 1);
-            }
-        }
-        let mut best_k: Option<usize> = None;
-        for w in bucket_ends.windows(2).rev() {
-            let (start, end) = (w[0], w[1]);
-            // Check bucket upper boundary (full set was already checked above)
-            if end < optional.len() && route_cost(&combine(&optional[..end])) <= v4_budget {
-                best_k = Some(end);
-                break;
-            }
-            let span = end - start;
-            if span <= 64 {
-                // Exact top-down scan for small buckets even when both boundaries overflow,
-                // so non-monotonic hole-filling inside a single prefix bucket is never missed.
-                for k in (start + 1..end).rev() {
-                    if route_cost(&combine(&optional[..k])) <= v4_budget {
-                        best_k = Some(k);
-                        break;
-                    }
-                }
-                if best_k.is_some() {
-                    break;
-                }
-            } else if route_cost(&combine(&optional[..start])) <= v4_budget {
-                // Large overflowing bucket whose lower boundary is feasible: conservative
-                // binary refinement guarantees final route count <= v4_budget without O(N) rebuilds.
-                let mut lo = start;
-                let mut hi = end - 1;
-                while lo < hi {
-                    let mid = (lo + hi + 1) / 2;
-                    if route_cost(&combine(&optional[..mid])) <= v4_budget {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-                best_k = Some(lo);
-                break;
-            }
-        }
-        if best_k.is_none() && route_cost(&pinned) <= v4_budget {
-            best_k = Some(0);
-        }
-        // Last-resort fallback before failing: if `pinned` alone exceeded `v4_budget` and
-        // an unchecked large bucket (`span > 64`) had overflowing boundaries, scan inside it
-        // to find a hole-filling feasible prefix, then binary-refine upward.
-        if best_k.is_none() {
-            'fallback: for w in bucket_ends.windows(2) {
-                let (start, end) = (w[0], w[1]);
-                if end - start <= 64 {
-                    continue;
-                }
-                for k in start + 1..end {
-                    if route_cost(&combine(&optional[..k])) <= v4_budget {
-                        let mut lo = k;
-                        let mut hi = end - 1;
-                        while lo < hi {
-                            let mid = (lo + hi + 1) / 2;
-                            if route_cost(&combine(&optional[..mid])) <= v4_budget {
-                                lo = mid;
-                            } else {
-                                hi = mid - 1;
-                            }
-                        }
-                        best_k = Some(lo);
-                        break 'fallback;
-                    }
-                }
-            }
-        }
-        let Some(chosen_k) = best_k else {
-            let pinned_cost = route_cost(&pinned);
+    if !has_ipv6 {
+        passthrough_v6.sort();
+        passthrough_v6.dedup();
+        if passthrough_v6.len() >= MAX_ANDROID_VPN_ROUTES {
             return Err(anyhow::anyhow!(
-                "必须保留的手动/私有直连规则产生 {} 条路由，超过 Android 安全上限 {}，请精简手动规则",
-                pinned_cost,
-                v4_budget
+                "IPv6 路由数量（{}）已超过 Android 系统安全上限（{}）",
+                passthrough_v6.len(),
+                MAX_ANDROID_VPN_ROUTES
             )
             .into());
+        }
+        let v4_budget = MAX_ANDROID_VPN_ROUTES - passthrough_v6.len();
+        let (effective_v4, dropped_v4, _) = fit_family_budget(
+            &pinned_v4,
+            optional_v4,
+            v4_budget,
+            route_cost_v4,
+            combine_v4,
+            |n| (n.prefix_len(), u128::from(u32::from(n.network()))),
+            Ipv4Net::prefix_len,
+        )?;
+        let (mut add_routes, exclude_routes) = if supports_exclude_route {
+            let (_, add, exc) = compact_v4_exclusions(&effective_v4, true);
+            (strings(&add), strings(&exc))
+        } else {
+            let mut without_loopback = effective_v4.clone();
+            without_loopback.push(loopback_v4);
+            let add = mesh_tun::compute_exit_complement(&without_loopback, &protected_v4);
+            (strings(&add), vec![])
         };
-        let dropped = (optional.len() - chosen_k) as u32;
-        (combine(&optional[..chosen_k]), dropped)
+        add_routes.extend(passthrough_v6);
+        debug_assert!(add_routes.len() + exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
+
+        let effective_bypass_cidrs = strings(&effective_v4);
+        let effective_bypass_count = effective_bypass_cidrs.len() as u32;
+        return Ok(AndroidVpnRoutePlan {
+            add_routes,
+            exclude_routes,
+            effective_bypass_cidrs,
+            effective_bypass_count,
+            dropped_bypass_count: dropped_v4,
+        });
+    }
+
+    let loopback_v6: Ipv6Net = "::1/128".parse().unwrap();
+    let protected_v6 = mesh_tun::subtract_ipv6_nets(&protected_v6_raw, &[loopback_v6]);
+    let pinned_v6 = mesh_tun::subtract_ipv6_nets(
+        &mesh_tun::compute_effective_bypass_v6(&pinned_raw_v6, bypass_private, &protected_v6),
+        &[loopback_v6],
+    );
+    let mut optional_v6 = mesh_tun::subtract_ipv6_nets(
+        &mesh_tun::compute_effective_bypass_v6(&optional_raw_v6, false, &protected_v6),
+        &[loopback_v6],
+    );
+    let pinned_v6_set = mesh_tun::Ipv6RangeSet::new(&pinned_v6);
+    optional_v6.retain(|net| {
+        !(pinned_v6_set.contains(net.network())
+            && pinned_v6_set.contains(net.broadcast())
+            && mesh_tun::subtract_ipv6_nets(&[*net], &pinned_v6).is_empty())
+    });
+
+    let route_cost_v6 = |nets: &[Ipv6Net]| -> usize {
+        if supports_exclude_route {
+            compact_v6_exclusions(nets, false).0
+        } else {
+            let mut without_loopback = nets.to_vec();
+            without_loopback.push(loopback_v6);
+            mesh_tun::compute_exit_complement_v6(&without_loopback, &protected_v6).len()
+        }
+    };
+    let combine_v6 = |opt_slice: &[Ipv6Net]| -> Vec<Ipv6Net> {
+        if opt_slice.is_empty() {
+            return pinned_v6.clone();
+        }
+        let mut merged = Vec::with_capacity(pinned_v6.len() + opt_slice.len());
+        merged.extend_from_slice(&pinned_v6);
+        merged.extend_from_slice(opt_slice);
+        mesh_tun::collapse_ipv6_nets(&merged)
     };
 
-    let (mut add_routes, exclude_routes) = if supports_exclude_route {
-        let (_, add, exc) = compact_v4_exclusions(&effective_nets, true);
-        (strings(&add), strings(&exc))
+    let full_v4 = combine_v4(&optional_v4);
+    let full_v6 = combine_v6(&optional_v6);
+    let full_cost_v4 = route_cost_v4(&full_v4);
+    let full_cost_v6 = route_cost_v6(&full_v6);
+
+    let (effective_v4, dropped_v4, effective_v6, dropped_v6) =
+        if full_cost_v4 + full_cost_v6 <= MAX_ANDROID_VPN_ROUTES {
+            (full_v4, 0u32, full_v6, 0u32)
+        } else {
+            let pinned_cost_v4 = route_cost_v4(&pinned_v4);
+            let pinned_cost_v6 = route_cost_v6(&pinned_v6);
+            let target_v6_budget = if full_cost_v6 <= MAX_ANDROID_VPN_ROUTES / 3
+                && full_cost_v6 + pinned_cost_v4 <= MAX_ANDROID_VPN_ROUTES
+            {
+                full_cost_v6
+            } else {
+                let max_for_v6 = MAX_ANDROID_VPN_ROUTES.saturating_sub(pinned_cost_v4);
+                let fair_v6 = pinned_cost_v6
+                    .saturating_add(
+                        MAX_ANDROID_VPN_ROUTES
+                            .saturating_sub(pinned_cost_v4.saturating_add(pinned_cost_v6))
+                            / 2,
+                    );
+                fair_v6.min(max_for_v6).min(full_cost_v6)
+            };
+            let (eff_v6, drop_v6, used_v6) = fit_family_budget(
+                &pinned_v6,
+                optional_v6,
+                target_v6_budget,
+                route_cost_v6,
+                combine_v6,
+                |n| (n.prefix_len(), u128::from(n.network())),
+                Ipv6Net::prefix_len,
+            )?;
+            let v4_budget = MAX_ANDROID_VPN_ROUTES.saturating_sub(used_v6);
+            let (eff_v4, drop_v4, _) = fit_family_budget(
+                &pinned_v4,
+                optional_v4,
+                v4_budget,
+                route_cost_v4,
+                combine_v4,
+                |n| (n.prefix_len(), u128::from(u32::from(n.network()))),
+                Ipv4Net::prefix_len,
+            )?;
+            (eff_v4, drop_v4, eff_v6, drop_v6)
+        };
+
+    let (mut add_routes, mut exclude_routes) = if supports_exclude_route {
+        let (_, add4, exc4) = compact_v4_exclusions(&effective_v4, true);
+        let (_, add6, exc6) = compact_v6_exclusions(&effective_v6, true);
+        let mut add = strings(&add4);
+        add.extend(strings(&add6));
+        let mut exc = strings(&exc4);
+        exc.extend(strings(&exc6));
+        (add, exc)
     } else {
-        let mut without_loopback = effective_nets.clone();
-        without_loopback.push(loopback);
-        let add = mesh_tun::compute_exit_complement(&without_loopback, &protected);
-        (strings(&add), vec![])
+        let mut v4_wo_lo = effective_v4.clone();
+        v4_wo_lo.push(loopback_v4);
+        let mut v6_wo_lo = effective_v6.clone();
+        v6_wo_lo.push(loopback_v6);
+        let mut add = strings(&mesh_tun::compute_exit_complement(&v4_wo_lo, &protected_v4));
+        add.extend(strings(&mesh_tun::compute_exit_complement_v6(
+            &v6_wo_lo,
+            &protected_v6,
+        )));
+        (add, vec![])
     };
-    add_routes.extend(passthrough_v6);
+    add_routes.shrink_to_fit();
+    exclude_routes.shrink_to_fit();
     debug_assert!(add_routes.len() + exclude_routes.len() <= MAX_ANDROID_VPN_ROUTES);
 
-    let effective_bypass_cidrs = strings(&effective_nets);
+    let mut effective_bypass_cidrs = strings(&effective_v4);
+    effective_bypass_cidrs.extend(strings(&effective_v6));
     let effective_bypass_count = effective_bypass_cidrs.len() as u32;
     Ok(AndroidVpnRoutePlan {
         add_routes,
         exclude_routes,
         effective_bypass_cidrs,
         effective_bypass_count,
-        dropped_bypass_count: dropped_count,
+        dropped_bypass_count: dropped_v4 + dropped_v6,
     })
 }
 fn parse_exit_node(value: Option<&str>) -> Result<Option<NodeId>> {

@@ -45,7 +45,7 @@ pub struct NodeConfig {
     pub skip_conflict_check: bool,
     pub exit_node: Option<NodeId>,
     pub exit_bypass: crate::ExitBypassConfig,
-    pub exit_bypass_cidrs: Vec<Ipv4Net>,
+    pub exit_bypass_cidrs: Vec<IpNet>,
 }
 
 #[derive(Clone)]
@@ -391,8 +391,14 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
     let initial_routing_snap = effective_routing_snapshot(&initial_snapshot, inner_mtu);
     let initial_exit = resolve_exit_node(local_node_id, args.exit_node, &initial_routing_snap);
     let mut rules = crate::bypass_rules::Rules::load(&args.state_path, args.exit_bypass.clone())?;
-    rules.raw.extend_from_slice(&args.exit_bypass_cidrs);
+    for net in &args.exit_bypass_cidrs {
+        match net {
+            IpNet::V4(v4) => rules.raw_v4.push(*v4),
+            IpNet::V6(v6) => rules.raw_v6.push(*v6),
+        }
+    }
     let exit_policy = exit::ExitPolicy {
+        local_node_id,
         routes: platform.routes.clone(),
         rules: Arc::new(RwLock::new(rules)),
         cleanup_pending: Arc::new(AtomicBool::new(false)),

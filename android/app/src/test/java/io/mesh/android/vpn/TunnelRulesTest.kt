@@ -49,8 +49,16 @@ class TunnelRulesTest {
         val dns = "169.254.203.53"
         assertEquals(setOf(Route("0.0.0.0", 0)), routes(listOf(overlay), listOf("192.168.1.0/24"), dns, exitNode = true))
         assertEquals(setOf(Route("0.0.0.0", 0)), routes(listOf(overlay), emptyList(), null, exitNode = true))
+        assertEquals(
+            setOf(Route("0.0.0.0", 0), Route("::", 0)),
+            routes(listOf(overlay), emptyList(), null, exitNode = true, hasIpv6 = true)
+        )
         assertEquals(listOf("1.1.1.1", "8.8.8.8"), dnsServers(dns, dnsEnabled = false, exitNode = true))
-        assertEquals(listOf(dns), dnsServers(dns, dnsEnabled = true, exitNode = true))
+        assertEquals(
+            listOf("1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "2001:4860:4860::8888"),
+            dnsServers(dns, dnsEnabled = false, exitNode = true, hasIpv6 = true)
+        )
+        assertEquals(listOf(dns), dnsServers(dns, dnsEnabled = true, exitNode = true, hasIpv6 = true))
         assertEquals(emptyList<String>(), dnsServers(dns, dnsEnabled = false, exitNode = false))
     }
 

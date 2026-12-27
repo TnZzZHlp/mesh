@@ -29,7 +29,8 @@ internal fun VpnService.establishFd(
         builder.addAddress(config.virtualIp, config.prefixLen.toInt())
     }
     val exitActive = !profile.exitNodeId.isNullOrBlank()
-    dnsServers(config.dnsIp, profile.dnsEnabled, exitActive).forEach { builder.addDnsServer(it) }
+    val hasIpv6 = configuredIps.any { ':' in it } && config.mtu.toInt() >= 1280
+    dnsServers(config.dnsIp, profile.dnsEnabled, exitActive, hasIpv6).forEach { builder.addDnsServer(it) }
     android.util.Log.i(
         "MeshVpnService",
         "VPN routes: add=${plan.addRoutes.size}, exclude=${plan.excludeRoutes.size}, " +

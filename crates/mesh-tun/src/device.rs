@@ -169,10 +169,17 @@ fn framed<'a>(
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxExitPolicy {
+    v4: Option<Vec<Ipv4Net>>,
+    v6: Option<Vec<Ipv6Net>>,
+}
+
 pub struct MeshTun {
     detached: AtomicBool,
     #[cfg(target_os = "linux")]
-    exit_policy: Mutex<Option<Vec<Ipv4Net>>>,
+    exit_policy: Mutex<LinuxExitPolicy>,
     #[cfg(target_os = "windows")]
     exit_policy: Mutex<crate::windows_exit::WindowsExitState>,
     #[cfg(target_os = "windows")]
@@ -195,23 +202,32 @@ pub struct MeshTun {
 
 #[cfg(target_os = "linux")]
 impl MeshTun {
-    pub fn handover_routes(&self) -> (Vec<IpNet>, Option<Vec<Ipv4Net>>) {
+    pub fn handover_routes(&self) -> (Vec<IpNet>, Option<Vec<Ipv4Net>>, Option<Vec<Ipv6Net>>) {
+        let policy = self.exit_policy.lock().unwrap();
         (
             self.owned_routes
                 .as_ref()
                 .map(|r| r.lock().unwrap().owned_routes().iter().copied().collect())
                 .unwrap_or_default(),
-            self.exit_policy.lock().unwrap().clone(),
+            policy.v4.clone(),
+            policy.v6.clone(),
         )
     }
-    pub fn inherit_routes(&self, routes: &[IpNet], exit: Option<Vec<Ipv4Net>>) {
+    pub fn inherit_routes(
+        &self,
+        routes: &[IpNet],
+        exit_v4: Option<Vec<Ipv4Net>>,
+        exit_v6: Option<Vec<Ipv6Net>>,
+    ) {
         if let Some(tracker) = &self.owned_routes {
             let mut tracker = tracker.lock().unwrap();
             for net in routes {
                 tracker.mark_added(*net);
             }
         }
-        *self.exit_policy.lock().unwrap() = exit;
+        let mut policy = self.exit_policy.lock().unwrap();
+        policy.v4 = exit_v4;
+        policy.v6 = exit_v6;
     }
     pub fn detach_for_handover(&self) {
         self.detached.store(true, Ordering::Release)
@@ -258,7 +274,7 @@ impl MeshTun {
             mtu_lock: Mutex::new(()),
             skip_conflict_check: cfg.skip_conflict_check,
             owned_routes: Some(Mutex::new(OwnedRouteTracker::default())),
-            exit_policy: Mutex::new(None),
+            exit_policy: Mutex::new(LinuxExitPolicy::default()),
         })
     }
 }
@@ -370,7 +386,7 @@ impl MeshTun {
             skip_conflict_check: cfg.skip_conflict_check,
             owned_routes: Some(Mutex::new(OwnedRouteTracker::default())),
             #[cfg(target_os = "linux")]
-            exit_policy: Mutex::new(None),
+            exit_policy: Mutex::new(LinuxExitPolicy::default()),
             #[cfg(target_os = "windows")]
             exit_policy: Mutex::new(crate::windows_exit::WindowsExitState::default()),
             #[cfg(target_os = "windows")]
@@ -423,7 +439,7 @@ impl MeshTun {
             skip_conflict_check: true,
             owned_routes: None,
             #[cfg(target_os = "linux")]
-            exit_policy: Mutex::new(None),
+            exit_policy: Mutex::new(LinuxExitPolicy::default()),
         })
     }
 
@@ -991,7 +1007,11 @@ const RULES: [&str; 3] = [
     "pref 5202 from all lookup 5203",
 ];
 #[cfg(target_os = "linux")]
-fn exit_batch(iface: &str, previous: Option<&[Ipv4Net]>, nets: &[Ipv4Net]) -> String {
+fn exit_batch<N: Copy + Ord + std::fmt::Display>(
+    iface: &str,
+    previous: Option<&[N]>,
+    nets: &[N],
+) -> String {
     let mut script = String::new();
     if previous.is_none() {
         script.push_str(&format!(
@@ -1016,10 +1036,10 @@ fn exit_batch(iface: &str, previous: Option<&[Ipv4Net]>, nets: &[Ipv4Net]) -> St
     script
 }
 #[cfg(target_os = "linux")]
-fn run_batch(script: &str) -> io::Result<()> {
+fn run_batch(family_flag: &str, script: &str) -> io::Result<()> {
     use std::{io::Write, process::Stdio};
     let mut child = Command::new("ip")
-        .args(["-batch", "-"])
+        .args([family_flag, "-batch", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -1033,45 +1053,108 @@ fn run_batch(script: &str) -> io::Result<()> {
     write
 }
 #[cfg(target_os = "linux")]
-fn clear_policy() {
+fn clear_policy(family_flag: &str) {
     for rule in RULES.iter().rev() {
         let _ = std::process::Command::new("ip")
-            .args(["rule", "del"])
+            .args([family_flag, "rule", "del"])
             .args(rule.split_whitespace())
             .output();
     }
     let _ = std::process::Command::new("ip")
-        .args(["route", "flush", "table", "5203"])
+        .args([family_flag, "route", "flush", "table", "5203"])
         .output();
+}
+#[cfg(target_os = "linux")]
+fn reconcile_linux_family<N: Copy + Ord + std::fmt::Display>(
+    iface: &str,
+    family_flag: &str,
+    state: &mut Option<Vec<N>>,
+    desired: Option<&[N]>,
+) -> Result<(), TunError> {
+    let Some(nets) = desired else {
+        if state.take().is_some() {
+            clear_policy(family_flag);
+        }
+        return Ok(());
+    };
+    if state.as_deref() == Some(nets) {
+        return Ok(());
+    }
+    if iface.contains(char::is_whitespace) || iface.contains(['\\', '#']) {
+        return Err(TunError::RouteCommand("invalid interface".into()));
+    }
+    let script = exit_batch(iface, state.as_deref(), nets);
+    if state.is_none() {
+        clear_policy(family_flag);
+    }
+    if let Err(err) = run_batch(family_flag, &script) {
+        clear_policy(family_flag);
+        if let Some(old) = state.take() {
+            match run_batch(family_flag, &exit_batch(iface, None, &old)) {
+                Ok(()) => *state = Some(old),
+                Err(e) => {
+                    clear_policy(family_flag);
+                    warn!("failed to restore {family_flag} exit routes: {e}");
+                }
+            }
+        }
+        return Err(TunError::RouteCommand(format!(
+            "ip {family_flag} -batch (ip-full required): {err}"
+        )));
+    }
+    *state = Some(nets.to_vec());
+    Ok(())
 }
 impl MeshTun {
     pub fn cleanup_exit_routes(&self) {
         if self.detached.load(Ordering::Acquire) {
             return;
         }
-        let _ = self.reconcile_exit_routes(false, &[]);
+        let _ = self.reconcile_exit_routes_dual(None, None);
     }
     pub fn reconcile_exit_routes(&self, active: bool, nets: &[Ipv4Net]) -> Result<(), TunError> {
-        self.reconcile_exit_routes_with_underlay(active, nets, |_| Ok(()))
+        self.reconcile_exit_routes_dual(active.then_some(nets), None)
+    }
+    pub fn reconcile_exit_routes_dual(
+        &self,
+        v4: Option<&[Ipv4Net]>,
+        v6: Option<&[Ipv6Net]>,
+    ) -> Result<(), TunError> {
+        self.reconcile_exit_routes_dual_with_underlay(v4, v6, |_, _| Ok(()))
     }
     pub fn reconcile_exit_routes_with_underlay<F>(
         &self,
         active: bool,
         nets: &[Ipv4Net],
-        on_underlay: F,
+        mut on_underlay: F,
     ) -> Result<(), TunError>
     where
         F: FnMut(Option<u32>) -> Result<(), TunError>,
     {
+        self.reconcile_exit_routes_dual_with_underlay(
+            active.then_some(nets),
+            None,
+            |v4_if, _| on_underlay(v4_if),
+        )
+    }
+    pub fn reconcile_exit_routes_dual_with_underlay<F>(
+        &self,
+        v4: Option<&[Ipv4Net]>,
+        v6: Option<&[Ipv6Net]>,
+        on_underlay: F,
+    ) -> Result<(), TunError>
+    where
+        F: FnMut(Option<u32>, Option<u32>) -> Result<(), TunError>,
+    {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        let _ = (active, nets, on_underlay);
+        let _ = (v4, v6, on_underlay);
         #[cfg(target_os = "windows")]
         {
             if self.owned_routes.is_none() {
                 return Ok(());
             }
             let mut state = self.exit_policy.lock().unwrap();
-            state.reconcile(self.if_index, self.if_luid, active, nets, on_underlay)?;
+            state.reconcile_dual(self.if_index, self.if_luid, v4, v6, on_underlay)?;
         }
         #[cfg(target_os = "linux")]
         {
@@ -1080,38 +1163,9 @@ impl MeshTun {
                 return Ok(());
             }
             let mut state = self.exit_policy.lock().unwrap();
-            if !active {
-                if state.take().is_some() {
-                    clear_policy()
-                }
-                return Ok(());
-            }
-            if state.as_deref() == Some(nets) {
-                return Ok(());
-            }
-            if self.name.contains(char::is_whitespace) || self.name.contains(['\\', '#']) {
-                return Err(TunError::RouteCommand("invalid interface".into()));
-            }
-            let script = exit_batch(&self.name, state.as_deref(), nets);
-            if state.is_none() {
-                clear_policy();
-            }
-            if let Err(err) = run_batch(&script) {
-                clear_policy();
-                if let Some(old) = state.take() {
-                    match run_batch(&exit_batch(&self.name, None, &old)) {
-                        Ok(()) => *state = Some(old),
-                        Err(e) => {
-                            clear_policy();
-                            warn!("failed to restore exit routes: {e}");
-                        }
-                    }
-                }
-                return Err(TunError::RouteCommand(format!(
-                    "ip -batch (ip-full required): {err}"
-                )));
-            }
-            *state = Some(nets.to_vec());
+            let res_v4 = reconcile_linux_family(&self.name, "-4", &mut state.v4, v4);
+            let res_v6 = reconcile_linux_family(&self.name, "-6", &mut state.v6, v6);
+            res_v4.and(res_v6)?;
         }
         Ok(())
     }
@@ -1119,7 +1173,7 @@ impl MeshTun {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn policy_changes_keep_default_route() {
-    let old = ["1.1.8.0/24".parse().unwrap()];
+    let old: [Ipv4Net; 1] = ["1.1.8.0/24".parse().unwrap()];
     let script = exit_batch("mesh0", None, &old);
     assert!(script.starts_with(
         "route replace default dev mesh0 table 5203\nroute replace throw 1.1.8.0/24 table 5203\n"
@@ -1128,6 +1182,16 @@ fn policy_changes_keep_default_route() {
     assert_eq!(
         exit_batch("mesh0", Some(&old), &[]),
         "route del throw 1.1.8.0/24 table 5203\n"
+    );
+    let old_v6: [Ipv6Net; 1] = ["2400:da00::/32".parse().unwrap()];
+    let script_v6 = exit_batch("mesh0", None, &old_v6);
+    assert!(script_v6.starts_with(
+        "route replace default dev mesh0 table 5203\nroute replace throw 2400:da00::/32 table 5203\n"
+    ));
+    assert_eq!(script_v6.matches("rule add").count(), 3);
+    assert_eq!(
+        exit_batch("mesh0", Some(&old_v6), &[]),
+        "route del throw 2400:da00::/32 table 5203\n"
     );
 }
 impl Drop for MeshTun {

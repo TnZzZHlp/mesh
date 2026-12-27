@@ -264,7 +264,8 @@ class MeshVpnService : VpnService() {
         ): VpnRoutePlan {
             val exitActive = !p.exitNodeId.isNullOrBlank()
             val dns = cfg.dnsIp.takeIf { p.dnsEnabled }
-            return buildRoutePlan(cfg.overlayCidrs, targetSubnets, dns, exitActive, inputs)
+            val hasIpv6 = cfg.managedIps.any { ':' in it } && cfg.mtu.toInt() >= 1280
+            return buildRoutePlan(cfg.overlayCidrs, targetSubnets, dns, exitActive, inputs, hasIpv6 = hasIpv6)
         }
 
         private fun refreshRules() {

@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use mesh_tun::parse_bypass_text;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,7 +39,7 @@ async fn connect_protected_tcp(host: &str, port: u16) -> Result<tokio::net::TcpS
             std::net::SocketAddr::V6(_) => socket2::Domain::IPV6,
         };
         let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-        let _ = mesh_transport::protect_underlay_socket(&sock, None, addr.is_ipv4());
+        let _ = mesh_transport::protect_underlay_socket(&sock, None, addr.is_ipv4(), addr.is_ipv6());
         sock.set_nonblocking(true)?;
         let tcp_sock = tokio::net::TcpSocket::from_std_stream(sock.into());
         match tcp_sock.connect(addr).await {
@@ -78,13 +78,16 @@ pub struct BypassSourceStatus {
     pub enabled: bool,
     pub updated_at: u64,
     pub entry_count: usize,
+    pub ipv4_count: usize,
+    pub ipv6_count: usize,
     pub ipv6_skipped: usize,
     pub last_error: Option<String>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Rules {
     pub config: ExitBypassConfig,
-    pub raw: Vec<Ipv4Net>,
+    pub raw_v4: Vec<Ipv4Net>,
+    pub raw_v6: Vec<Ipv6Net>,
     pub sources: Vec<BypassSourceStatus>,
 }
 fn validate(url: &Url) -> Result<()> {
@@ -97,10 +100,7 @@ fn validate(url: &Url) -> Result<()> {
 impl ExitBypassConfig {
     pub fn validate(&self) -> Result<()> {
         let r = parse_bypass_text(&self.manual_cidrs.join("\n"));
-        ensure!(
-            r.invalid_lines.is_empty() && r.ipv6_skipped == 0,
-            "invalid IPv4 bypass list"
-        );
+        ensure!(r.invalid_lines.is_empty(), "invalid IP bypass list");
         for src in &self.rule_urls {
             validate(&Url::parse(&src.url)?)?
         }
@@ -115,7 +115,9 @@ fn cache(state: &Path, url: &str) -> PathBuf {
 impl Rules {
     pub fn load(state: &Path, config: ExitBypassConfig) -> Result<Self> {
         config.validate()?;
-        let mut raw = parse_bypass_text(&config.manual_cidrs.join("\n")).ipv4_nets;
+        let manual = parse_bypass_text(&config.manual_cidrs.join("\n"));
+        let mut raw_v4 = manual.ipv4_nets;
+        let mut raw_v6 = manual.ipv6_nets;
         let mut sources = vec![];
         for src in &config.rule_urls {
             let path = cache(state, &src.url);
@@ -126,7 +128,9 @@ impl Rules {
             };
             if let Ok(text) = fs::read_to_string(&path) {
                 let r = parse_bypass_text(&text);
-                status.entry_count = r.ipv4_nets.len();
+                status.ipv4_count = r.ipv4_nets.len();
+                status.ipv6_count = r.ipv6_nets.len();
+                status.entry_count = status.ipv4_count + status.ipv6_count;
                 status.ipv6_skipped = r.ipv6_skipped;
                 status.updated_at = path
                     .metadata()?
@@ -134,14 +138,16 @@ impl Rules {
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_secs();
                 if src.enabled {
-                    raw.extend(r.ipv4_nets)
+                    raw_v4.extend(r.ipv4_nets);
+                    raw_v6.extend(r.ipv6_nets);
                 }
             }
             sources.push(status)
         }
         Ok(Self {
             config,
-            raw,
+            raw_v4,
+            raw_v6,
             sources,
         })
     }
@@ -173,9 +179,10 @@ impl Rules {
 }
 async fn fetch(state: &Path, url: &str) -> Result<()> {
     let text = tokio::time::timeout(Duration::from_secs(15), download(url)).await??;
+    let parsed = parse_bypass_text(&text);
     ensure!(
-        !parse_bypass_text(&text).ipv4_nets.is_empty(),
-        "no IPv4 rules"
+        !parsed.ipv4_nets.is_empty() || !parsed.ipv6_nets.is_empty(),
+        "no valid IP rules"
     );
     let path = cache(state, url);
     fs::create_dir_all(path.parent().unwrap())?;

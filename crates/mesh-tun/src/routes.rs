@@ -124,7 +124,7 @@ pub fn validate_subnet_routes(
 }
 
 /// Dual-stack longest-prefix-match lookup table for overlay members (IPv4 + IPv6),
-/// approved single-owner subnet routes (IPv4 + IPv6), and an optional IPv4 default exit node.
+/// approved single-owner subnet routes (IPv4 + IPv6), and an optional dual-stack default exit node.
 #[derive(Debug, Clone, Default)]
 pub struct RoutingTable {
     members_by_ip: mesh_protocol::packet_map::PacketMap<IpAddr, NodeId>,
@@ -132,8 +132,12 @@ pub struct RoutingTable {
     subnet_routes_v4: Vec<(Ipv4Net, NodeId)>,
     subnet_routes_v6: Vec<(Ipv6Net, NodeId)>,
     exit_node: Option<NodeId>,
+    exit_v4_enabled: bool,
+    exit_v6_enabled: bool,
     exit_bypass: crate::Ipv4RangeSet,
+    exit_bypass_v6: crate::Ipv6RangeSet,
     bypass_count: usize,
+    bypass_count_v6: usize,
 }
 
 impl RoutingTable {
@@ -161,8 +165,12 @@ impl RoutingTable {
             subnet_routes_v4: v4,
             subnet_routes_v6: v6,
             exit_node: None,
+            exit_v4_enabled: false,
+            exit_v6_enabled: false,
             exit_bypass: Default::default(),
+            exit_bypass_v6: Default::default(),
             bypass_count: 0,
+            bypass_count_v6: 0,
         }
     }
 
@@ -181,22 +189,56 @@ impl RoutingTable {
         self
     }
 
+    pub fn with_exit_bypass_v6(mut self, n: &[Ipv6Net]) -> Self {
+        self.set_exit_bypass_v6(n);
+        self
+    }
+
     pub fn set_exit_bypass(&mut self, n: &[Ipv4Net]) {
         self.exit_bypass = crate::Ipv4RangeSet::new(n);
         self.bypass_count = n.len();
     }
 
+    pub fn set_exit_bypass_v6(&mut self, n: &[Ipv6Net]) {
+        self.exit_bypass_v6 = crate::Ipv6RangeSet::new(n);
+        self.bypass_count_v6 = n.len();
+    }
+
+    pub fn set_exit_families(&mut self, v4_enabled: bool, v6_enabled: bool) {
+        self.exit_v4_enabled = v4_enabled;
+        self.exit_v6_enabled = v6_enabled;
+    }
+
+    pub fn exit_v4_enabled(&self) -> bool {
+        self.exit_node.is_some() && self.exit_v4_enabled
+    }
+
+    pub fn exit_v6_enabled(&self) -> bool {
+        self.exit_node.is_some() && self.exit_v6_enabled
+    }
+
     pub fn exit_bypass_count(&self) -> usize {
+        self.bypass_count + self.bypass_count_v6
+    }
+
+    pub fn exit_bypass_count_v4(&self) -> usize {
         self.bypass_count
     }
 
+    pub fn exit_bypass_count_v6(&self) -> usize {
+        self.bypass_count_v6
+    }
+
     pub fn with_exit_node(mut self, exit_node: Option<NodeId>) -> Self {
-        self.exit_node = exit_node;
+        self.set_exit_node(exit_node);
         self
     }
 
     pub fn set_exit_node(&mut self, exit_node: Option<NodeId>) {
         self.exit_node = exit_node;
+        let enabled = exit_node.is_some();
+        self.exit_v4_enabled = enabled;
+        self.exit_v6_enabled = enabled;
     }
 
     pub fn exit_node(&self) -> Option<NodeId> {
@@ -205,8 +247,12 @@ impl RoutingTable {
 
     pub fn copy_exit_state_from(&mut self, other: &Self) {
         self.exit_node = other.exit_node;
+        self.exit_v4_enabled = other.exit_v4_enabled;
+        self.exit_v6_enabled = other.exit_v6_enabled;
         self.exit_bypass = other.exit_bypass.clone();
+        self.exit_bypass_v6 = other.exit_bypass_v6.clone();
         self.bypass_count = other.bypass_count;
+        self.bypass_count_v6 = other.bypass_count_v6;
     }
 
     fn in_overlay(&self, ip: IpAddr) -> bool {
@@ -219,7 +265,7 @@ impl RoutingTable {
     }
 
     /// Resolve destination IPv4/IPv6 to `(next_hop, via_exit_node)`.
-    /// Member VIPs and approved subnet routes take precedence over the default IPv4 exit node.
+    /// Member VIPs and approved subnet routes take precedence over the default exit node.
     /// Unassigned addresses inside `overlay_cidrs` are always dropped so internal overlay space
     /// never leaks to an external exit node.
     pub fn lookup_with_kind(&self, dst: impl Into<IpAddr>) -> Option<(NodeId, bool)> {
@@ -237,7 +283,7 @@ impl RoutingTable {
                         return Some((*gw, false));
                     }
                 }
-                if !self.exit_bypass.contains(v4) && is_exit_routable(v4) {
+                if self.exit_v4_enabled && !self.exit_bypass.contains(v4) && is_exit_routable(v4) {
                     return self.exit_node.map(|exit| (exit, true));
                 }
                 None
@@ -247,6 +293,12 @@ impl RoutingTable {
                     if net.contains(&v6) {
                         return Some((*gw, false));
                     }
+                }
+                if self.exit_v6_enabled
+                    && !self.exit_bypass_v6.contains(v6)
+                    && is_exit_routable_v6(v6)
+                {
+                    return self.exit_node.map(|exit| (exit, true));
                 }
                 None
             }
@@ -302,14 +354,29 @@ impl RoutingTable {
                 if matched_subnet {
                     return false;
                 }
-                self.exit_node == Some(*peer)
+                self.exit_v4_enabled
+                    && self.exit_node == Some(*peer)
                     && !self.exit_bypass.contains(v4)
                     && is_exit_routable(v4)
             }
-            IpAddr::V6(v6) => self
-                .subnet_routes_v6
-                .iter()
-                .any(|(net, gw)| gw == peer && net.contains(&v6)),
+            IpAddr::V6(v6) => {
+                let mut matched_subnet = false;
+                for (net, gw) in &self.subnet_routes_v6 {
+                    if net.contains(&v6) {
+                        matched_subnet = true;
+                        if gw == peer {
+                            return true;
+                        }
+                    }
+                }
+                if matched_subnet {
+                    return false;
+                }
+                self.exit_v6_enabled
+                    && self.exit_node == Some(*peer)
+                    && !self.exit_bypass_v6.contains(v6)
+                    && is_exit_routable_v6(v6)
+            }
         }
     }
 }
@@ -323,6 +390,23 @@ fn is_exit_routable(ip: Ipv4Addr) -> bool {
         && !ip.is_multicast()
         && !ip.is_broadcast()
         && !ip.is_unspecified()
+}
+
+fn is_exit_routable_v6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0
+            && seg[1] == 0
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0xffff)
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8))
 }
 
 /// Tracks routes explicitly owned by this daemon so exit/revocation/reconciliation

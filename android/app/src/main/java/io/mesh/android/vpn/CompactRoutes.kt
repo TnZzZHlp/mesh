@@ -19,6 +19,24 @@ private fun parseIpv4OrNull(address: String): Int? {
 }
 
 internal fun intersectsLoopback(route: Route): Boolean {
+    if (':' in route.address) {
+        if (route.prefix == 0) return false // ::/0 is the legal VPN default route
+        if (route.prefix !in 1..128) return true
+        val bytes = runCatching { java.net.InetAddress.getByName(route.address).address }.getOrNull() ?: return false
+        if (bytes.size != 16) return false
+        val fullBytes = route.prefix / 8
+        val remBits = route.prefix % 8
+        for (i in 0 until fullBytes) {
+            val expected: Byte = if (i == 15) 1 else 0
+            if (bytes[i] != expected) return false
+        }
+        if (remBits > 0) {
+            val mask = (0xff shl (8 - remBits)) and 0xff
+            val expected = if (fullBytes == 15) 1 else 0
+            if ((bytes[fullBytes].toInt() and mask) != (expected and mask)) return false
+        }
+        return true
+    }
     val ip = parseIpv4OrNull(route.address) ?: return false
     if (route.prefix == 0) return false // 0.0.0.0/0 is the legal VPN default route
     if (route.prefix !in 1..32) return true
@@ -36,6 +54,6 @@ internal fun VpnRoutePlan.validateForAndroid(maxRoutes: Int = MAX_ANDROID_VPN_RO
         "VPN 路由数量（$total）超出 Android 安全上限（$maxRoutes），请精简直连或子网规则"
     }
     require(addRoutes.none(::intersectsLoopback) && excludeRoutes.none(::intersectsLoopback)) {
-        "VPN 路由不能包含或覆盖回环网段 127.0.0.0/8"
+        "VPN 路由不能包含或覆盖回环网段 127.0.0.0/8 或 ::1/128"
     }
 }

@@ -103,7 +103,7 @@ private fun BypassSourceCard(
         CardDivider()
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("IPv4 ${source.entryCount} 条 · 跳过 IPv6 ${source.skippedV6Count} 条", style = MaterialTheme.typography.bodyMedium)
+            Text("IPv4 ${source.entryCount} 条 · IPv6 ${source.ipv6Count} 条", style = MaterialTheme.typography.bodyMedium)
             val updated = if (source.lastUpdatedEpochSec > 0) {
                 val time = Instant.ofEpochSecond(source.lastUpdatedEpochSec).atZone(ZoneId.systemDefault())
                 "更新于 ${time.format(updatedAtFormat)}"
@@ -134,12 +134,12 @@ private fun ManualBypassRules(vm: MeshViewModel, profile: Profile, close: () -> 
         }
     }
     MeshCard(title = "手动直连规则") {
-        OutlinedTextField(manual, { manual = it }, Modifier.fillMaxWidth(), label = { Text("IPv4 地址或 CIDR") },
-            placeholder = { Text("114.114.114.114\n223.5.5.0/24", style = Numeric) },
+        OutlinedTextField(manual, { manual = it }, Modifier.fillMaxWidth(), label = { Text("IPv4 / IPv6 地址或 CIDR") },
+            placeholder = { Text("114.114.114.114\n223.5.5.0/24\n2400:da00::/32", style = Numeric) },
             textStyle = Numeric, minLines = 3, maxLines = 8, isError = check?.isFailure == true,
             supportingText = {
                 Text(when {
-                    check?.isFailure == true -> "存在无效的 IPv4 地址或 CIDR，请检查每一行"
+                    check?.isFailure == true -> "存在无效的 IPv4 / IPv6 地址或 CIDR，请检查每一行"
                     manual.isBlank() -> "多个地址或网段用逗号或换行分隔"
                     else -> check?.getOrNull()?.let { "已识别 $it 条直连规则" } ?: "正在校验…"
                 }, style = MaterialTheme.typography.bodySmall)

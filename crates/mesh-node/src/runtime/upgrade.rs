@@ -8,6 +8,8 @@ pub struct HandoverState {
     pub routes: Vec<String>,
     #[serde(default)]
     pub exit: Option<Vec<String>>,
+    #[serde(default)]
+    pub exit_v6: Option<Vec<String>>,
     pub boot_epoch: u64,
     pub peer_tx_seqs: HashMap<String, u64>,
     pub endpoints: Vec<(NodeId, Vec<EndpointCandidate>)>,
@@ -30,7 +32,16 @@ impl HandoverState {
                     .collect::<std::result::Result<Vec<_>, _>>()
             })
             .transpose()?;
-        tun.inherit_routes(&nets, exit);
+        let exit_v6 = self
+            .exit_v6
+            .as_ref()
+            .map(|v| {
+                v.iter()
+                    .map(|n| n.parse())
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        tun.inherit_routes(&nets, exit, exit_v6);
         Ok(())
     }
 
@@ -102,21 +113,23 @@ impl NodeRuntimeHandle {
             .map(|(id, s)| (id.to_hex(), s.export_handover_state().1))
             .collect();
         #[cfg(target_os = "linux")]
-        let (routes, exit) = self
+        let (routes, exit, exit_v6) = self
             .current_tun()
             .map(|tun| tun.handover_routes())
             .unwrap_or_default();
         #[cfg(target_os = "linux")]
-        let (routes, exit) = (
+        let (routes, exit, exit_v6) = (
             routes.iter().map(ToString::to_string).collect(),
             exit.map(|v| v.iter().map(ToString::to_string).collect()),
+            exit_v6.map(|v| v.iter().map(ToString::to_string).collect()),
         );
         #[cfg(not(target_os = "linux"))]
-        let (routes, exit) = (vec![], None);
+        let (routes, exit, exit_v6) = (vec![], None, None);
         HandoverState {
             warming: false,
             routes,
             exit,
+            exit_v6,
             boot_epoch: self.upgrade.boot_epoch,
             peer_tx_seqs,
             endpoints: self
@@ -262,9 +275,13 @@ impl NodeRuntimeHandle {
 fn handover_roundtrip() {
     let mut state = HandoverState {
         boot_epoch: 123,
+        exit: Some(vec!["192.168.0.0/16".into()]),
+        exit_v6: Some(vec!["2400:da00::/32".into()]),
         ..Default::default()
     };
     state.peer_tx_seqs.insert("peer".into(), 345);
     let copy: HandoverState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-    assert_eq!((copy.boot_epoch, copy.peer_tx_seqs["peer"]), (123, 345))
+    assert_eq!((copy.boot_epoch, copy.peer_tx_seqs["peer"]), (123, 345));
+    assert_eq!(copy.exit.as_deref(), Some(&["192.168.0.0/16".to_string()][..]));
+    assert_eq!(copy.exit_v6.as_deref(), Some(&["2400:da00::/32".to_string()][..]));
 }

@@ -66,10 +66,10 @@ class BypassRuleStore(filesDir: File) {
 
     fun fetchAndCache(source: BypassRuleSource): BypassRuleSource = try {
         val result = parseBypassListText(download(source.url))
-        require(result.cidrs.isNotEmpty()) { "没有有效 IPv4 规则" }
+        require(result.cidrs.isNotEmpty()) { "没有有效 IP 规则" }
         writeCache(source.id, result.cidrs)
-        source.copy(lastUpdatedEpochSec = System.currentTimeMillis() / 1000, entryCount = result.cidrs.size,
-            skippedV6Count = result.ipv6Skipped.toInt(), lastError = null)
+        source.copy(lastUpdatedEpochSec = System.currentTimeMillis() / 1000, entryCount = result.ipv4Count.toInt(),
+            ipv6Count = result.ipv6Count.toInt(), skippedV6Count = result.ipv6Skipped.toInt(), lastError = null)
     } catch (e: Exception) {
         source.copy(lastError = e.message ?: e.javaClass.simpleName)
     }

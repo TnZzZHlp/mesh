@@ -492,7 +492,8 @@ pub async fn connect_tcp_peer_from(
             SocketAddr::V6(v6) if v6.ip().is_unspecified() => sock.set_only_v6(false).is_ok(),
             SocketAddr::V6(_) => false,
         };
-        crate::protect_underlay_socket(&sock, Some(lip), supports_ipv4)?;
+        let supports_ipv6 = addr.is_ipv6();
+        crate::protect_underlay_socket(&sock, Some(lip), supports_ipv4, supports_ipv6)?;
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_send_buffer_size(TCP_SOCK_BUF_BYTES);
         let _ = sock.set_recv_buffer_size(TCP_SOCK_BUF_BYTES);
@@ -506,7 +507,7 @@ pub async fn connect_tcp_peer_from(
             socket2::Type::STREAM,
             Some(socket2::Protocol::TCP),
         )?;
-        crate::protect_underlay_socket(&sock, None, addr.is_ipv4())?;
+        crate::protect_underlay_socket(&sock, None, addr.is_ipv4(), addr.is_ipv6())?;
         sock.set_nonblocking(true)?;
         tokio::net::TcpSocket::from_std_stream(sock.into())
             .connect(addr)
@@ -629,7 +630,8 @@ impl TcpPeerListener {
             SocketAddr::V6(v6) if v6.ip().is_unspecified() => sock.set_only_v6(false).is_ok(),
             SocketAddr::V6(_) => false,
         };
-        crate::protect_underlay_socket(&sock, Some(addr.ip()), supports_ipv4)?;
+        let supports_ipv6 = addr.is_ipv6();
+        crate::protect_underlay_socket(&sock, Some(addr.ip()), supports_ipv4, supports_ipv6)?;
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_send_buffer_size(TCP_SOCK_BUF_BYTES);
         let _ = sock.set_recv_buffer_size(TCP_SOCK_BUF_BYTES);
@@ -649,6 +651,7 @@ impl TcpPeerListener {
             Some(crate::underlay::register_underlay_socket_raw(
                 raw_handle,
                 supports_ipv4,
+                supports_ipv6,
             )?)
         } else {
             None

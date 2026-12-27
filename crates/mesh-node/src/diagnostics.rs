@@ -61,7 +61,17 @@ impl NodeRuntimeHandle {
 
     pub async fn snapshot(&self) -> serde_json::Value {
         let st = &self.diagnostics;
-        let (snap, policy_expired, configured_exit, effective_exit, bypass_count, private, sources) = {
+        let (
+            snap,
+            policy_expired,
+            configured_exit,
+            effective_exit,
+            exit_ipv4_active,
+            exit_ipv6_active,
+            bypass_count,
+            private,
+            sources,
+        ) = {
             let _guard = st.policy_lock.lock().await;
             let table = st.routing_table.read().await;
             let rules = self.exit_policy.rules.read().await;
@@ -70,6 +80,8 @@ impl NodeRuntimeHandle {
                 st.policy_expired.load(Ordering::Relaxed),
                 *st.exit_node.read().await,
                 table.exit_node(),
+                table.exit_v4_enabled(),
+                table.exit_v6_enabled(),
                 table.exit_bypass_count(),
                 rules.config.bypass_private,
                 rules.sources.clone(),
@@ -141,6 +153,8 @@ impl NodeRuntimeHandle {
             "policy_expired": policy_expired,
             "tun_attached": st.tun_attached.load(Ordering::Acquire),
             "exit_node": effective_exit.map(|id| id.to_hex()),
+            "exit_ipv4_active": exit_ipv4_active,
+            "exit_ipv6_active": exit_ipv6_active,
             "exit_bypass_count": bypass_count,
             "exit_bypass_private": private,
             "exit_bypass_sources": sources,

@@ -194,7 +194,8 @@ impl QuicTransport {
             SocketAddr::V6(v6) if v6.ip().is_unspecified() => sock.set_only_v6(false).is_ok(),
             SocketAddr::V6(_) => false,
         };
-        crate::protect_underlay_socket(&sock, Some(addr.ip()), supports_ipv4)?;
+        let supports_ipv6 = addr.is_ipv6();
+        crate::protect_underlay_socket(&sock, Some(addr.ip()), supports_ipv4, supports_ipv6)?;
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_send_buffer_size(UDP_SOCK_BUF_BYTES);
         let _ = sock.set_recv_buffer_size(UDP_SOCK_BUF_BYTES);
@@ -222,6 +223,7 @@ impl QuicTransport {
             Some(crate::underlay::register_underlay_socket_raw(
                 raw_handle,
                 supports_ipv4,
+                supports_ipv6,
             )?)
         } else {
             None

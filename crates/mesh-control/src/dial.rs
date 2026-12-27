@@ -66,7 +66,12 @@ impl Dialer {
                         socket2::Type::STREAM,
                         Some(socket2::Protocol::TCP),
                     )?;
-                    mesh_transport::protect_underlay_socket(&sock, None, addr.is_ipv4())?;
+                    mesh_transport::protect_underlay_socket(
+                        &sock,
+                        None,
+                        addr.is_ipv4(),
+                        addr.is_ipv6(),
+                    )?;
                     sock.set_nonblocking(true)?;
                     let tcp = tokio::net::TcpSocket::from_std_stream(sock.into())
                         .connect(addr)
