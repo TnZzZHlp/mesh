@@ -78,6 +78,17 @@ class ProfileRepositoryTest {
         repo.open(a.id).use { assertEquals("state", it.network.readText()) }
     }
 
+    @Test fun themeDefaultsToSystemAndSurvivesRestartEncrypted() {
+        val repo = ProfileRepository(folder.root, cipher)
+        assertEquals(ThemeMode.SYSTEM, repo.themeMode)
+        for (mode in listOf(ThemeMode.LIGHT, ThemeMode.DARK, ThemeMode.SYSTEM)) {
+            repo.themeMode = mode
+            val bytes = folder.root.resolve("theme_mode").readBytes()
+            assertEquals(mode.name, cipher.decrypt("theme_mode:", bytes).decodeToString())
+            assertEquals(mode, ProfileRepository(folder.root, cipher).themeMode)
+        }
+    }
+
     @Test fun autoConnectOnBootRequiresOptInAndPersistsEncrypted() {
         val repo = ProfileRepository(folder.root, cipher)
         assertFalse(repo.autoConnectOnBoot)

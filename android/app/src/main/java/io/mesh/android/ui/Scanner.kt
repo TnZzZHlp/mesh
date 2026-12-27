@@ -3,7 +3,9 @@ package io.mesh.android.ui
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -18,7 +20,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.*
@@ -59,14 +61,28 @@ fun Scanner(close: () -> Unit, failure: () -> Unit, result: (String) -> Unit) {
         Box(Modifier.fillMaxSize()) {
             AndroidView({ view }, Modifier.fillMaxSize())
             Canvas(Modifier.fillMaxSize()) {
-                val half = size.minDimension * .36f
-                val frame = Path().apply {
-                    addRoundRect(RoundRect(Rect(center, half), CornerRadius(24.dp.toPx())))
+                val side = minOf(size.width * .74f, size.height * .54f, 360.dp.toPx())
+                val frame = Rect(center, side / 2)
+                clipRect(frame.left, frame.top, frame.right, frame.bottom, ClipOp.Difference) {
+                    drawRect(Color.Black.copy(alpha = .62f))
                 }
-                clipPath(frame, ClipOp.Difference) { drawRect(Color.Black.copy(alpha = .56f)) }
-                drawPath(frame, Color.White, style = Stroke(3.dp.toPx()))
+                drawRect(Color.White.copy(alpha = .55f), frame.topLeft, frame.size, style = Stroke(1.dp.toPx()))
+                val length = side * .12f
+                val brackets = Path().apply {
+                    for (x in listOf(-1, 1)) for (y in listOf(-1, 1)) {
+                        val cornerX = center.x + x * side / 2
+                        val cornerY = center.y + y * side / 2
+                        moveTo(cornerX - x * length, cornerY)
+                        lineTo(cornerX, cornerY)
+                        lineTo(cornerX, cornerY - y * length)
+                    }
+                }
+                drawPath(brackets, Color.White, style = Stroke(4.dp.toPx(), cap = StrokeCap.Round))
             }
-            Row(Modifier.safeDrawingPadding().fillMaxWidth().padding(16.dp),
+            Text("将入网二维码对准取景框", Modifier.align(Alignment.BottomCenter)
+                .safeDrawingPadding().padding(horizontal = 16.dp, vertical = 24.dp),
+                color = Color.White, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+            Row(Modifier.safeDrawingPadding().fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween) {
                 FilledTonalIconButton(close) { Icon(Icons.Default.Close, "关闭扫码") }
                 bound?.takeIf { it.cameraInfo.hasFlashUnit() }?.let { camera ->

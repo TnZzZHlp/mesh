@@ -5,6 +5,12 @@ import org.junit.Test
 
 class TopologyTest {
     @Test
+    fun singleNodeNetworkHasNoOtherMembers() {
+        val state = TunnelState(diagnostics = """{"peers":[]}""")
+        assertEquals("暂无其他成员节点", state.reachability)
+    }
+
+    @Test
     fun routedPeerIsReachableWithoutDirectPaths() {
         val state = TunnelState(diagnostics = """{
             "peers": [
@@ -47,14 +53,86 @@ class TopologyTest {
     }
 
     @Test
+    fun ipv6OnlyNetworkIgnoresUnassignedIpv4() {
+        val state = TunnelState(diagnostics = """{"local_ip":"0.0.0.0","local_ips":["fd00::2/64"]}""")
+        assertEquals("fd00::2", state.primaryLocalIp)
+        assertEquals(listOf("fd00::2/64"), state.localIps)
+    }
+
+    @Test
+    fun unassignedAddressesAreNotUsedAsFallbacks() {
+        val state = TunnelState(diagnostics = """{"local_ip":"::","local_ips":["0.0.0.0/24"," ::/64 "]}""")
+        assertNull(state.primaryLocalIp)
+        assertTrue(state.localIps.isEmpty())
+        val legacy = TunnelState(diagnostics = """{"local_ip":"10.0.0.1"}""")
+        assertEquals(listOf("10.0.0.1"), legacy.localIps)
+    }
+
+    @Test
+    fun missingHopListDoesNotImplyZeroHops() {
+        val state = TunnelState(diagnostics = """{
+            "peers":[{"node_id":"a"},{"node_id":"b"}],
+            "topology":[{"target":"a","is_direct":false},{"target":"b","is_direct":false,"mode":"manual","hops":[]}]
+        }""")
+        assertEquals(listOf("中转", "手动多跳"), state.members.map { it.connection })
+    }
+
+    @Test
+    fun dualStackPathsUseCombinedTrafficAndBestUsableRtt() {
+        val state = TunnelState(diagnostics = """{
+            "local_ips":["10.0.0.1/24","fd00::1/64"],
+            "peers":[{"node_id":"peer","virtual_ip":"10.0.0.2","managed_ips":["10.0.0.2/24","fd00::2/64"],
+                "paths":[
+                    {"path_id":1,"identity":{"transport":"Tcp","family":"V4","remote_addr":"192.0.2.2:80"},
+                     "state":"Degraded","rtt_ms":23,"tx_bytes":10,"rx_bytes":15},
+                    {"path_id":2,"identity":{"transport":"Quic","family":"V6","remote_addr":"[2001:db8::2]:443"},
+                     "state":"Healthy","rtt_ms":8,"jitter_ms":0.4,"loss_rate":0.01,"effective_mbps":120.5,
+                     "queue_delay_ms":1.5,"tx_bytes":45,"rx_bytes":30},
+                    {"path_id":3,"state":"Probing","rtt_ms":1}
+                ]}]
+        }""")
+        assertEquals(listOf("10.0.0.1/24", "fd00::1/64"), state.localIps)
+        val member = state.members.single()
+        assertEquals(listOf("10.0.0.2/24", "fd00::2/64"), member.managedIps)
+        assertTrue(member.matches("FD00::2"))
+        assertEquals(listOf("TCP", "QUIC", ""), member.paths.map { it.transport })
+        assertEquals(listOf("V4", "V6", ""), member.paths.map { it.family })
+        assertEquals(listOf(25.0, 75.0, 0.0), member.paths.map { it.sharePercent })
+        assertEquals(PeerPath("2", "QUIC", "V6", "[2001:db8::2]:443", "Healthy", 8.0, 0.4, 0.01,
+            120.5, 1.5, 45L, 30L, 75.0, true), member.paths.single { it.isPrimary })
+    }
+
+    @Test
+    fun unavailableManualRouteOverridesHealthyDirectPath() {
+        val state = TunnelState(diagnostics = """{
+            "peers":[{"node_id":"a","paths":[{"state":"Healthy","rtt_ms":1}]},{"node_id":"b"},{"node_id":"c"}],
+            "topology":[
+                {"target":"a","mode":"manual","available":false,"is_direct":false},
+                {"target":"b","mode":"manual","available":true,"is_direct":true},
+                {"target":"c","mode":"manual","available":true,"is_direct":false,"hops":["10.0.0.2","10.0.0.3"]}
+            ]
+        }""")
+        val blocked = state.members.single { it.id == "a" }
+        assertFalse(blocked.online)
+        assertNull(blocked.bestRttMs)
+        assertEquals("2/3 节点可达", state.reachability)
+        assertEquals(listOf("手动直连", "手动 2 跳", "手动不可达"), state.members.map { it.connection })
+    }
+
+    @Test
     fun reportKeepsPathMetricsWithoutIdentifiersOrAddresses() {
         val state = TunnelState(diagnostics = """{
-            "local_ip":"10.0.0.1","peers":[{"node_id":"secret-id","nickname":"private-name",
-            "paths":[{"state":"Healthy","rtt_ms":12,"identity":{"remote_addr":"10.0.0.2","transport":"Tcp"}}]}]
+            "local_ip":"10.0.0.1","local_ips":["fd00::1/64"],"local_node_id":"local-secret",
+            "peers":[{"node_id":"secret-id","nickname":"private-name","virtual_ip":"10.0.0.2",
+            "managed_ips":["fd00::2/64"],
+            "paths":[{"state":"Healthy","rtt_ms":12,"identity":{"remote_addr":"192.0.2.1:80","transport":"Tcp"}}]}]
         }""")
         val report = state.diagnosticReport("1.0", 35, "arm64-v8a")
         assertTrue(report.contains("rtt_ms") && report.contains("Tcp"))
-        assertFalse(report.contains("secret-id") || report.contains("private-name") || report.contains("10.0.0."))
+        for (privateValue in listOf("node_id", "nickname", "virtual_ip", "local_ip", "managed_ips", "remote_addr",
+            "secret-id", "local-secret", "private-name", "10.0.0.", "fd00:", "192.0.2.")) {
+            assertFalse(privateValue, report.contains(privateValue))
+        }
     }
 
     @Test

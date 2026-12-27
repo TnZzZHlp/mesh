@@ -1,126 +1,94 @@
 package io.mesh.android.ui
 
+import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.mesh.android.ui.theme.*
-import androidx.compose.foundation.background
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.ui.text.style.TextOverflow
 import io.mesh.android.vpn.*
-import androidx.compose.foundation.clickable
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.text.TextStyle
-import android.os.Build
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
-import kotlinx.serialization.json.JsonObject
+import java.util.Locale
+import kotlinx.coroutines.delay
 
 fun TunnelState.members(id: String) = if (running(id)) members else emptyList()
 
 @Composable
 fun CopyIp(vm: MeshViewModel, ip: String, style: TextStyle = Numeric) {
-    if (ip.isBlank()) return Text("—", style = style)
-    Row(Modifier.clickable(onClick = copyAction(vm, "虚拟 IP", ip)).heightIn(min = 40.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(ip, style = style)
-        Icon(Icons.Default.ContentCopy, "复制虚拟 IP", Modifier.padding(start = 6.dp).size(18.dp))
+    if (ip.isNotBlank()) CopyAddress(vm, "虚拟 IP", ip.substringBefore('/')) {
+        VirtualIpLabel(ip, style = style)
     }
 }
 
 @Composable
-fun ExitCard(vm: MeshViewModel, state: TunnelState) {
-    val active = vm.active ?: return
-    val data = state.snapshot.takeIf { state.running(active.id) }
-    val id = data?.optStringOrNull("configured_exit_node") ?: active.exitNodeId
-    var choose by rememberSaveable(active.id) { mutableStateOf(false) }
-    if (choose) {
-        ExitSheet(active, state.members(active.id), { choose = false }) {
-            choose = false
-            vm.setExitNode(active.id, it)
-        }
+private fun CopyAddress(vm: MeshViewModel, label: String, value: String, content: @Composable () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClickLabel = "复制$label", onClick = copyAction(vm, label, value)),
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) { content() }
+        Icon(Icons.Default.ContentCopy, null, Modifier.size(48.dp).padding(14.dp), tint = MaterialTheme.colorScheme.primary)
     }
-    val member = state.members(active.id).find { it.id == id }
-    val status = data?.optStringOrNull("exit_status")
-    val reason = when (status) {
-        "unreachable" -> "对端不可达，公网 IPv4 已阻断"
-        "not_member" -> "节点已移出网络，公网 IPv4 已阻断"
-        "policy_expired" -> "策略已过期，流量已阻断"
-        else -> null
-    }
-    val colors = MaterialTheme.colorScheme
-    Section("全局出口节点 · IPv4",
-        if (reason == null) colors.surfaceContainer else colors.errorContainer,
-        if (reason == null) colors.onSurface else colors.onErrorContainer) {
-        if (id != null) {
-            Text(member?.let { "${it.name} · ${it.ip}" } ?: id.abbreviated(), style = Numeric)
-            member?.bestRttMs?.let { Text("%.1f ms".format(it), style = Numeric) }
-            if (data != null && !state.vpnPaused) {
-                Text("生效直连规则：${data["exit_bypass_count"] ?: 0} 条")
-            }
-            if (state.running(active.id) && state.droppedBypassCount > 0) {
-                Text("已自动裁剪 ${state.droppedBypassCount} 条规则")
-            }
-            Text(reason ?: when {
-                state.vpnPaused -> "VPN 已暂停"
-                status == "active" -> "已生效"
-                else -> "已配置，等待生效"
-            })
-        }
-        val enabled = !vm.working && !state.changing
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton({ choose = true }, enabled = enabled) {
-                Text(if (id == null) "选择出口节点" else "切换节点")
-            }
-            if (id != null) TextButton({ vm.setExitNode(active.id, null) }, enabled = enabled) {
-                Text("关闭全局出口")
-            }
-        }
-    }
+}
+
+private enum class PeerFilter(val label: String, val accepts: (Member) -> Boolean) {
+    ALL("全部", { true }),
+    ONLINE("在线", { it.online }),
+    DIRECT("直连", { it.online && !it.isRelay }),
+    RELAY("中继", { it.online && it.isRelay })
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Diagnostics(vm: MeshViewModel, state: TunnelState) {
-    val active = vm.active
-    val data = state.snapshot
-    if (active == null || !state.running(active.id) || data == null) {
+    val active = vm.active ?: return EmptyNetwork(vm, "加入网络后即可查看节点与路径")
+    if (!state.running(active.id) || state.snapshot == null) {
         PageColumn {
-            Section {
-                Icon(Icons.Default.Hub, null, Modifier.size(44.dp).align(Alignment.CenterHorizontally),
+            MeshCard {
+                Icon(Icons.Default.Hub, null, Modifier.size(40.dp).align(Alignment.CenterHorizontally),
                     tint = MaterialTheme.colorScheme.primary)
-                Text("连接当前网络后查看节点与路径", Modifier.align(Alignment.CenterHorizontally))
+                Text(if (state.running(active.id)) "正在获取节点与路径…" else "连接当前网络后查看节点与路径",
+                    Modifier.align(Alignment.CenterHorizontally), style = MaterialTheme.typography.titleMedium)
+                FilledTonalButton({ vm.page = Page.HOME }, Modifier.align(Alignment.CenterHorizontally)) {
+                    Text("返回连接")
+                }
             }
             ExitCard(vm, state)
         }
         return
     }
     var query by rememberSaveable(active.id) { mutableStateOf("") }
-    var filter by rememberSaveable(active.id) { mutableStateOf("全部") }
-    val members = state.members.filter {
-        it.matches(query.trim()) && when (filter) {
-            "在线" -> it.online
-            "直连" -> it.online && !it.isRelay
-            "中继" -> it.online && it.isRelay
-            else -> true
-        }
+    var filter by rememberSaveable(active.id) { mutableStateOf(PeerFilter.ALL) }
+    val matching = remember(state.members, query) {
+        val term = query.trim()
+        state.members.filter { it.matches(term) }
     }
-    val context = LocalContext.current
-    val names = remember(state.members) { state.members.associate { it.ip to it.name } }
-    val exit = data.optStringOrNull("configured_exit_node") ?: active.exitNodeId
+    val members = remember(matching, filter) { matching.filter(filter.accepts) }
+    val names = remember(state.members) { state.members.filter { it.ip.isNotBlank() }.associate { it.ip to it.name } }
+    val exit = state.exitNodeId
     var refreshing by remember { mutableStateOf(false) }
     LaunchedEffect(refreshing) {
         if (refreshing) {
-            kotlinx.coroutines.delay(3000)
+            delay(3000)
             refreshing = false
         }
     }
@@ -129,49 +97,42 @@ fun Diagnostics(vm: MeshViewModel, state: TunnelState) {
         refreshing = true
         vm.refreshNow()
     }) {
-        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(16.dp)) {
+        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(16.dp)) {
+            item { LocalSummary(vm, state, active.nodeId) }
+            if (exit != null) item { ExitCard(vm, state) }
             item {
-                Section("本机") {
-                    CopyIp(vm, data.optStringOrNull("local_ip").orEmpty(), Numeric.copy(fontSize = MaterialTheme.typography.titleLarge.fontSize))
-                    Text("Revision ${data.optStringOrNull("revision") ?: "—"} · MTU ${data.optStringOrNull("mtu") ?: "—"}", style = Numeric)
-                    IdentifierRow(vm, "Node ID", data.optStringOrNull("local_node_id") ?: active.nodeId)
-                    Routes(state.subnets)
-                    OutlinedButton(copyAction(vm, "诊断报告") {
-                        val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
-                        state.diagnosticReport(version, Build.VERSION.SDK_INT, Build.SUPPORTED_ABIS.firstOrNull().orEmpty())
-                    }) {
-                        Icon(Icons.Default.ContentCopy, null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("复制诊断报告")
-                    }
-                }
-                if (exit != null) {
-                    Spacer(Modifier.height(12.dp))
-                    ExitCard(vm, state)
-                }
-            }
-            item { Text("成员节点 (${members.size})", style = MaterialTheme.typography.titleLarge) }
-            item {
-                OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text("搜索昵称、IP 或 Node ID") }, leadingIcon = { Icon(Icons.Default.Search, null) },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) IconButton({ query = "" }) { Icon(Icons.Default.Clear, "清除") }
-                    })
-            }
-            item {
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("全部", "在线", "直连", "中继").forEach { label ->
-                        FilterChip(filter == label, { filter = label }, label = { Text(label) })
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("搜索昵称、IP 或 Node ID") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                        trailingIcon = {
+                            if (query.isNotEmpty()) IconButton({ query = "" }) { Icon(Icons.Default.Clear, "清除") }
+                        })
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val style = MaterialTheme.typography.labelLarge
+                        val measurer = rememberTextMeasurer()
+                        val labels = PeerFilter.entries.map { it to "${it.label} (${matching.count(it.accepts)})" }
+                        val available = with(LocalDensity.current) { ((maxWidth - 24.dp) / 4 - 16.dp).roundToPx() }
+                        val fits = labels.all { (_, label) -> measurer.measure(label, style).size.width <= available }
+                        Column {
+                            labels.chunked(if (fits) 4 else 2).forEach { group ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    group.forEach { (option, label) ->
+                                        FilterChip(filter == option, { filter = option }, modifier = Modifier.weight(1f),
+                                            label = {
+                                                Text(label, Modifier.fillMaxWidth().wrapContentWidth(unbounded = true),
+                                                    style = style, textAlign = TextAlign.Center, maxLines = 1, softWrap = false)
+                                            })
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if (members.isEmpty()) {
-                item {
-                    Text(
-                        if (query.isNotBlank() || filter != "全部") "没有匹配的节点" else "暂无其他成员节点",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+            if (members.isEmpty()) item {
+                Text(if (query.isNotBlank() || filter != PeerFilter.ALL) "没有匹配的节点" else "暂无其他成员节点",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(members, key = { it.id }) { peer ->
                 PeerCard(vm, peer, names, peer.id == exit) {
@@ -183,66 +144,147 @@ fun Diagnostics(vm: MeshViewModel, state: TunnelState) {
 }
 
 @Composable
+private fun LocalSummary(vm: MeshViewModel, state: TunnelState, nodeId: String) {
+    val context = LocalContext.current
+    val data = state.snapshot ?: return
+    MeshCard(title = "本机网络") {
+        Column {
+            state.localIps.forEach { CopyIp(vm, it) }
+            Text("Revision ${data.optStringOrNull("revision") ?: "—"} · MTU ${data.optStringOrNull("mtu") ?: "—"}",
+                style = NumericSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        IdentifierRow(vm, "Node ID", data.optStringOrNull("local_node_id") ?: nodeId)
+        CollapsibleRoutes(vm, state.subnets)
+        OutlinedButton(copyAction(vm, "脱敏诊断报告") {
+            val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+            state.diagnosticReport(version, Build.VERSION.SDK_INT, Build.SUPPORTED_ABIS.firstOrNull().orEmpty())
+        }) {
+            Icon(Icons.Default.ContentCopy, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("复制脱敏诊断报告")
+        }
+    }
+}
+
+private val PeerPath.protocol: String
+    get() = listOf(if (transport == "RelayTcp") "Relay TCP" else transport, family)
+        .filter(String::isNotBlank).joinToString(" ")
+
+private fun Double?.milliseconds() = this?.let { "%.1f ms".format(Locale.ROOT, it) } ?: "—"
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun PeerCard(vm: MeshViewModel, peer: Member, names: Map<String, String>, selected: Boolean, toggle: () -> Unit) {
-    val status = LocalMeshStatusColors.current
-    Section {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box(Modifier.size(9.dp).background(if (peer.online) status.connected else MaterialTheme.colorScheme.outline, CircleShape))
-            Text(peer.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-            Tag(peer.connection, MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurface)
-        }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            peer.bestRttMs?.let {
-                Tag("%.1f ms".format(it), MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
+    var expanded by rememberSaveable(peer.id) { mutableStateOf(false) }
+    val tone = when {
+        !peer.online -> if (peer.route?.mode == "manual") Tone.Warning else Tone.Neutral
+        peer.isRelay -> Tone.Relay
+        else -> Tone.Connected
+    }
+    MeshCard(modifier = Modifier.clip(MaterialTheme.shapes.medium)
+        .clickable(onClickLabel = if (expanded) "收起节点详情" else "展开节点详情") { expanded = !expanded }) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusDot(tone)
+                Text(peer.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleMedium)
+                if (selected) StatusBadge("出口", Tone.Primary)
+                peer.bestRttMs?.let { ms ->
+                    Text(ms.milliseconds(), style = Numeric, color = when {
+                        ms < 80 -> MeshStatus.connected
+                        ms < 200 -> MeshStatus.warning
+                        else -> MaterialTheme.colorScheme.error
+                    })
+                }
+                Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text("↑ ${formatBytes(peer.txBytes)} · ↓ ${formatBytes(peer.rxBytes)}", style = Numeric)
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (peer.ip.isNotEmpty()) Text(peer.ip, Modifier.align(Alignment.CenterVertically), style = NumericSmall)
+                StatusBadge(peer.connection, tone)
+                val protocol = peer.primaryPath?.protocol.orEmpty()
+                if (peer.online && protocol.isNotBlank()) Text(protocol, Modifier.align(Alignment.CenterVertically),
+                    style = NumericSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            AnimatedVisibility(expanded,
+                enter = expandVertically(tween(200, easing = MeshEaseOut), expandFrom = Alignment.Top) + fadeIn(tween(200)),
+                exit = shrinkVertically(tween(200, easing = MeshEaseOut), shrinkTowards = Alignment.Top) + fadeOut(tween(200))) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    HorizontalDivider()
+                    Column {
+                        peer.managedIps.ifEmpty { listOf(peer.ip) }.forEach { CopyIp(vm, it) }
+                        IdentifierRow(vm, "Node ID", peer.id, expandedByDefault = true)
+                    }
+                    if (peer.route?.mode == "manual" && !peer.route.available) {
+                        Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small,
+                            color = MeshStatus.warningContainer, contentColor = MeshStatus.onWarningContainer) {
+                            Text("手动指定路由当前不可达（严格模式下不会回退直连）", Modifier.padding(12.dp),
+                                style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    peer.route?.takeIf { !it.isDirect && it.hops.isNotEmpty() }?.let { route ->
+                        val chain = route.hops.joinToString(" → ") { names[it] ?: it }
+                        Text("本机 → $chain", style = MaterialTheme.typography.bodySmall)
+                    }
+                    TrafficSummaryRow(peer.txBytes, peer.rxBytes)
+                    if (peer.paths.isEmpty()) Text("暂无活跃路径", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    peer.paths.forEach { PathItem(vm, it) }
+                    OutlinedButton(toggle, Modifier.fillMaxWidth(), enabled = !vm.blockingBusy && peer.id.isNotBlank()) {
+                        Text(if (selected) "关闭全局出口" else "设为全局出口节点")
+                    }
+                }
+            }
         }
-        CopyIp(vm, peer.ip)
-        peer.route?.let { route ->
-            val chain = route.hops.ifEmpty { listOf(peer.ip) }.joinToString(" → ") { names[it] ?: it }
-            Text("本机 → $chain")
-        }
-        IdentifierRow(vm, "Node ID", peer.id)
-        FilterChip(selected, toggle, label = { Text("全局出口节点") }, enabled = !vm.working && peer.id.isNotBlank(),
-            leadingIcon = if (selected) ({ Icon(Icons.Default.Check, null, Modifier.size(18.dp)) }) else null)
-        if (peer.paths.isEmpty()) Text("暂无活跃直连路径", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        peer.paths.forEach { PathRow(it) }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PathRow(path: JsonObject) {
-    val status = LocalMeshStatusColors.current
-    val kind = (path["identity"] as? JsonObject)?.optStringOrNull("transport")
-    val rtt = path.optStringOrNull("rtt_ms")?.toDoubleOrNull() ?: Double.NaN
-    val loss = path.optStringOrNull("loss_rate")?.toDoubleOrNull() ?: Double.NaN
-    HorizontalDivider()
-    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-        verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (kind == "RelayTcp") Tag("Relay TCP", status.relayContainer, status.relay)
-            else Tag(kind?.uppercase() ?: "—", status.connectedContainer, status.onConnectedContainer)
-            Text(when (val state = path.optStringOrNull("state")) {
-                "Healthy" -> "健康"
-                "Degraded" -> "降级"
-                "Probing" -> "探测中"
-                "Down" -> "失效"
-                else -> state ?: "未知"
-            }, Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.labelSmall)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            path.optStringOrNull("jitter_ms")?.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { Metric("抖动", "%.1f ms".format(it)) }
-            Metric("RTT", if (rtt.isFinite()) "%.1f ms".format(rtt) else "—")
-            Metric("丢包率", if (loss.isFinite()) "%.2f%%".format(loss * 100) else "—")
+private fun PathItem(vm: MeshViewModel, path: PeerPath) {
+    val colors = MaterialTheme.colorScheme
+    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small, color = colors.surfaceContainer) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(path.protocol.ifBlank { "未知协议" }, Modifier.align(Alignment.CenterVertically),
+                    style = MaterialTheme.typography.labelLarge)
+                if (path.isPrimary) StatusBadge("BEST", Tone.Primary)
+                when (path.state) {
+                    "Healthy" -> StatusBadge("健康", Tone.Connected)
+                    "Degraded" -> StatusBadge("降级", Tone.Warning)
+                    "Probing" -> StatusBadge("探测中")
+                    else -> StatusBadge("未知")
+                }
+                if (path.pathId.isNotEmpty()) Text("#${path.pathId}", Modifier.align(Alignment.CenterVertically),
+                    style = NumericSmall, color = colors.onSurfaceVariant)
+            }
+            if (path.remoteAddr.isNotBlank()) CopyAddress(vm, "远端地址", path.remoteAddr) {
+                Text(path.remoteAddr, style = NumericSmall)
+            }
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Metric("RTT", path.rttMs.milliseconds())
+                Metric("抖动", path.jitterMs.milliseconds())
+                Metric("丢包率", path.lossRate?.let { "%.2f%%".format(Locale.ROOT, it * 100) } ?: "—")
+                Metric("有效带宽", path.effectiveMbps?.let { "%.2f Mbps".format(Locale.ROOT, it) } ?: "—")
+                Metric("排队延迟", path.queueDelayMs.milliseconds())
+            }
+            TrafficSummaryRow(path.txBytes, path.rxBytes, small = true)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("流量占比", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                LinearProgressIndicator(progress = { (path.sharePercent / 100).toFloat() }, modifier = Modifier.weight(1f),
+                    trackColor = colors.outlineVariant)
+                Text("%.1f%%".format(Locale.ROOT, path.sharePercent), style = NumericSmall)
+            }
         }
     }
 }
 
 @Composable
 private fun Metric(label: String, value: String) {
-    Column(Modifier.widthIn(min = 62.dp), horizontalAlignment = Alignment.End) {
-        Text(label, style = MaterialTheme.typography.labelSmall)
-        Text(value, style = Numeric)
+    Column(Modifier.widthIn(min = 68.dp)) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = NumericSmall)
     }
 }

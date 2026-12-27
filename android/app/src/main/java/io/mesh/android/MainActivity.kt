@@ -26,7 +26,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         handleIntent(intent)
         enableEdgeToEdge()
-        setContent { MeshTheme { MeshApp(vm, autoConnectTrigger = autoConnectTrigger) } }
+        setContent {
+            MeshTheme(themeMode = vm.themeMode) {
+                MeshApp(vm, autoConnectTrigger = autoConnectTrigger)
+            }
+        }
     }
 
     override fun onStart() {

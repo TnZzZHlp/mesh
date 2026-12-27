@@ -34,8 +34,12 @@ data class TunnelState(
     val updateCheckError: String? = null
 ) {
     val snapshot = diagnostics?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+    private val reportedIp = snapshot?.optStringOrNull("local_ip").usableIp()
+    val localIps = snapshot?.strings("local_ips").orEmpty().mapNotNull { it.usableIp() }
+        .ifEmpty { listOfNotNull(reportedIp) }
+    val primaryLocalIp = (reportedIp ?: localIps.firstOrNull())?.substringBefore('/')
     val members = snapshot?.members().orEmpty()
-    val reachability = "${members.count { it.online }}/${members.size} 节点可达"
+    val reachability = if (members.isEmpty()) "暂无其他成员节点" else "${members.count { it.online }}/${members.size} 节点可达"
     val exitNodeId = snapshot?.optStringOrNull("configured_exit_node") ?: profile?.exitNodeId
     val exitStatus = snapshot?.optStringOrNull("exit_status")
     val exitNodeActive = !exitNodeId.isNullOrBlank()

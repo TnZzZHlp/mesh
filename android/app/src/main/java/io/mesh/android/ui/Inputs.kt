@@ -42,6 +42,33 @@ private fun literal(ip: String): InetAddress? {
     return runCatching { InetAddress.getByName(ip) }.getOrNull()
 }
 
+fun splitEntries(input: String) = input.split(',', '，', '\n', '\r')
+    .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+private fun cidrKey(value: String): Pair<Int, List<Byte>>? {
+    val host = value.substringBefore('/')
+    val length = value.substringAfter('/', "")
+    if (host.length > 45 || length.length !in 1..3 || length.any { it !in '0'..'9' }) return null
+    val prefix = length.toInt()
+    val address = literal(host)?.address ?: return null
+    val bytes = if (':' in host && address.size == 4) {
+        ByteArray(10) + byteArrayOf(-1, -1) + address
+    } else address
+    if (prefix > bytes.size * 8) return null
+    return prefix to bytes.mapIndexed { index, byte ->
+        val bits = (prefix - index * 8).coerceIn(0, 8)
+        (byte.toInt() and (0xff shl (8 - bits))).toByte()
+    }
+}
+
+fun excludedCidrError(input: String, existing: List<String>): String? {
+    val entries = splitEntries(input)
+    if (entries.isEmpty()) return "请输入排除路径网段"
+    val networks = entries.map { cidrKey(it) ?: return "请输入有效的 IPv4 或 IPv6 网段（CIDR）" }
+    val saved = existing.mapNotNull(::cidrKey).toSet()
+    return if (networks.all { it in saved }) "网段已添加" else null
+}
+
 fun validDns(ip: String) = literal(ip)?.run {
     !isAnyLocalAddress && !isMulticastAddress && hostAddress != "169.254.203.53"
 } == true

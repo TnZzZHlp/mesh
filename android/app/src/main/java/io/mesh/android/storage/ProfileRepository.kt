@@ -10,6 +10,8 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
 @Serializable
 private data class Record(val profile: Profile, val identity: String, val network: String)
 
@@ -17,6 +19,7 @@ class ProfileRepository(private val root: File, private val cipher: CipherProvid
     private val active = root.resolve("active")
     private val trusted = root.resolve("trusted_ssids")
     private val boot = root.resolve("auto_connect_on_boot")
+    private val theme = root.resolve("theme_mode")
     private val runtime = root.resolve("runtime")
     private var session: Session? = null
 
@@ -70,6 +73,16 @@ class ProfileRepository(private val root: File, private val cipher: CipherProvid
                 check(file(value).isFile)
                 atomicWrite(active, cipher.encrypt("active:", value.toByteArray()))
             }
+        }
+
+    var themeMode: ThemeMode
+        @Synchronized get() {
+            if (!theme.exists()) return ThemeMode.SYSTEM
+            val name = cipher.decrypt("theme_mode:", theme.readBytes()).decodeToString()
+            return ThemeMode.entries.find { it.name == name } ?: ThemeMode.SYSTEM
+        }
+        @Synchronized set(value) {
+            atomicWrite(theme, cipher.encrypt("theme_mode:", value.name.toByteArray()))
         }
 
     var autoConnectOnBoot: Boolean

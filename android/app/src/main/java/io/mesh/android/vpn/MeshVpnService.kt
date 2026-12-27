@@ -94,7 +94,7 @@ class MeshVpnService : VpnService() {
     }
 
     private fun notificationSummary(state: TunnelState) = listOfNotNull(
-        state.profile?.name, state.snapshot?.optStringOrNull("local_ip"), state.reachability,
+        state.profile?.name, state.primaryLocalIp, state.reachability,
         when {
             state.exitFailed -> "出口异常"
             state.exitNodeActive -> {

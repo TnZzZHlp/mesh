@@ -1,26 +1,30 @@
 package io.mesh.android.ui
 
+import android.Manifest
+import android.content.ClipboardManager
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import io.mesh.android.ui.theme.*
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.ImeAction
-import android.Manifest
-import android.os.Build
-import android.content.ClipboardManager
-import android.content.Intent
-import androidx.core.net.toUri
-import android.provider.Settings
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts.*
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import io.mesh.android.ui.theme.MeshStatus
+import io.mesh.android.ui.theme.Numeric
 
 @Composable
 fun Onboarding(vm: MeshViewModel) {
@@ -40,8 +44,8 @@ fun Onboarding(vm: MeshViewModel) {
         address = invite.bootstrap.orEmpty()
         if (invite.bootstrap != null) vm.manifest = null
     }
-    LaunchedEffect(vm.joinUri, vm.working) {
-        if (vm.working) return@LaunchedEffect
+    LaunchedEffect(vm.joinUri, vm.blockingBusy) {
+        if (vm.blockingBusy) return@LaunchedEffect
         vm.joinUri?.let {
             scanning = false
             address = ""
@@ -54,7 +58,7 @@ fun Onboarding(vm: MeshViewModel) {
         runCatching {
             val invite = parseInvite(input, bootstrap)
             require(vm.manifest == null || invite.bootstrap == null) { "离线清单与 Bootstrap 只能选择一种" }
-        }.exceptionOrNull()
+        }
     }
     val context = LocalContext.current
     val permission = rememberLauncherForActivityResult(RequestPermission()) {
@@ -62,38 +66,35 @@ fun Onboarding(vm: MeshViewModel) {
         denied = !it
     }
     val document = rememberLauncherForActivityResult(OpenDocument()) { it?.let(vm::import) }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilledTonalButton({ permission.launch(Manifest.permission.CAMERA) }, Modifier.weight(1f)) {
-            Text("扫描二维码")
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ImportAction("扫码入网", Icons.Default.QrCodeScanner) { permission.launch(Manifest.permission.CAMERA) }
+        ImportAction("粘贴邀请", Icons.Default.ContentPaste) {
+            val invite = runCatching {
+                val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                val item = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                parseInvite((item?.text ?: item?.uri)?.toString().orEmpty())
+            }.getOrNull()
+            if (invite == null) vm.message = "剪贴板中没有有效的入网链接或 NetworkId"
+            else {
+                applyInvite(invite)
+                vm.message = "已粘贴入网信息"
+            }
         }
-        FilledTonalButton({
+        ImportAction("离线清单", Icons.Default.Description) {
             runCatching { document.launch(arrayOf("*/*")) }.onFailure { vm.error = "系统文件选择器不可用" }
-        }, Modifier.weight(1f)) { Text("导入离线清单") }
-    }
-    OutlinedButton({
-        val invite = runCatching {
-            val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
-            val item = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
-            parseInvite((item?.text ?: item?.uri)?.toString().orEmpty())
-        }.getOrNull()
-        if (invite == null) vm.message = "剪贴板中没有有效的入网链接或 NetworkId"
-        else {
-            applyInvite(invite)
-            vm.message = "已粘贴入网信息"
         }
-    }, Modifier.fillMaxWidth(), enabled = !vm.working) {
-        Icon(Icons.Default.ContentPaste, null)
-        Spacer(Modifier.width(8.dp))
-        Text("从剪贴板粘贴")
     }
     if (denied) {
-        val warning = LocalMeshStatusColors.current
-        Section(color = warning.warningContainer, ink = warning.onWarningContainer) {
-            Text("未授权相机，可手动输入或导入清单。")
-            TextButton({
-                runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    "package:${context.packageName}".toUri())) }.onFailure { vm.error = "请手动打开应用权限设置" }
-            }) { Text("应用权限设置", color = warning.warning) }
+        Surface(shape = MaterialTheme.shapes.medium, color = MeshStatus.warningContainer,
+            contentColor = MeshStatus.onWarningContainer) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("未授权相机，可手动输入或导入清单。", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                TextButton({
+                    runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        "package:${context.packageName}".toUri())) }.onFailure { vm.error = "请手动打开应用权限设置" }
+                }) { Text("权限设置", color = MeshStatus.onWarningContainer) }
+            }
         }
     }
     if (scanning) Scanner(
@@ -103,33 +104,54 @@ fun Onboarding(vm: MeshViewModel) {
             scanning = false
             runCatching { parseInvite(raw) }
                 .onSuccess { vm.manifest = null; applyInvite(it) }
-                .onFailure { vm.error = "无效的入网二维码：${it.message}" }
+                .onFailure { vm.error = "无效的入网二维码，请确认来自受信任的网络管理员" }
         }
     )
-    if (vm.manifest != null) {
-        val status = LocalMeshStatusColors.current
-        Section(color = status.connectedContainer, ink = status.onConnectedContainer) {
+    MeshCard(title = "网络与设备身份", action = {
+        if (validation.isSuccess) StatusBadge("校验通过", Tone.Connected)
+    }) {
+        JoinField("NetworkId 或入网链接", input, "仅使用可信来源的入网信息", numeric = true, change = ::fillInvite)
+        if (vm.manifest == null) {
+            JoinField("Bootstrap（选填）", address, "IP:端口 或 [IPv6]:端口", numeric = true) { address = it }
+        } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.TaskAlt, null)
-                Text("清单已载入，提交时验证签名", Modifier.weight(1f).padding(horizontal = 8.dp))
+                Icon(Icons.Default.TaskAlt, null, tint = MeshStatus.connected)
+                Text("清单已载入，提交时验证签名", Modifier.weight(1f).padding(horizontal = 8.dp),
+                    style = MaterialTheme.typography.bodyMedium)
                 IconButton({ vm.manifest = null }) { Icon(Icons.Default.Close, "移除清单") }
             }
         }
-    }
-    Section("网络与设备") {
-        JoinField("NetworkId 或 mesh://join URI", input, "仅使用可信来源的入网信息", change = ::fillInvite)
-        if (vm.manifest == null) JoinField("Bootstrap（选填）", address, "可选，IP:端口 或 [IPv6]:端口") { address = it }
+        if (input.isNotBlank() && validation.isFailure) {
+            val reason = validation.exceptionOrNull()?.message?.takeIf { it.any { c -> c in '一'..'龥' } }
+            Text(reason ?: "入网信息格式无效", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
         JoinField("设备昵称（选填）", nickname) { nickname = it }
         JoinField("Profile 名称（必填）", name, done = true) { name = it }
-        if (input.isNotBlank() && validation != null) Text(validation.message ?: "入网信息无效", color = MaterialTheme.colorScheme.error)
     }
-    Button({ vm.join(name, nickname, input, bootstrap) },
-        Modifier.fillMaxWidth(), enabled = !vm.working && name.isNotBlank() && validation == null) { Text("提交入网申请") }
+    Button({ vm.join(name, nickname, input, bootstrap) }, Modifier.fillMaxWidth().heightIn(min = 52.dp),
+        enabled = !vm.blockingBusy && name.isNotBlank() && validation.isSuccess) { Text("提交入网申请") }
 }
 
 @Composable
-private fun JoinField(label: String, value: String, hint: String? = null, done: Boolean = false, change: (String) -> Unit) {
+private fun RowScope.ImportAction(label: String, icon: ImageVector, click: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(onClick = click, modifier = Modifier.weight(1f).fillMaxHeight(), color = colors.surfaceContainerLow,
+        shape = MaterialTheme.shapes.medium, border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .6f))) {
+        Column(Modifier.padding(horizontal = 4.dp, vertical = 16.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
+            Icon(icon, null, tint = colors.primary)
+            Text(label, style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center)
+        }
+    }
+}
+
+@Composable
+private fun JoinField(
+    label: String, value: String, hint: String? = null, numeric: Boolean = false,
+    done: Boolean = false, change: (String) -> Unit
+) {
     OutlinedTextField(value, change, Modifier.fillMaxWidth(), label = { Text(label) },
+        textStyle = if (numeric) Numeric else MaterialTheme.typography.bodyLarge,
         supportingText = hint?.let { { Text(it) } }, shape = MaterialTheme.shapes.small, singleLine = true,
         keyboardOptions = KeyboardOptions(imeAction = if (done) ImeAction.Done else ImeAction.Next))
 }

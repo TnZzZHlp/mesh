@@ -11,6 +11,8 @@ import io.mesh.android.storage.*
 import io.mesh.android.vpn.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import uniffi.mesh_android_ffi.normalizeExcludedCidrs
 
 enum class Page { HOME, JOIN, RECEIPT, DIAGNOSTICS, SETTINGS, APP_PICKER }
@@ -19,6 +21,13 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     private val repo get() = AndroidProfiles.get(app)
     val tunnel = TunnelStateHolder.state
     var page by mutableStateOf(Page.HOME)
+    var settingsTarget by mutableStateOf<SettingsTarget?>(null)
+
+    fun openSettings(target: SettingsTarget) {
+        settingsTarget = target
+        page = Page.SETTINGS
+    }
+
     var profiles by mutableStateOf(emptyList<Profile>())
         private set
     var active by mutableStateOf<Profile?>(null)
@@ -28,7 +37,12 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     var receipt by mutableStateOf<Profile?>(null)
         private set
     var error by mutableStateOf<String?>(null)
-    var working by mutableStateOf(false)
+    private val settingsMutex = Mutex()
+    private var pending by mutableIntStateOf(0)
+    private var bypassDownloads by mutableIntStateOf(0)
+    val syncingSettings get() = pending > 0
+    val working get() = syncingSettings || bypassDownloads > 0
+    var applyingSplitTunnel by mutableStateOf(false)
         private set
     var blockingBusy by mutableStateOf(false)
         private set
@@ -38,43 +52,62 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     val updateBannerDismissed get() = dismissedVersion != null && dismissedVersion == tunnel.value.availableUpdate?.version
     var joinUri by mutableStateOf<String?>(null)
     var manifest by mutableStateOf<String?>(null)
-    var draft by mutableStateOf<Profile?>(null)
+    private var theme by mutableStateOf(ThemeMode.SYSTEM)
+    val themeMode get() = theme
     var apps by mutableStateOf(emptyList<InstalledApp>())
         private set
 
-    init { work { } }
+    init { mutateGlobal { } }
 
     private data class SavedState(
-        val profiles: List<Profile>, val activeId: String?, val trusted: List<String>, val autoConnect: Boolean
+        val profiles: List<Profile>, val activeId: String?, val trusted: List<String>,
+        val autoConnect: Boolean, val themeMode: ThemeMode
     )
 
-    private fun work(blocking: Boolean = false, done: () -> Unit = {}, job: suspend () -> Unit) {
-        if (working) return
-        working = true
-        blockingBusy = blocking
+    private fun mutateGlobal(
+        blocking: Boolean = false,
+        done: () -> Unit = {},
+        finished: () -> Unit = {},
+        job: suspend () -> Unit
+    ) {
+        if (blocking && blockingBusy) return
+        if (blocking) blockingBusy = true
+        pending++
         viewModelScope.launch {
             try {
-                val saved = withContext(Dispatchers.IO) {
-                    job()
-                    SavedState(repo.list(), repo.activeProfileId, repo.trustedSsids, repo.autoConnectOnBoot)
+                settingsMutex.withLock {
+                    val saved = withContext(Dispatchers.IO) {
+                        job()
+                        SavedState(repo.list(), repo.activeProfileId, repo.trustedSsids, repo.autoConnectOnBoot, repo.themeMode)
+                    }
+                    profiles = saved.profiles
+                    active = profiles.find { it.id == saved.activeId }
+                    trustedSsids = saved.trusted
+                    bootEnabled = saved.autoConnect
+                    theme = saved.themeMode
+                    MeshTileService.requestSync(app)
+                    done()
                 }
-                val refreshDraft = page == Page.SETTINGS && !dirty
-                profiles = saved.profiles
-                active = profiles.find { it.id == saved.activeId }
-                if (refreshDraft) settings()
-                trustedSsids = saved.trusted
-                bootEnabled = saved.autoConnect
-                MeshTileService.requestSync(app)
-                done()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Throwable) {
-                error = e.message ?: e.javaClass.simpleName
+            } catch (e: Exception) {
+                error = e.message ?: "无法完成操作"
             } finally {
-                blockingBusy = false
-                working = false
+                pending--
+                if (blocking) blockingBusy = false
+                finished()
             }
         }
+    }
+
+    private fun mutateProfile(
+        id: String? = active?.id,
+        done: () -> Unit = {},
+        finished: () -> Unit = {},
+        change: (Profile) -> Profile
+    ) = mutateGlobal(done = done, finished = finished) {
+        require(id != null && repo.activeProfileId == id) { "当前网络已切换，请重试" }
+        persistAndApply(id) { change(it).checked() }
     }
 
     private fun command(action: String? = null) = Intent(app, MeshVpnService::class.java).setAction(action)
@@ -88,16 +121,18 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         check(end != null && end.status == TunnelStatus.STOPPED) { end?.lastError ?: "断开超时，请重试" }
     }
 
-    fun disconnect() = work { stop() }
-    fun select(id: String) = work(blocking = true) { Profiles(repo, ::stop).select(id) }
-    fun delete(id: String) = work(blocking = true) { Profiles(repo, ::stop).delete(id) }
+    fun disconnect() = mutateGlobal { stop() }
+    fun select(id: String) = mutateGlobal(blocking = true) { Profiles(repo, ::stop).select(id) }
+    fun delete(id: String) = mutateGlobal(blocking = true) { Profiles(repo, ::stop).delete(id) }
 
-    fun renameProfile(id: String, newName: String) = work(done = { message = "网络已重命名" }) {
+    fun renameProfile(id: String, newName: String) = mutateGlobal(done = { message = "网络已重命名" }) {
         require(newName.isNotBlank()) { "请输入 Profile 名称" }
-        persistAndApply(repo.profile(id).copy(name = newName.trim()))
+        persistAndApply(id) { it.copy(name = newName.trim()) }
     }
 
-    fun setAutoConnectOnBoot(enabled: Boolean) = work { repo.autoConnectOnBoot = enabled }
+    fun setAutoConnectOnBoot(enabled: Boolean) = mutateGlobal { repo.autoConnectOnBoot = enabled }
+
+    fun setThemeMode(mode: ThemeMode) = mutateGlobal { repo.themeMode = mode }
 
     private fun sendToTunnel(action: String) {
         if (tunnel.value.status != TunnelStatus.RUNNING) {
@@ -131,36 +166,25 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
             .onFailure { error = it.message ?: it.javaClass.simpleName }
     }
 
-    fun addTrustedSsid(raw: String) {
+    fun addTrustedSsid(raw: String, onAdded: () -> Unit = {}) = updateTrustedSsids(onAdded) { current ->
         val ssid = raw.trim()
-        if (ssid.isEmpty() || ssid.equals("<unknown ssid>", ignoreCase = true)) {
-            message = "请输入有效的 Wi-Fi 名称"
-            return
-        }
-        if (ssid in trustedSsids) {
-            message = "此 Wi-Fi 已在受信任列表中"
-            return
-        }
-        if (trustedSsids.size >= MAX_TRUSTED_SSIDS) {
-            message = "最多添加 $MAX_TRUSTED_SSIDS 个受信任 Wi-Fi"
-            return
-        }
-        updateTrustedSsids(trustedSsids + ssid, "已添加受信任 Wi-Fi：$ssid")
+        require(ssid.isNotEmpty() && !ssid.equals("<unknown ssid>", true)) { "请输入有效的 Wi-Fi 名称" }
+        require(ssid !in current) { "此 Wi-Fi 已在受信任列表中" }
+        require(current.size < MAX_TRUSTED_SSIDS) { "最多添加 $MAX_TRUSTED_SSIDS 个受信任 Wi-Fi" }
+        current + ssid
     }
 
-    fun removeTrustedSsid(ssid: String) {
-        if (ssid !in trustedSsids) return
-        updateTrustedSsids(trustedSsids - ssid, "已移除受信任 Wi-Fi：$ssid")
-    }
+    fun removeTrustedSsid(ssid: String) = updateTrustedSsids { it - ssid }
 
-    private fun updateTrustedSsids(next: List<String>, toast: String) = work(done = { message = toast }) {
-        repo.trustedSsids = next
-        if (tunnel.value.status == TunnelStatus.RUNNING) {
-            app.startService(command(MeshVpnService.ACTION_SYNC_TRUSTED_SSIDS))
+    private fun updateTrustedSsids(done: () -> Unit = {}, change: (List<String>) -> List<String>) =
+        mutateGlobal(done = done) {
+            repo.trustedSsids = change(repo.trustedSsids)
+            if (tunnel.value.status == TunnelStatus.RUNNING) {
+                app.startService(command(MeshVpnService.ACTION_SYNC_TRUSTED_SSIDS))
+            }
         }
-    }
 
-    fun connect() = work {
+    fun connect() = mutateGlobal {
         val id = checkNotNull(repo.activeProfileId)
         val before = tunnel.value
         app.startForegroundService(command().putExtra(MeshVpnService.EXTRA_PROFILE_ID, id))
@@ -170,7 +194,7 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     fun join(name: String, nickname: String, input: String, address: String) {
         val file = manifest
         var result: Profile? = null
-        work(blocking = true, done = {
+        mutateGlobal(blocking = true, done = {
             receipt = result
             manifest = null
             page = Page.RECEIPT
@@ -182,7 +206,7 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
     fun import(uri: Uri) {
         manifest = null
         var data: String? = null
-        work(blocking = true, done = { manifest = data }) {
+        mutateGlobal(blocking = true, done = { manifest = data }) {
             val bytes = ByteArray(1024 * 1024 + 1)
             val count = checkNotNull(app.contentResolver.openInputStream(uri)).use { stream ->
                 var n = 0
@@ -198,25 +222,13 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    var excluded by mutableStateOf("")
-    var dnsInput by mutableStateOf("")
-    var ssidInput by mutableStateOf("")
     var message by mutableStateOf<String?>(null)
     var loadingApps by mutableStateOf(false)
         private set
     private var appsLoaded = false
 
-    val dirty get() = draft?.let {
-        val base = active?.let { p -> p.copy(splitTunnelPackages = p.splitTunnelPackages - selfPackage) }
-        it != base || excluded != it.excludedCidrs.joinToString(", ") || dnsInput.isNotBlank()
-    } ?: false
-
-    fun settings() {
-        draft = active?.let { it.copy(splitTunnelPackages = it.splitTunnelPackages - selfPackage) }
-        excluded = draft?.excludedCidrs?.joinToString(", ").orEmpty()
-        dnsInput = ""
-        page = Page.SETTINGS
-        if (draft == null || appsLoaded || loadingApps) return
+    fun loadAppsIfNeeded() {
+        if (appsLoaded || loadingApps) return
         loadingApps = true
         viewModelScope.launch {
             try {
@@ -239,43 +251,34 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun persistAndApply(next: Profile) {
-        val previous = repo.profile(next.id)
-        repo.update(next)
-        if (tunnel.value.profile?.id == next.id && tunnel.value.status == TunnelStatus.RUNNING) {
-            val applyId = TunnelStateHolder.nextApplyId()
+    private suspend fun persistAndApply(id: String, change: (Profile) -> Profile) {
+        if (tunnel.value.status == TunnelStatus.STARTING) {
+            check(withTimeoutOrNull(15000) { tunnel.first { it.status != TunnelStatus.STARTING } } != null) {
+                "VPN 仍在启动，请稍后重试"
+            }
+        }
+        withContext(NonCancellable) {
+            val previous = synchronized(repo) {
+                val current = repo.profile(id)
+                val next = change(current)
+                if (next == current) return@withContext
+                repo.update(next)
+                current
+            }
+            val state = tunnel.value
+            if (state.profile?.id != id || state.status != TunnelStatus.RUNNING) return@withContext
             val result = try {
-                app.startService(
-                    command(MeshVpnService.ACTION_APPLY)
-                        .putExtra(MeshVpnService.EXTRA_PROFILE_ID, next.id)
-                        .putExtra(MeshVpnService.EXTRA_APPLY_ID, applyId)
-                )
-                withTimeoutOrNull(10000) {
-                    TunnelStateHolder.applyResult.first { it?.id == applyId && it.profileId == next.id }
-                }
-            } catch (e: Throwable) {
+                applySettings(id, 10000)
+            } catch (e: Exception) {
                 repo.update(previous)
                 throw e
             }
             if (result == null) {
                 repo.update(previous)
-                val rollbackId = TunnelStateHolder.nextApplyId()
-                val rollbackResult = runCatching {
-                    app.startService(
-                        command(MeshVpnService.ACTION_APPLY)
-                            .putExtra(MeshVpnService.EXTRA_PROFILE_ID, previous.id)
-                            .putExtra(MeshVpnService.EXTRA_APPLY_ID, rollbackId)
-                    )
-                    withTimeoutOrNull(5000) {
-                        TunnelStateHolder.applyResult.first { it?.id == rollbackId && it.profileId == previous.id }
-                    }
-                }.getOrNull()
-                if (rollbackResult != null && rollbackResult.error == null) {
-                    error("应用配置超时，已回滚至原配置")
-                } else {
-                    val detail = rollbackResult?.error?.let { "：$it" }.orEmpty()
-                    error("应用配置超时，且无法确认运行中 VPN 已恢复原配置$detail，请检查连接状态或重新连接")
-                }
+                val rollback = runCatching { applySettings(id, 5000) }.getOrNull()
+                if (rollback != null && rollback.error == null) error("应用配置超时，已回滚至原配置")
+                val detail = rollback?.error?.let { "：$it" }.orEmpty()
+                error("应用配置超时，且无法确认运行中 VPN 已恢复原配置$detail，请检查连接状态或重新连接")
             }
             if (result.error != null) {
                 repo.update(previous)
@@ -284,68 +287,120 @@ class MeshViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun save() {
-        val profile = draft ?: return
-        if (dnsInput.isNotBlank()) {
-            message = "请先添加或清空 DNS 输入"
-            return
-        }
-        val input = excluded
-        work(done = {
-            val saved = checkNotNull(active)
-            if (draft == profile) draft = saved
-            if (excluded == input) excluded = saved.excludedCidrs.joinToString(", ")
-            val state = tunnel.value
-            val running = state.profile
-            val reconnect = state.status == TunnelStatus.RUNNING && running?.id == saved.id &&
-                (saved.allowRelay != running.allowRelay || saved.excludedCidrs != running.excludedCidrs)
-            message = if (reconnect) "已保存，重连后生效" else "网络设置已保存"
-        }) {
-            val cidrs = input.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
-            persistAndApply(profile.checked().copy(excludedCidrs = normalizeExcludedCidrs(cidrs)))
+    private suspend fun applySettings(id: String, timeoutMs: Long): ApplyResult? {
+        val applyId = TunnelStateHolder.nextApplyId()
+        app.startService(command(MeshVpnService.ACTION_APPLY)
+            .putExtra(MeshVpnService.EXTRA_PROFILE_ID, id)
+            .putExtra(MeshVpnService.EXTRA_APPLY_ID, applyId))
+        return withTimeoutOrNull(timeoutMs) {
+            TunnelStateHolder.applyResult.first { it?.id == applyId && it.profileId == id }
         }
     }
 
-    fun refreshBypass(profile: Profile, id: String?) {
-        var updates = emptyMap<String, BypassRuleSource>()
-        work(done = {
-            draft?.takeIf { it.id == profile.id }?.let { current ->
-                draft = current.copy(bypassRuleSources = current.bypassRuleSources.map {
-                    updates[it.id]?.copy(enabled = it.enabled) ?: it
-                })
+    fun setAllowRelay(enabled: Boolean) = mutateProfile { it.copy(allowRelay = enabled) }
+
+    fun addExcludedCidrs(rawInput: String, onAdded: () -> Unit = {}) = mutateProfile(done = onAdded) {
+        val cidrs = splitEntries(rawInput)
+        require(cidrs.isNotEmpty()) { "请输入排除路径网段" }
+        it.copy(excludedCidrs = normalizeExcludedCidrs(it.excludedCidrs + cidrs))
+    }
+
+    fun removeExcludedCidr(cidr: String) = mutateProfile {
+        it.copy(excludedCidrs = normalizeExcludedCidrs(it.excludedCidrs - cidr))
+    }
+
+    fun setDnsEnabled(enabled: Boolean) {
+        var closedExit = false
+        mutateProfile(done = { if (closedExit) message = "已关闭全局出口节点" }) {
+            closedExit = enabled && it.exitNodeId != null
+            it.copy(dnsEnabled = enabled, exitNodeId = if (enabled) null else it.exitNodeId)
+        }
+    }
+
+    fun addDnsUpstream(ip: String, onAdded: () -> Unit = {}) = mutateProfile(done = onAdded) {
+        val entries = splitEntries(ip)
+        require(entries.isNotEmpty() && entries.all(::validDns)) { "请输入有效的 DNS 服务器 IP" }
+        it.copy(dnsUpstreams = (it.dnsUpstreams + entries).distinct())
+    }
+
+    fun removeDnsUpstream(ip: String) = mutateProfile { it.copy(dnsUpstreams = it.dnsUpstreams - ip) }
+
+    fun applySplitTunnel(mode: SplitTunnelMode, packages: Set<String>, onDone: () -> Unit) {
+        if (applyingSplitTunnel) return
+        applyingSplitTunnel = true
+        mutateProfile(done = onDone, finished = { applyingSplitTunnel = false }) {
+            it.copy(splitTunnelMode = mode, splitTunnelPackages = packages)
+        }
+    }
+
+    fun setBypassPrivate(enabled: Boolean) = mutateProfile { it.copy(bypassPrivateCidrs = enabled) }
+
+    fun setBypassSourceEnabled(id: String, enabled: Boolean) = mutateProfile { profile ->
+        profile.copy(bypassRuleSources = profile.bypassRuleSources.map {
+            if (it.id == id) it.copy(enabled = enabled) else it
+        })
+    }
+
+    fun addBypassSource(source: BypassRuleSource) = mutateProfile(
+        done = { active?.let { refreshBypass(it.id, source.id) } }
+    ) { it.copy(bypassRuleSources = it.bypassRuleSources + source) }
+
+    fun removeBypassSource(id: String) {
+        val profileId = active?.id ?: return
+        mutateGlobal {
+            persistAndApply(profileId) { profile ->
+                profile.copy(bypassRuleSources = profile.bypassRuleSources.filterNot { it.id == id })
             }
-        }) {
-            val store = BypassRuleStore(app.filesDir)
-            updates = profile.bypassRuleSources.filter { if (id == null) it.enabled else it.id == id }
-                .associate { it.id to store.fetchAndCache(it) }
-            val saved = repo.profile(profile.id)
-            val sources = saved.bypassRuleSources.map { updates[it.id]?.copy(enabled = it.enabled) ?: it }
-            if (sources != saved.bypassRuleSources) persistAndApply(saved.copy(bypassRuleSources = sources))
-        }
-    }
-
-    fun saveBypass(profile: Profile, manual: String, close: () -> Unit) {
-        work(done = {
-            val saved = checkNotNull(active)
-            draft = draft?.copy(bypassManualCidrs = saved.bypassManualCidrs,
-                bypassPrivateCidrs = saved.bypassPrivateCidrs, bypassRuleSources = saved.bypassRuleSources)
-            message = "直连规则已保存"
-            close()
-        }) {
-            val cidrs = uniffi.mesh_android_ffi.normalizeBypassCidrs(listOf(manual))
-            persistAndApply(repo.profile(profile.id).copy(bypassManualCidrs = cidrs,
-                bypassPrivateCidrs = profile.bypassPrivateCidrs, bypassRuleSources = profile.bypassRuleSources))
             BypassRuleStore(app.filesDir).pruneUnused(repo.list().flatMap { it.bypassRuleSources }.map { it.id }.toSet())
         }
     }
 
+    fun refreshBypass(profileId: String, sourceId: String?) {
+        bypassDownloads++
+        viewModelScope.launch {
+            try {
+                val sources = settingsMutex.withLock {
+                    withContext(Dispatchers.IO) {
+                        repo.profile(profileId).bypassRuleSources.filter {
+                            if (sourceId == null) it.enabled else it.id == sourceId
+                        }
+                    }
+                }
+                if (sources.isEmpty()) return@launch
+                val updates = withContext(Dispatchers.IO) {
+                    val store = BypassRuleStore(app.filesDir)
+                    sources.associate { it.id to store.fetchAndCache(it) }
+                }
+                mutateGlobal {
+                    persistAndApply(profileId) { current ->
+                        current.copy(bypassRuleSources = current.bypassRuleSources.map {
+                            updates[it.id]?.copy(enabled = it.enabled) ?: it
+                        })
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message ?: "更新规则集失败"
+            } finally {
+                bypassDownloads--
+            }
+        }
+    }
+
+    fun saveBypass(profile: Profile, manual: String, close: () -> Unit) =
+        mutateProfile(profile.id, done = {
+            message = "直连规则已保存"
+            close()
+        }) {
+            it.copy(bypassManualCidrs = uniffi.mesh_android_ffi.normalizeBypassCidrs(listOf(manual)))
+        }
+
     fun setExitNode(profileId: String, nodeId: String?) {
-        val disableDns = nodeId != null && active?.dnsEnabled == true
-        work(done = { if (disableDns) message = "已关闭本地 DNS" }) {
-            val current = checkNotNull(active)
-            require(current.id == profileId) { "当前网络已切换，请重试" }
-            val next = current.copy(exitNodeId = nodeId, dnsEnabled = nodeId == null && current.dnsEnabled)
-            persistAndApply(next.checked())
+        var closedDns = false
+        mutateProfile(profileId, done = { if (closedDns) message = "已关闭本地 DNS" }) {
+            closedDns = nodeId != null && it.dnsEnabled
+            it.copy(exitNodeId = nodeId, dnsEnabled = nodeId == null && it.dnsEnabled)
         }
     }
 }

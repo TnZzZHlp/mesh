@@ -1,155 +1,198 @@
 package io.mesh.android.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.ui.unit.dp
+import io.mesh.android.vpn.TunnelState
+import io.mesh.android.vpn.TunnelStatus
+
+private data class Tab(val page: Page, val label: String, val active: ImageVector, val idle: ImageVector)
 
 private val tabs = listOf(
-    Triple(Page.HOME, "连接", Icons.Default.PowerSettingsNew),
-    Triple(Page.DIAGNOSTICS, "节点", Icons.Default.Hub),
-    Triple(Page.SETTINGS, "设置", Icons.Default.Settings)
+    Tab(Page.HOME, "连接", Icons.Filled.Shield, Icons.Outlined.Shield),
+    Tab(Page.DIAGNOSTICS, "节点", Icons.Filled.Hub, Icons.Outlined.Hub),
+    Tab(Page.SETTINGS, "设置", Icons.Filled.Settings, Icons.Outlined.Settings)
 )
 
+private val Page.primary get() = tabs.any { it.page == this }
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun MeshApp(vm: MeshViewModel = viewModel(), autoConnectTrigger: Int = 0) {
+fun MeshApp(vm: MeshViewModel, autoConnectTrigger: Int = 0) {
     val state by vm.tunnel.collectAsState()
     var pendingAutoConnect by remember { mutableIntStateOf(0) }
+    val page = vm.page
+    val snackbar = remember { SnackbarHostState() }
+    val tabState = rememberSaveableStateHolder()
+    var networks by remember { mutableStateOf(false) }
+
+    fun navigate(target: Page) {
+        if (vm.blockingBusy || target == vm.page) return
+        if (vm.page == Page.JOIN) vm.manifest = null
+        vm.page = target
+    }
+
     LaunchedEffect(autoConnectTrigger) {
         if (autoConnectTrigger > 0) {
+            networks = false
             vm.page = Page.HOME
             pendingAutoConnect = autoConnectTrigger
         }
     }
-    val page = vm.page
-    val primary = tabs.any { it.first == page }
-    val snackbar = remember { SnackbarHostState() }
-    var networks by remember { mutableStateOf(false) }
-    var discardTo by remember { mutableStateOf<Page?>(null) }
-
-    fun navigate(target: Page, discard: Boolean = false) {
-        if (vm.blockingBusy || target == page) return
-        val leavingSettings = (page == Page.SETTINGS || page == Page.APP_PICKER) &&
-            target != Page.SETTINGS && target != Page.APP_PICKER
-        if (!discard && leavingSettings && vm.dirty) {
-            discardTo = target
-            return
-        }
-        if (page == Page.JOIN) vm.manifest = null
-        if (target == Page.SETTINGS && page != Page.APP_PICKER) vm.settings()
-        else vm.page = target
-    }
-
-    LaunchedEffect(vm.joinUri, vm.working) {
-        if (vm.joinUri != null && !vm.working) {
+    LaunchedEffect(vm.joinUri, vm.blockingBusy, page) {
+        if (vm.joinUri != null && !vm.blockingBusy && page != Page.APP_PICKER) {
             pendingAutoConnect = 0
             networks = false
             vm.manifest = null
             navigate(Page.JOIN)
         }
     }
-
-    val back = { navigate(if (page == Page.APP_PICKER) Page.SETTINGS else Page.HOME) }
-    BackHandler(page != Page.HOME || vm.blockingBusy, back)
+    val back = { navigate(Page.HOME) }
+    BackHandler((page != Page.HOME && page != Page.APP_PICKER) || vm.blockingBusy, back)
     LaunchedEffect(vm.message) {
         val message = vm.message ?: return@LaunchedEffect
         snackbar.currentSnackbarData?.dismiss()
         snackbar.showSnackbar(message)
         vm.message = null
     }
+
     Scaffold(
         modifier = Modifier.imePadding(),
         snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            Box(contentAlignment = Alignment.BottomCenter) {
-                MeshTopBar(vm, page, primary, back, state.changing) { networks = true }
-                if (vm.working && !vm.blockingBusy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
-            }
-        },
         bottomBar = {
-            if (primary) NavigationBar {
-                tabs.forEach { (target, label, icon) ->
-                    NavigationBarItem(page == target, { navigate(target) },
-                        icon = { Icon(icon, null) }, label = { Text(label) })
-                }
-            }
+            if (page.primary && !WindowInsets.isImeVisible) BottomTabs(page, ::navigate)
         }
     ) { padding ->
-        AnimatedContent(page, Modifier.padding(padding).consumeWindowInsets(padding).fillMaxSize(), label = "页面") {
-            when (it) {
-                Page.HOME -> Home(vm, state, pendingAutoConnect) { pendingAutoConnect = 0 }
-                Page.JOIN -> PageColumn { Onboarding(vm) }
-                Page.RECEIPT -> vm.receipt?.let { profile -> Receipt(vm, profile) { navigate(Page.HOME) } }
-                Page.DIAGNOSTICS -> Diagnostics(vm, state)
-                Page.SETTINGS -> {
-                    DisposableEffect(Unit) {
-                        onDispose {
-                            if (vm.page != Page.SETTINGS && vm.page != Page.APP_PICKER) vm.draft = null
-                        }
+        AnimatedContent(page, Modifier.padding(padding).consumeWindowInsets(padding).fillMaxSize(),
+            label = "页面", transitionSpec = {
+                (if (initialState.primary && targetState.primary) {
+                    fadeIn(tween(160)) togetherWith fadeOut(tween(160))
+                } else {
+                    val direction = if (targetState.primary) AnimatedContentTransitionScope.SlideDirection.Right
+                        else AnimatedContentTransitionScope.SlideDirection.Left
+                    slideIntoContainer(direction, tween(250, easing = MeshEaseOut)) togetherWith
+                        slideOutOfContainer(direction, tween(250, easing = MeshEaseOut))
+                }).using(null)
+            }) { target ->
+            Column(Modifier.fillMaxSize()) {
+                if (target != Page.APP_PICKER) {
+                    Box(contentAlignment = Alignment.BottomCenter) {
+                        MeshTopBar(vm, target, state, back) { networks = true }
+                        TopBarDivider(vm.working && !vm.blockingBusy)
                     }
-                    Settings(vm, state)
                 }
-                Page.APP_PICKER -> AppPicker(vm)
+                if (target.primary) tabState.SaveableStateProvider(target) {
+                    when (target) {
+                        Page.HOME -> Home(vm, state, pendingAutoConnect) { pendingAutoConnect = 0 }
+                        Page.DIAGNOSTICS -> Diagnostics(vm, state)
+                        else -> Settings(vm, state)
+                    }
+                } else when (target) {
+                    Page.JOIN -> PageColumn { Onboarding(vm) }
+                    Page.RECEIPT -> vm.receipt?.let { Receipt(vm, it, back) }
+                    Page.APP_PICKER -> AppPicker(vm)
+                    else -> Unit
+                }
             }
         }
     }
-    if (networks) ProfileSheet(vm, !state.changing && !vm.working) { networks = false }
-    discardTo?.let { target ->
-        val cancel = {
-            if (target == Page.JOIN) vm.joinUri = null
-            discardTo = null
-        }
-        AlertDialog(onDismissRequest = cancel, title = { Text("放弃未保存的修改？") },
-            dismissButton = { TextButton(cancel) { Text("继续编辑") } },
-            confirmButton = { TextButton({ discardTo = null; navigate(target, true) }) { Text("放弃修改") } })
-    }
+    if (networks) ProfileSheet(vm, !state.changing && !vm.blockingBusy) { networks = false }
     Feedback(vm)
+}
+
+@Composable
+internal fun TopBarDivider(syncing: Boolean) {
+    if (syncing) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+    else HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+}
+
+@Composable
+private fun BottomTabs(page: Page, navigate: (Page) -> Unit) {
+    Column {
+        HorizontalDivider()
+        NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
+            tabs.forEach { tab ->
+                val selected = page == tab.page
+                NavigationBarItem(selected, { navigate(tab.page) },
+                    icon = { Icon(if (selected) tab.active else tab.idle, null) },
+                    label = { Text(tab.label) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
+                    ))
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MeshTopBar(
-    vm: MeshViewModel, page: Page, primary: Boolean, back: () -> Unit, changing: Boolean, networks: () -> Unit
-) {
-    val enabled = !changing && !vm.working
+private fun MeshTopBar(vm: MeshViewModel, page: Page, state: TunnelState, back: () -> Unit, networks: () -> Unit) {
+    val enabled = !state.changing && !vm.blockingBusy
     TopAppBar(
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
         navigationIcon = {
-            if (!primary) IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+            if (!page.primary) IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
         },
         title = {
-            if (page == Page.HOME) {
-                Row(Modifier.clickable(enabled = enabled, onClick = networks), verticalAlignment = Alignment.CenterVertically) {
-                    Text(vm.active?.name ?: "Mesh", Modifier.weight(1f, false), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Icon(Icons.Default.ArrowDropDown, "切换网络")
-                }
-            } else Text(when (page) {
+            if (page == Page.HOME) NetworkSwitcherPill(vm, state, enabled, networks)
+            else Text(when (page) {
                 Page.JOIN -> "加入网络"
                 Page.RECEIPT -> "入网回执"
                 Page.SETTINGS -> "网络设置"
-                Page.APP_PICKER -> "选择应用"
                 else -> "节点与路径"
             })
         },
         actions = {
-            when (page) {
-                Page.SETTINGS -> TextButton(vm::save, enabled = vm.dirty && enabled) { Text("保存") }
-                Page.APP_PICKER -> Text("已选 ${vm.draft?.splitTunnelPackages?.size ?: 0}", Modifier.padding(end = 16.dp))
-                else -> Unit
+            if (page == Page.HOME) IconButton({ vm.page = Page.JOIN }, enabled = enabled) {
+                Icon(Icons.Default.Add, "加入新网络", tint = MaterialTheme.colorScheme.primary)
             }
         }
     )
+}
+
+@Composable
+private fun NetworkSwitcherPill(vm: MeshViewModel, state: TunnelState, enabled: Boolean, show: () -> Unit) {
+    val active = vm.active
+    val tone = when {
+        state.changing || state.vpnPaused -> Tone.Warning
+        state.status == TunnelStatus.ERROR -> Tone.Error
+        active != null && state.running(active.id) -> Tone.Connected
+        else -> Tone.Neutral
+    }
+    Surface(onClick = show, enabled = enabled, shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .7f))) {
+        Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            StatusDot(tone)
+            Column(Modifier.weight(1f, fill = false)) {
+                Text(active?.name ?: "Mesh", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                active?.nickname?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Icon(Icons.Default.ExpandMore, "切换网络", Modifier.size(20.dp))
+        }
+    }
 }
 
 @Composable

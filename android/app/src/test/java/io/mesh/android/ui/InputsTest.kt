@@ -41,6 +41,24 @@ class InputsTest {
         }
     }
 
+    @Test fun pastedEntriesAcceptMixedSeparatorsAndRemoveDuplicates() {
+        assertEquals(listOf("10.0.0.0/8", "fd00::/8", "192.168.0.0/16"),
+            splitEntries("10.0.0.0/8， fd00::/8\r\n192.168.0.0/16, 10.0.0.0/8, "))
+    }
+
+    @Test fun excludedCidrsRejectInvalidAddressesAndPrefixesInAnyEntry() {
+        for (invalid in listOf("10.0.0.1", "256.0.0.1/24", "host/8", "10.0.0.1/33", "::/129", "::/-1", "fd00::/1/2")) {
+            assertNotNull(invalid, excludedCidrError("10.0.0.0/8，$invalid", emptyList()))
+        }
+        assertNull(excludedCidrError("0.0.0.0/0,10.0.0.1/32\n::/0，fd00::1/128", emptyList()))
+    }
+
+    @Test fun excludedCidrsCompareNormalizedNetworksAndAllowPartialDuplicates() {
+        val saved = listOf("192.168.1.0/24", "fd00::/64")
+        assertNotNull(excludedCidrError("192.168.1.42/24,FD00:0::2/64", saved))
+        assertNull(excludedCidrError("fd00::/64,192.168.2.0/24", saved))
+    }
+
     @Test fun upstreamMustBeUnicastLiteralOutsideLocalResolver() {
         for (ip in listOf("1.1.1.1", "2001:4860:4860::8888")) assertTrue(ip, validDns(ip))
         for (ip in listOf("::", "0.0.0.0", "169.254.203.53", "ff02::1", "224.0.0.1", "1.1.1",
