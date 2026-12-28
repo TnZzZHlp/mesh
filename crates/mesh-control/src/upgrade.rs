@@ -810,6 +810,21 @@ impl ControlStore {
         let Some(j) = jobs(&c, n, true)?.into_iter().next() else {
             return Ok(None);
         };
+        if c.execute(
+            "UPDATE upgrade_job_targets SET phase='Failed'
+             WHERE job=? AND phase IN ('Switching','HealthChecking') AND issued IS NOT NULL
+             AND node IN (SELECT node FROM node_upgrade_status WHERE net=?
+                          AND json_extract(body,'$.updated_at') < ?)",
+            params![j.id, n, now() - 120],
+        )? > 0
+        {
+            c.execute(
+                "UPDATE upgrade_jobs SET status='PausedOnFailure' WHERE id=?",
+                [j.id],
+            )?;
+            c.commit()?;
+            return Ok(None);
+        }
         let Some(t) = j
             .targets
             .iter()
@@ -1065,7 +1080,8 @@ mod tests {
                 detail: String::new(),
                 updated_at: Utc::now().timestamp_millis()
                     + i64::from(active_job_id.is_some())
-                    + i64::from(phase == UpgradePhase::RolledBack),
+                    + i64::from(phase == UpgradePhase::Failed)
+                    + 2 * i64::from(phase == UpgradePhase::RolledBack),
                 controller: i == 3,
                 relay: i == 2,
                 exit_node: None,
@@ -1116,6 +1132,28 @@ mod tests {
         assert_eq!(poll(a).unwrap().drain_wait_secs, 0);
         report(1, UpgradePhase::Idle, Some(job));
         assert_eq!(poll(b).unwrap().drain_wait_secs, 6);
+        report(2, UpgradePhase::Switching, Some(job));
+        assert!(poll(c).is_none());
+        assert_eq!(
+            store.upgrade_overview(&n).unwrap().jobs[0].status,
+            "Running"
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE node_upgrade_status SET body=json_set(body,'$.updated_at',?) WHERE node=?",
+                params![now() - 121, b.to_hex()],
+            )
+            .unwrap();
+        assert!(poll(c).is_none());
+        assert_eq!(
+            store.upgrade_overview(&n).unwrap().jobs[0].targets[1].phase,
+            "Failed"
+        );
+        store.resume_upgrade(&n, job).unwrap();
+        assert!(poll(b).is_some());
         report(2, UpgradePhase::Failed, Some(job));
         assert!(poll(c).is_none());
         assert_eq!(

@@ -60,7 +60,8 @@ impl Agent {
         self.report(UpgradePhase::Downloading).await?;
         let (stage, m, current_hash) = downloader::stage(self, &d, &exe).await?;
         let previous_hash = Some(downloader::digest(&exe).await?);
-        if d.drain_wait_secs > 0 || self.status.relay {
+        let unchanged = previous_hash == Some(current_hash);
+        if !unchanged && (d.drain_wait_secs > 0 || self.status.relay) {
             self.report(UpgradePhase::Draining).await?;
             node.enter_drain_mode().await?;
             tokio::time::sleep(Duration::from_secs(d.drain_wait_secs.into())).await;
@@ -73,6 +74,22 @@ impl Agent {
                 == Some(&d),
             "rollout paused or changed"
         );
+        if unchanged {
+            let installed = health::Installed {
+                seq: m.release_seq,
+                current_hash: Some(current_hash),
+                version: m.version,
+                previous_version: self.status.version.clone(),
+                previous_hash,
+            };
+            health::save(&self.dir.join("installed.json"), &installed)?;
+            self.status.version = installed.version.clone();
+            self.installed = installed;
+            if let Err(e) = self.report(UpgradePhase::Idle).await {
+                tracing::warn!(%e, "upgrade acknowledgement deferred to next poll");
+            }
+            return Ok(());
+        }
         let peers = node.has_peer().await;
         self.report(UpgradePhase::Switching).await?;
         let started_at = chrono::Utc::now().timestamp();
