@@ -92,6 +92,7 @@ async fn warm(
         node.detach_tun().await?;
         state.peer_tx_seqs = node.export_handover_state().await.peer_tx_seqs;
         health::save(path, &state)?;
+        tun.detach_extra_queues()?;
         let tun_fd = tun.handover_fd();
         let mut socket = tokio::task::spawn_blocking(move || -> Result<UnixStream> {
             mesh_transport::rights::send(&socket, tun_fd)?;

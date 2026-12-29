@@ -221,6 +221,7 @@ impl PeerSession {
         let mut hello = self.build_peer_hello(mtu);
         hello.conn_nonce = nonce;
         hello.capabilities |= mesh_protocol::gso::CAP_TCP_GSO
+            | mesh_protocol::gso::CAP_TCP_GSO_V6
             | CAP_TCP_MULTI_LANE
             | CAP_TCP_DATA_LANE
             | ((slot as u32) << SLOT_SHIFT);

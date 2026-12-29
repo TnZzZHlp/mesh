@@ -187,8 +187,14 @@ pub struct MeshTun {
     #[cfg(target_os = "windows")]
     if_luid: u64,
     dev: AsyncDevice,
+    #[cfg(target_os = "linux")]
+    extra_devs: Vec<AsyncDevice>,
+    #[cfg(target_os = "linux")]
+    extra_queues_detached: AtomicBool,
     offload_enabled: bool,
     reader: AsyncMutex<RecvBatch>,
+    #[cfg(target_os = "linux")]
+    extra_readers: Vec<AsyncMutex<RecvBatch>>,
     #[cfg(target_os = "linux")]
     writer: AsyncMutex<Option<GroWriter>>,
     name: String,
@@ -229,7 +235,28 @@ impl MeshTun {
         policy.v4 = exit_v4;
         policy.v6 = exit_v6;
     }
+    pub fn detach_extra_queues(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if self.extra_devs.is_empty()
+            || self.extra_queues_detached.swap(true, Ordering::AcqRel)
+        {
+            return Ok(());
+        }
+        // Linux TUNSETQUEUE = _IOW('T', 217, int) = 0x400454d9, IFF_DETACH_QUEUE = 0x0400.
+        const TUNSETQUEUE: libc::c_ulong = 0x4004_54d9;
+        const IFF_DETACH_QUEUE: libc::c_short = 0x0400;
+        for q in &self.extra_devs {
+            let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+            ifr.ifr_ifru.ifru_flags = IFF_DETACH_QUEUE;
+            if unsafe { libc::ioctl(q.as_raw_fd(), TUNSETQUEUE as _, &ifr) } < 0 {
+                self.extra_queues_detached.store(false, Ordering::Release);
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
     pub fn detach_for_handover(&self) {
+        let _ = self.detach_extra_queues();
         self.detached.store(true, Ordering::Release)
     }
     pub fn handover_fd(&self) -> i32 {
@@ -237,6 +264,7 @@ impl MeshTun {
         self.dev.as_raw_fd()
     }
     pub fn prepare_fd_for_handover(&self) -> Result<i32, TunError> {
+        self.detach_extra_queues()?;
         let fd = self.handover_fd();
         Self::set_cloexec(fd, false)?;
         Ok(fd)
@@ -261,11 +289,29 @@ impl MeshTun {
         if dev.name()? != cfg.name {
             return Err(io::Error::other("wrong TUN name").into());
         }
+        let target_queues = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        let mut extra_devs = Vec::new();
+        let mut extra_readers = Vec::new();
+        for _ in 1..target_queues {
+            match dev.try_clone() {
+                Ok(q) => {
+                    extra_devs.push(q);
+                    extra_readers.push(AsyncMutex::new(RecvBatch::new(cfg.mtu, offload_enabled)));
+                }
+                Err(_) => break,
+            }
+        }
         Ok(Self {
             dev,
+            extra_devs,
+            extra_queues_detached: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             offload_enabled,
             reader: AsyncMutex::new(RecvBatch::new(cfg.mtu, offload_enabled)),
+            extra_readers,
             writer: AsyncMutex::new(None),
             name: cfg.name.clone(),
             local_ips: Mutex::new(cfg.ips.clone()),
@@ -320,21 +366,69 @@ impl MeshTun {
             builder
         };
         #[cfg(target_os = "linux")]
-        let result = match builder().offload(true).build_async() {
-            Ok(dev) if dev.tcp_gso() => {
-                tracing::info!(udp_gso = dev.udp_gso(), "enabled TUN offload");
-                Ok((dev, true))
-            }
-            attempt => {
-                drop(attempt);
-                warn!("TUN offload unavailable, retrying without virtio header");
-                builder().build_async().map(|dev| (dev, false))
+        let target_queues = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        #[cfg(target_os = "linux")]
+        let result = {
+            let mq_attempt = if target_queues > 1 {
+                Some(builder().offload(true).multi_queue(true).build_async())
+            } else {
+                None
+            };
+            match mq_attempt {
+                Some(Ok(dev)) if dev.tcp_gso() => {
+                    tracing::info!(
+                        udp_gso = dev.udp_gso(),
+                        queues = target_queues,
+                        "enabled multi-queue TUN offload"
+                    );
+                    Ok((dev, true, true))
+                }
+                attempt => {
+                    drop(attempt);
+                    match builder().offload(true).build_async() {
+                        Ok(dev) if dev.tcp_gso() => {
+                            tracing::info!(udp_gso = dev.udp_gso(), "enabled TUN offload");
+                            Ok((dev, true, false))
+                        }
+                        attempt => {
+                            drop(attempt);
+                            warn!("TUN offload unavailable, retrying without virtio header");
+                            builder().build_async().map(|dev| (dev, false, false))
+                        }
+                    }
+                }
             }
         };
         #[cfg(not(target_os = "linux"))]
-        let result = builder().build_async().map(|dev| (dev, false));
-        let (dev, offload_enabled) = result
+        let result = builder().build_async().map(|dev| (dev, false, false));
+        let (dev, offload_enabled, multi_queue) = result
             .map_err(|e| TunError::Device(format!("failed to create TUN '{}': {e}", cfg.name)))?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = multi_queue;
+        #[cfg(target_os = "linux")]
+        let (extra_devs, extra_readers) = {
+            let mut devs = Vec::new();
+            let mut readers = Vec::new();
+            if multi_queue {
+                for _ in 1..target_queues {
+                    match dev.try_clone() {
+                        Ok(q) => {
+                            devs.push(q);
+                            readers
+                                .push(AsyncMutex::new(RecvBatch::new(effective_mtu, offload_enabled)));
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "failed to clone TUN multi-queue fd");
+                            break;
+                        }
+                    }
+                }
+            }
+            (devs, readers)
+        };
 
         let actual_name = dev.name().unwrap_or_else(|_| cfg.name.clone());
         #[cfg(target_os = "windows")]
@@ -373,9 +467,15 @@ impl MeshTun {
 
         Ok(Self {
             dev,
+            #[cfg(target_os = "linux")]
+            extra_devs,
+            #[cfg(target_os = "linux")]
+            extra_queues_detached: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             offload_enabled,
             reader: AsyncMutex::new(RecvBatch::new(effective_mtu, offload_enabled)),
+            #[cfg(target_os = "linux")]
+            extra_readers,
             #[cfg(target_os = "linux")]
             writer: AsyncMutex::new(None),
             name: actual_name,
@@ -427,8 +527,14 @@ impl MeshTun {
         Ok(Self {
             detached: AtomicBool::new(false),
             dev: unsafe { AsyncDevice::from_fd(fd.into_raw_fd())? },
+            #[cfg(target_os = "linux")]
+            extra_devs: Vec::new(),
+            #[cfg(target_os = "linux")]
+            extra_queues_detached: AtomicBool::new(false),
             offload_enabled: false,
             reader: AsyncMutex::new(RecvBatch::new(mtu, false)),
+            #[cfg(target_os = "linux")]
+            extra_readers: Vec::new(),
             #[cfg(target_os = "linux")]
             writer: AsyncMutex::new(None),
             name: "external".into(),
@@ -657,17 +763,85 @@ impl MeshTun {
         self.offload_enabled
     }
 
+    pub fn queue_count(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            1 + self.extra_devs.len()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            1
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn queue_dev(&self, queue: usize) -> &AsyncDevice {
+        if queue == 0 || self.extra_devs.is_empty() {
+            &self.dev
+        } else {
+            let idx = queue % (1 + self.extra_devs.len());
+            if idx == 0 {
+                &self.dev
+            } else {
+                &self.extra_devs[idx - 1]
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn queue_index_for_packet(&self, pkt: &[u8]) -> usize {
+        let total = 1 + self.extra_devs.len();
+        if total <= 1 {
+            return 0;
+        }
+        let ip = mesh_protocol::gso::ip_payload(pkt);
+        if ip.len() >= 24 && (ip[0] >> 4) == 4 {
+            let ihl = usize::from(ip[0] & 0x0f) * 4;
+            if ip.len() >= ihl + 4 {
+                let ports = u32::from_ne_bytes([
+                    ip[ihl],
+                    ip[ihl + 1],
+                    ip[ihl + 2],
+                    ip[ihl + 3],
+                ]);
+                return (ports.wrapping_mul(0x9e37_79b1) >> 24) as usize % total;
+            }
+        } else if ip.len() >= 44 && (ip[0] >> 4) == 6 {
+            let ports = u32::from_ne_bytes([ip[40], ip[41], ip[42], ip[43]]);
+            return (ports.wrapping_mul(0x9e37_79b1) >> 24) as usize % total;
+        }
+        0
+    }
+
     pub async fn recv_batch(&self) -> io::Result<MutexGuard<'_, RecvBatch>> {
         self.recv_with_gso(|_, _| false).await
     }
 
     pub async fn recv_with_gso(
         &self,
+        accept: impl FnMut(&mut Vec<u8>, usize) -> bool,
+    ) -> io::Result<MutexGuard<'_, RecvBatch>> {
+        self.recv_with_gso_on(0, accept).await
+    }
+
+    pub async fn recv_with_gso_on(
+        &self,
+        queue: usize,
         mut accept: impl FnMut(&mut Vec<u8>, usize) -> bool,
     ) -> io::Result<MutexGuard<'_, RecvBatch>> {
         #[cfg(not(target_os = "linux"))]
-        let _ = &mut accept;
-        let mut reader = self.reader.lock().await;
+        let _ = (&mut accept, queue);
+        #[cfg(target_os = "linux")]
+        let (dev, reader_lock) = if queue == 0 || queue > self.extra_devs.len() {
+            (&self.dev, &self.reader)
+        } else {
+            (&self.extra_devs[queue - 1], &self.extra_readers[queue - 1])
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (dev, reader_lock) = (&self.dev, &self.reader);
+        let mut reader = reader_lock.lock().await;
         let batch = &mut *reader;
         while batch.pending.is_empty() {
             #[cfg(target_os = "linux")]
@@ -680,14 +854,17 @@ impl MeshTun {
                     let n = if let Some(n) = batch.deferred.take() {
                         n
                     } else if end == 0 && gso_accepted == 0 {
-                        self.dev.recv(&mut batch.original[HEADROOM..]).await?
-                    } else if let Ok(n) = self.dev.try_recv(&mut batch.original[HEADROOM..]) {
+                        dev.recv(&mut batch.original[HEADROOM..]).await?
+                    } else if let Ok(n) = dev.try_recv(&mut batch.original[HEADROOM..]) {
                         n
                     } else {
                         break;
                     };
                     if n >= VIRTIO_NET_HDR_LEN
-                        && batch.original[HEADROOM + 1] == tun_rs::VIRTIO_NET_HDR_GSO_TCPV4
+                        && matches!(
+                            batch.original[HEADROOM + 1],
+                            tun_rs::VIRTIO_NET_HDR_GSO_TCPV4 | tun_rs::VIRTIO_NET_HDR_GSO_TCPV6
+                        )
                     {
                         if end != 0 {
                             batch.deferred = Some(n);
@@ -730,10 +907,10 @@ impl MeshTun {
                 batch.pending = 0..end;
                 continue;
             }
-            batch.sizes[0] = self.dev.recv(&mut batch.buffers[0]).await?;
+            batch.sizes[0] = dev.recv(&mut batch.buffers[0]).await?;
             batch.pending = 0..1;
             for i in 1..batch.buffers.len() {
-                let Ok(n) = self.dev.try_recv(&mut batch.buffers[i]) else {
+                let Ok(n) = dev.try_recv(&mut batch.buffers[i]) else {
                     break;
                 };
                 batch.sizes[i] = n;
@@ -760,7 +937,8 @@ impl MeshTun {
                 if !mesh_protocol::gso::valid(pkt, cur_mtu) {
                     return (sent, Some(io::Error::other("invalid TCP GSO packet")));
                 }
-                match self.dev.try_send(pkt) {
+                let dev = self.queue_dev(self.queue_index_for_packet(pkt));
+                match dev.try_send(pkt) {
                     Ok(_) => sent += 1,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => return (sent, Some(e)),
@@ -794,10 +972,11 @@ impl MeshTun {
                     if !mesh_protocol::gso::valid(&remaining[0], cur_mtu) {
                         return (delivered, Some(io::Error::other("invalid TCP GSO packet")));
                     }
-                    let res = match self.dev.try_send(&remaining[0]) {
+                    let dev = self.queue_dev(self.queue_index_for_packet(&remaining[0]));
+                    let res = match dev.try_send(&remaining[0]) {
                         Ok(_) => Ok(()),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            self.dev.send(&remaining[0]).await.map(|_| ())
+                            dev.send(&remaining[0]).await.map(|_| ())
                         }
                         Err(e) => Err(e),
                     };

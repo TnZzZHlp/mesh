@@ -236,13 +236,17 @@ impl TxState {
     }
 }
 
+const GSO_RX_V4: u8 = 1;
+const GSO_RX_V6: u8 = 2;
+
 struct PathIo {
     lanes: Option<Box<Lanes>>,
     sender: PathSender,
     rx: Arc<PathRxCounters>,
-    tcp_gso_rx: Arc<AtomicBool>,
+    tcp_gso_rx: Arc<std::sync::atomic::AtomicU8>,
     remote_mtu: u16,
     remote_gso: bool,
+    remote_gso_v6: bool,
     mtu_tx: Option<watch::Sender<u16>>,
 }
 
@@ -269,7 +273,7 @@ struct RxHandlers {
 
 struct RxLoop {
     secondary: bool,
-    tcp_gso: Arc<AtomicBool>,
+    tcp_gso: Arc<std::sync::atomic::AtomicU8>,
     updates: watch::Receiver<RxHandlers>,
     handlers: RxHandlers,
     ready: Vec<Bytes>,
@@ -282,7 +286,7 @@ impl RxLoop {
         let handlers = updates.borrow_and_update().clone();
         Self {
             secondary: false,
-            tcp_gso: Arc::new(AtomicBool::new(false)),
+            tcp_gso: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             updates,
             handlers,
             ready: Vec::with_capacity(64),
@@ -733,9 +737,10 @@ impl PeerSession {
                 lanes: None,
                 sender: PathSender::Quic(conn.clone()),
                 rx: rx.clone(),
-                tcp_gso_rx: Arc::new(AtomicBool::new(false)),
+                tcp_gso_rx: Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 remote_mtu: 0,
                 remote_gso: false,
+                remote_gso_v6: false,
                 mtu_tx: None,
             });
             st.refresh_underlays();
@@ -807,8 +812,9 @@ impl PeerSession {
         let handshake_idle = hello.capabilities & mesh_protocol::CAP_PEER_IDLE != 0;
         let local = self.local_gso.load(Ordering::Relaxed);
         if local {
-            hello.capabilities |=
-                mesh_protocol::gso::CAP_TCP_GSO | mesh_protocol::CAP_TCP_MULTI_LANE;
+            hello.capabilities |= mesh_protocol::gso::CAP_TCP_GSO
+                | mesh_protocol::gso::CAP_TCP_GSO_V6
+                | mesh_protocol::CAP_TCP_MULTI_LANE;
         }
         let nonce = hello.conn_nonce;
         let remote_msg = tokio::time::timeout(PEER_HELLO_TIMEOUT, async {
@@ -822,6 +828,7 @@ impl PeerSession {
         let remote_warm = remote_hello.capabilities & mesh_protocol::control::CAP_WARM_PATH != 0;
         let remote_mtu = remote_hello.max_recv_payload;
         let remote_gso = remote_hello.capabilities & mesh_protocol::gso::CAP_TCP_GSO != 0;
+        let remote_gso_v6 = remote_hello.capabilities & mesh_protocol::gso::CAP_TCP_GSO_V6 != 0;
         let tcp_gso = local && remote_gso && remote_mtu == inner_mtu;
         let mut lanes = None;
         if remote_hello.capabilities & mesh_protocol::CAP_TCP_DATA_LANE != 0 {
@@ -876,8 +883,10 @@ impl PeerSession {
             initial_activity_seq = self.activity_seq.load(Ordering::SeqCst);
             tx_mtu = st.inner_mtu;
             effective_gso = local && remote_gso && remote_mtu == tx_mtu;
-            let gso_rx_allowed = local && remote_gso;
-            tcp_gso_rx = Arc::new(AtomicBool::new(gso_rx_allowed));
+            let effective_gso_v6 = local && remote_gso_v6 && remote_mtu == tx_mtu;
+            let gso_rx_mask = if local && remote_gso { GSO_RX_V4 } else { 0 }
+                | if local && remote_gso_v6 { GSO_RX_V6 } else { 0 };
+            tcp_gso_rx = Arc::new(std::sync::atomic::AtomicU8::new(gso_rx_mask));
             sender.set_max_inner_mtu(tx_mtu);
             if tx_mtu != inner_mtu {
                 mtu_tx.send_replace(tx_mtu);
@@ -890,6 +899,7 @@ impl PeerSession {
             let mut stats = PathStats::new(path_id, identity.clone(), tcp_cap, now);
             stats.standby = standby;
             stats.tcp_gso = effective_gso;
+            stats.tcp_gso_v6 = effective_gso_v6;
             stats.peer_idle = remote_idle;
             stats.state = PathState::Healthy;
             st.remove_down_matching(
@@ -914,6 +924,7 @@ impl PeerSession {
                 tcp_gso_rx: tcp_gso_rx.clone(),
                 remote_mtu,
                 remote_gso,
+                remote_gso_v6,
                 mtu_tx: Some(mtu_tx),
             });
             st.refresh_underlays();
@@ -969,9 +980,16 @@ impl PeerSession {
             if let PathSender::Tcp(sender) = &io.sender {
                 stats.max_inner_payload = tcp_cap;
                 let gso_tx_ok = local_gso && io.remote_gso && io.remote_mtu == inner_mtu;
-                let gso_rx_ok = local_gso && io.remote_gso;
+                let gso_v6_tx_ok = local_gso && io.remote_gso_v6 && io.remote_mtu == inner_mtu;
+                let gso_rx_mask = if local_gso && io.remote_gso { GSO_RX_V4 } else { 0 }
+                    | if local_gso && io.remote_gso_v6 {
+                        GSO_RX_V6
+                    } else {
+                        0
+                    };
                 stats.tcp_gso = gso_tx_ok;
-                io.tcp_gso_rx.store(gso_rx_ok, Ordering::Release);
+                stats.tcp_gso_v6 = gso_v6_tx_ok;
+                io.tcp_gso_rx.store(gso_rx_mask, Ordering::Release);
                 sender.set_max_inner_mtu(inner_mtu);
                 if stats.state != PathState::Down
                     && let Some(tx) = &io.mtu_tx
@@ -1776,7 +1794,7 @@ impl PeerSession {
         sender: mesh_transport::TcpPeerSender,
         receiver: mesh_transport::TcpPeerReceiver,
         rx: Arc<PathRxCounters>,
-        tcp_gso: Arc<AtomicBool>,
+        tcp_gso: Arc<std::sync::atomic::AtomicU8>,
         mtu_rx: watch::Receiver<u16>,
         handshake_idle: bool,
         initial_activity_seq: u64,
@@ -1833,7 +1851,7 @@ impl PeerSession {
         mut ctrl_rx: mpsc::Receiver<ControlMessage>,
         mut data_rx: D,
         rx: Arc<PathRxCounters>,
-        tcp_gso: Arc<AtomicBool>,
+        tcp_gso: Arc<std::sync::atomic::AtomicU8>,
         mut mtu_rx: watch::Receiver<u16>,
     ) where
         F: FnMut(ControlMessage) -> Fut,
@@ -1856,8 +1874,9 @@ impl PeerSession {
                     let new_mtu = *mtu_rx.borrow_and_update();
                     let mut hello = self.build_peer_hello(new_mtu);
                     if self.local_gso.load(Ordering::Relaxed) {
-                        hello.capabilities |=
-                            mesh_protocol::gso::CAP_TCP_GSO | mesh_protocol::CAP_TCP_MULTI_LANE;
+                        hello.capabilities |= mesh_protocol::gso::CAP_TCP_GSO
+                            | mesh_protocol::gso::CAP_TCP_GSO_V6
+                            | mesh_protocol::CAP_TCP_MULTI_LANE;
                     }
                     if let Err(e) = send_ctrl(ControlMessage::PeerHello(hello)).await {
                         debug!(path_id, error = %e, "failed to send updated PeerHello on tcp; draining rx queue");
@@ -1946,8 +1965,9 @@ impl PeerSession {
                 drop(st);
                 let mut hello = sess.build_peer_hello_with_idle(inner_mtu, idle);
                 if is_tcp && sess.local_gso.load(Ordering::Relaxed) {
-                    hello.capabilities |=
-                        mesh_protocol::gso::CAP_TCP_GSO | mesh_protocol::CAP_TCP_MULTI_LANE;
+                    hello.capabilities |= mesh_protocol::gso::CAP_TCP_GSO
+                        | mesh_protocol::gso::CAP_TCP_GSO_V6
+                        | mesh_protocol::CAP_TCP_MULTI_LANE;
                 }
                 Some((sender, ControlMessage::PeerHello(hello)))
             };
@@ -2287,9 +2307,13 @@ impl PeerSession {
                 }
             } else {
                 let decoded = if frame.get(DATA_HEADER_LEN) == Some(&1) {
-                    if !state.tcp_gso.load(Ordering::Acquire)
-                        || !mesh_protocol::gso::valid(&frame[DATA_HEADER_LEN..], inner_mtu)
-                    {
+                    let mask = state.tcp_gso.load(Ordering::Acquire);
+                    if !mesh_protocol::gso::valid_for_mask(
+                        &frame[DATA_HEADER_LEN..],
+                        inner_mtu,
+                        (mask & GSO_RX_V4) != 0,
+                        (mask & GSO_RX_V6) != 0,
+                    ) {
                         continue;
                     }
                     DataHeader::decode(&frame).map(|h| (h, &frame[DATA_HEADER_LEN..]))
@@ -2507,19 +2531,30 @@ impl PeerSession {
                     self.set_path_peer_idle_locked(&mut st, path_id, peer_idle);
                     let cur_mtu = st.inner_mtu;
                     let remote_gso = hello.capabilities & mesh_protocol::gso::CAP_TCP_GSO != 0;
+                    let remote_gso_v6 =
+                        hello.capabilities & mesh_protocol::gso::CAP_TCP_GSO_V6 != 0;
                     let local_gso = self.local_gso.load(Ordering::Relaxed);
                     if let Some(i) = st.path_stats.iter().position(|p| p.path_id == path_id)
                         && matches!(st.path_senders[i].sender, PathSender::Tcp(_))
                     {
                         st.path_senders[i].remote_mtu = hello.max_recv_payload;
                         st.path_senders[i].remote_gso = remote_gso;
+                        st.path_senders[i].remote_gso_v6 = remote_gso_v6;
                         let gso_tx_ok =
                             local_gso && remote_gso && hello.max_recv_payload == cur_mtu;
-                        let gso_rx_ok = local_gso && remote_gso;
+                        let gso_v6_tx_ok =
+                            local_gso && remote_gso_v6 && hello.max_recv_payload == cur_mtu;
+                        let gso_rx_mask = if local_gso && remote_gso { GSO_RX_V4 } else { 0 }
+                            | if local_gso && remote_gso_v6 {
+                                GSO_RX_V6
+                            } else {
+                                0
+                            };
                         st.path_stats[i].tcp_gso = gso_tx_ok;
+                        st.path_stats[i].tcp_gso_v6 = gso_v6_tx_ok;
                         st.path_senders[i]
                             .tcp_gso_rx
-                            .store(gso_rx_ok, Ordering::Release);
+                            .store(gso_rx_mask, Ordering::Release);
                     }
                 }
             }
@@ -2758,7 +2793,7 @@ async fn tcp_path_loop_drains_buffered_data_when_ctrl_closed_and_mtu_send_fails(
 
     let gen_rx = peer.paths_closed.subscribe();
     let rx_counters = Arc::new(PathRxCounters::default());
-    let gso = Arc::new(AtomicBool::new(false));
+    let gso = Arc::new(std::sync::atomic::AtomicU8::new(0));
 
     peer.drive_tcp_path_loop(
         9,

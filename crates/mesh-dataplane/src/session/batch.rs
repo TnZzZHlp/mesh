@@ -105,16 +105,22 @@ impl PeerSession {
         let Some(key) = parsed.flow_key else {
             return false;
         };
+        let is_v6 = buffer
+            .get(mesh_protocol::gso::HEADROOM..)
+            .and_then(|b| b.get(..n))
+            .is_some_and(mesh_protocol::gso::is_gso_v6);
         if n <= mtu
             || parsed.is_interactive_hint
             || !st
                 .path_stats
                 .iter()
-                .any(|p| p.tcp_gso && !p.shared_underlay)
+                .any(|p| p.tcp_gso && (!is_v6 || p.tcp_gso_v6) && p.gso_underlay_eligible())
         {
             return false;
         }
-        let Some(validated) = mesh_protocol::gso::ValidatedGso::new(buffer, n, st.inner_mtu) else {
+        let Some(validated) =
+            mesh_protocol::gso::ValidatedGso::new_with_v6(buffer, n, st.inner_mtu, is_v6)
+        else {
             return false;
         };
         let fid = st.flow_ids.get(&key).map_or(st.next_flow_id, |p| p.0);
@@ -131,6 +137,7 @@ impl PeerSession {
             wire,
             n + mesh_protocol::DATA_HEADER_LEN,
             fid,
+            is_v6,
             now,
         ) else {
             return false;

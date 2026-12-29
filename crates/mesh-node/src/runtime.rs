@@ -637,6 +637,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
             let inbound = crate::packets::inbound(tun_rx.clone(), inbound_rx, &routing_table, &diagnostics);
             let (injector, packets) = crate::TunInjector::channel(256);
             let inject = crate::packets::inject(tun_rx.clone(), packets, &diagnostics);
+            let outbound_drain = crate::packets::OutboundDrain::default();
             let outbound = crate::packets::outbound(
                 tun_rx,
                 &routing_table,
@@ -644,6 +645,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                 &diagnostics,
                 platform.interceptor.as_deref(),
                 &injector,
+                &outbound_drain,
             );
             let filter = crate::path_filter::PathFilter(&args.exclude_cidr);
             let discovery = crate::discovery::Discovery {
@@ -693,6 +695,7 @@ pub async fn start_node(args: NodeConfig, platform: NodePlatform) -> Result<Node
                         None => {
                             tun_tx.send_replace(None);
                             tun_attached.store(false, Ordering::Release);
+                            outbound_drain.wait_idle().await;
                             Ok(())
                         }
                     };

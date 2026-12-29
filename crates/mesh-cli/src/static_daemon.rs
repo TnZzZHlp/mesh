@@ -123,7 +123,7 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
         let tun_fast = tun.clone();
         let rt_fast = routing_table.clone();
         let fast_sink: mesh_dataplane::FastRxSink = Arc::new(move |from_peer, pkt| {
-                let Ok(src_ip) = mesh_protocol::parse_ipv4_source(pkt) else {
+                let Ok(src_ip) = mesh_protocol::parse_ip_source(pkt) else {
                     return true; // drop malformed
                 };
                 if !rt_fast.is_source_authorized(&from_peer, src_ip) {
@@ -137,9 +137,20 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             if !tun_batch.offload_enabled() {
                 return None;
             }
+            let mut last_ok: Option<std::net::IpAddr> = None;
             packets.retain(|pkt| {
-                mesh_protocol::parse_ipv4_source(mesh_protocol::gso::ip_payload(pkt))
-                    .is_ok_and(|ip| rt_batch.is_source_authorized(&peer, ip))
+                mesh_protocol::parse_ip_source(mesh_protocol::gso::ip_payload(pkt)).is_ok_and(
+                    |ip| {
+                        if last_ok == Some(ip) {
+                            true
+                        } else if rt_batch.is_source_authorized(&peer, ip) {
+                            last_ok = Some(ip);
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )
             });
             if packets.is_empty() {
                 return None;
@@ -464,9 +475,10 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
     // Outbound TUN reader -> EED PeerSession scheduler loop (zero-lock, zero-select! hot path with try_recv batch drain)
     let static_sessions: HashMap<NodeId, Arc<PeerSession>> = sessions.read().await.clone();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     {
         let sd = shutdown.clone();
+        let sd_tx = shutdown_tx.clone();
         let peers = static_sessions.clone();
         tokio::spawn(async move {
             let _ = crate::upgrade::shutdown().await;
@@ -480,67 +492,112 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             })
             .await;
             sd.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = shutdown_tx.send(true);
+            let _ = sd_tx.send(true);
         });
     }
-    let mut cached_dst: Option<(std::net::IpAddr, Arc<PeerSession>)> = None;
-    loop {
-        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        if let Some((_, peer)) = &cached_dst {
-            peer.pace_bulk().await;
-        }
-        let mut received = tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => break,
-            res = tun.recv_with_gso(|buffer, n| {
-                let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
-                let Ok(ip) = parse_ip(mesh_protocol::gso::ip_payload(raw)) else {
-                    return false;
-                };
-                if let Some((dst, sess)) = &cached_dst
-                    && *dst == ip.dst_ip
-                {
-                    return sess.try_send_gso(buffer, n, &ip);
-                }
-                routing_table
-                    .lookup(ip.dst_ip)
-                    .filter(|nh| *nh != local_node_id)
-                    .and_then(|nh| static_sessions.get(&nh))
-                    .is_some_and(|s| {
-                        cached_dst = Some((ip.dst_ip, s.clone()));
-                        s.try_send_gso(buffer, n, &ip)
-                    })
-            }) => res?,
-        };
-        let packets = received.packets();
-        let mut batch = mesh_dataplane::IpBatch::with_capacity(packets.len());
-        for pkt in packets {
-            if let Ok(parsed) = parse_ip(pkt) {
-                let sess_opt = match &cached_dst {
-                    Some((ip, s)) if *ip == parsed.dst_ip => Some(s),
-                    _ => {
-                        if let Some(nh) = routing_table.lookup(parsed.dst_ip)
-                            && nh != local_node_id
-                            && let Some(s) = static_sessions.get(&nh)
-                        {
-                            cached_dst = Some((parsed.dst_ip, s.clone()));
-                            cached_dst.as_ref().map(|(_, s)| s)
-                        } else {
-                            None
-                        }
+    async fn run_static_outbound_queue(
+        queue: usize,
+        tun: Arc<MeshTun>,
+        routing_table: Arc<RoutingTable>,
+        static_sessions: Arc<HashMap<NodeId, Arc<PeerSession>>>,
+        local_node_id: NodeId,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut cached_dst: Option<(std::net::IpAddr, Arc<PeerSession>)> = None;
+        loop {
+            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if let Some((_, peer)) = &cached_dst {
+                peer.pace_bulk().await;
+            }
+            let mut received = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                res = tun.recv_with_gso_on(queue, |buffer, n| {
+                    let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
+                    let Ok(ip) = mesh_protocol::gso::parse_ip_gso(raw) else {
+                        return false;
+                    };
+                    if let Some((dst, sess)) = &cached_dst
+                        && *dst == ip.dst_ip
+                    {
+                        return sess.try_send_gso(buffer, n, &ip);
                     }
-                };
-                if let Some(sess) = sess_opt {
-                    batch.push(sess, pkt, parsed);
+                    routing_table
+                        .lookup(ip.dst_ip)
+                        .filter(|nh| *nh != local_node_id)
+                        .and_then(|nh| static_sessions.get(&nh))
+                        .is_some_and(|s| {
+                            cached_dst = Some((ip.dst_ip, s.clone()));
+                            s.try_send_gso(buffer, n, &ip)
+                        })
+                }) => res?,
+            };
+            let packets = received.packets();
+            let mut batch = mesh_dataplane::IpBatch::with_capacity(packets.len());
+            for pkt in packets {
+                if let Ok(parsed) = parse_ip(pkt) {
+                    let sess_opt = match &cached_dst {
+                        Some((ip, s)) if *ip == parsed.dst_ip => Some(s),
+                        _ => {
+                            if let Some(nh) = routing_table.lookup(parsed.dst_ip)
+                                && nh != local_node_id
+                                && let Some(s) = static_sessions.get(&nh)
+                            {
+                                cached_dst = Some((parsed.dst_ip, s.clone()));
+                                cached_dst.as_ref().map(|(_, s)| s)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(sess) = sess_opt {
+                        batch.push(sess, pkt, parsed);
+                    }
                 }
             }
+            batch.flush();
         }
-        batch.flush();
+        Ok(())
     }
 
-    Ok(())
+    let static_sessions = Arc::new(static_sessions);
+    let mut workers = tokio::task::JoinSet::new();
+    for q in 0..tun.queue_count() {
+        let tun_q = tun.clone();
+        let rt_q = routing_table.clone();
+        let sess_q = static_sessions.clone();
+        let sd_q = shutdown.clone();
+        let sd_rx_q = shutdown_rx.clone();
+        workers.spawn(async move {
+            run_static_outbound_queue(q, tun_q, rt_q, sess_q, local_node_id, sd_q, sd_rx_q).await
+        });
+    }
+    let mut first_err: Option<anyhow::Error> = None;
+    if let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => first_err = Some(e),
+            Err(e) => first_err = Some(anyhow::anyhow!("outbound queue worker panicked: {e}")),
+        }
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = shutdown_tx.send(true);
+    }
+    while let Some(joined) = workers.join_next().await {
+        if first_err.is_none() {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => first_err = Some(e),
+                Err(e) => first_err = Some(anyhow::anyhow!("outbound queue worker panicked: {e}")),
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 #[derive(Serialize)]

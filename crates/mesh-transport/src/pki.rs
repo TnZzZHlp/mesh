@@ -383,6 +383,7 @@ pub fn build_server_config_with_provider(
 
     cfg.alpn_protocols = vec![alpn.to_vec()];
     cfg.max_early_data_size = 0;
+    cfg.send_tls13_tickets = 0;
     cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     Ok(Arc::new(cfg))
 }

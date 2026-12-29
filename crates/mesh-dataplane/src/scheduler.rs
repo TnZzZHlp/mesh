@@ -281,13 +281,16 @@ impl EedScheduler {
         segment: usize,
         wire_bytes: usize,
         flow_id: u32,
+        is_v6: bool,
         now: Instant,
     ) -> Option<ScheduleDecision> {
         let (idx, _) = self.choose(paths, segment, flow_id, false, true, now)?;
         let path = &paths[idx];
         if !path.tcp_gso
+            || (is_v6 && !path.tcp_gso_v6)
             || (paths.len() > 1
-                && (path.shared_underlay || wire_bytes as f64 > path.effective_rate_bps * 0.010))
+                && (!path.gso_underlay_eligible()
+                    || wire_bytes as f64 > path.effective_rate_bps * 0.010))
         {
             return None;
         }
@@ -463,7 +466,8 @@ pub fn estimate_arrival(
 
     let coalescing_cost = if !is_interactive
         && p.identity.transport == crate::path::TransportKind::Quic
-        && p.low_latency()
+        && (p.low_latency()
+            || (p.gso_underlay_eligible() && p.min_rtt_us < 1_000. && p.srtt_us < 35_000.))
         && rate > 12_500_000.
     {
         (4_000. - p.srtt_us * 0.5).max(0.)

@@ -92,6 +92,7 @@ pub struct PathStats {
     pub(crate) last_queue_probe: Option<Instant>,
     queue_saturated: bool,
     pub(crate) tcp_gso: bool,
+    pub(crate) tcp_gso_v6: bool,
     pub(crate) fast_tcp: bool,
     pub(crate) restart_until: Instant,
     drain_sample: Option<(Instant, u64, usize)>,
@@ -149,6 +150,7 @@ impl PathStats {
             last_queue_probe: None,
             queue_saturated: false,
             tcp_gso: false,
+            tcp_gso_v6: false,
             fast_tcp: false,
             restart_until: now,
             drain_sample: None,
@@ -177,6 +179,16 @@ impl PathStats {
 
     pub(crate) fn low_latency(&self) -> bool {
         !self.shared_underlay && self.min_rtt_us < 1_000. && self.srtt_us < 35_000.
+    }
+
+    #[inline]
+    pub(crate) fn gso_underlay_eligible(&self) -> bool {
+        !self.shared_underlay
+            || (self.state == PathState::Healthy
+                && self.srtt_us < 10_000.
+                && self.rtt_var_us < 5_000.
+                && self.loss_rate < 0.005
+                && self.consecutive_probe_failures == 0)
     }
 
     pub(crate) fn include_inflight(&self) -> bool {

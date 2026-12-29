@@ -1021,7 +1021,7 @@ impl FrameWriter {
             if !self.gso.is_empty() {
                 let mut pool = self.backlog.gso.lock().unwrap();
                 for (buf, _) in self.gso.drain(..) {
-                    if pool.len() < 16 {
+                    if pool.len() < 32 {
                         pool.push(buf);
                     }
                 }

@@ -94,13 +94,94 @@ pub(crate) async fn inject(
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct OutboundDrain {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    idle: Arc<tokio::sync::Notify>,
+}
+
+impl OutboundDrain {
+    pub(crate) async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn enter(&self) -> OutboundActiveGuard<'_> {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        OutboundActiveGuard(self)
+    }
+}
+
+struct OutboundActiveGuard<'a>(&'a OutboundDrain);
+
+impl Drop for OutboundActiveGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
 pub(crate) async fn outbound(
+    tun_rx: watch::Receiver<Option<Arc<MeshTun>>>,
+    routing_table: &Arc<RwLock<RoutingTable>>,
+    policy_revision: &Arc<AtomicU64>,
+    diag: &Diagnostics,
+    interceptor: Option<&dyn PacketInterceptor>,
+    injector: &TunInjector,
+    drain: &OutboundDrain,
+) -> Result<()> {
+    if interceptor.is_some() {
+        let q0 = outbound_queue(0, tun_rx.clone(), routing_table, policy_revision, diag, interceptor, injector, drain);
+        let q1 = outbound_queue(1, tun_rx.clone(), routing_table, policy_revision, diag, interceptor, injector, drain);
+        let q2 = outbound_queue(2, tun_rx.clone(), routing_table, policy_revision, diag, interceptor, injector, drain);
+        let q3 = outbound_queue(3, tun_rx, routing_table, policy_revision, diag, interceptor, injector, drain);
+        tokio::try_join!(q0, q1, q2, q3)?;
+        return Ok(());
+    }
+    let mut workers = tokio::task::JoinSet::new();
+    for q in 1..4 {
+        let tun_q = tun_rx.clone();
+        let rt_q = routing_table.clone();
+        let rev_q = policy_revision.clone();
+        let diag_q = diag.clone();
+        let inj_q = injector.clone();
+        let drain_q = drain.clone();
+        workers.spawn(async move {
+            outbound_queue(q, tun_q, &rt_q, &rev_q, &diag_q, None, &inj_q, &drain_q).await
+        });
+    }
+    let res = tokio::select! {
+        r = outbound_queue(0, tun_rx, routing_table, policy_revision, diag, None, injector, drain) => r,
+        Some(joined) = workers.join_next() => {
+            match joined {
+                Ok(r) => r,
+                Err(e) => Err(anyhow::anyhow!("outbound queue worker panicked: {e}")),
+            }
+        }
+    };
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn outbound_queue(
+    queue: usize,
     mut tun_rx: watch::Receiver<Option<Arc<MeshTun>>>,
     routing_table: &RwLock<RoutingTable>,
     policy_revision: &AtomicU64,
     diag: &Diagnostics,
     interceptor: Option<&dyn PacketInterceptor>,
     injector: &TunInjector,
+    drain: &OutboundDrain,
 ) -> Result<()> {
     let local_node_id = diag.local_node_id;
     let inner_mtu = &diag.mtu;
@@ -114,23 +195,32 @@ pub(crate) async fn outbound(
     let mut route_cache: Vec<(IpAddr, Arc<PeerSession>, Option<ForwardHeaderChoice>)> =
         Vec::with_capacity(ROUTE_CACHE_CAP);
     loop {
+        let _active_guard = drain.enter();
         let Some(tun) = tun_rx.borrow_and_update().clone() else {
+            drop(_active_guard);
             if tun_rx.changed().await.is_err() {
                 return Ok(());
             }
             continue;
         };
+        if queue >= tun.queue_count() {
+            drop(_active_guard);
+            if tun_rx.changed().await.is_err() {
+                return Ok(());
+            }
+            continue;
+        }
         if let Some((_, peer, None)) = route_cache.first() {
             peer.pace_bulk().await;
         }
         let mut received = tokio::select! {
             biased;
             _ = tun_rx.changed() => continue,
-            result = tun.recv_with_gso(|buffer, n| {
+            result = tun.recv_with_gso_on(queue, |buffer, n| {
                 let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
                 if interceptor.is_some() || policy_expired.load(Ordering::Relaxed) {return false;}
                 if cache_rev != policy_revision.load(Ordering::Acquire) {return false;}
-                let Ok(ip) = parse_ip(mesh_protocol::gso::ip_payload(raw)) else {return false};
+                let Ok(ip) = mesh_protocol::gso::parse_ip_gso(raw) else {return false};
                 route_cache
                     .iter()
                     .find(|(dst, _, hdr)| *dst == ip.dst_ip && hdr.is_none())
@@ -319,10 +409,19 @@ pub(crate) fn make_dynamic_fast_sink(
             }
             if let Ok(guard) = rt.try_read() {
                 let count = packets.len();
+                let mut last_ok: Option<IpAddr> = None;
                 packets.retain(|pkt| {
                     !expired.load(Ordering::Relaxed)
-                        && parse_ip_source(mesh_protocol::gso::ip_payload(pkt))
-                            .is_ok_and(|ip| guard.is_source_authorized(&peer, ip))
+                        && parse_ip_source(mesh_protocol::gso::ip_payload(pkt)).is_ok_and(|ip| {
+                            if last_ok == Some(ip) {
+                                true
+                            } else if guard.is_source_authorized(&peer, ip) {
+                                last_ok = Some(ip);
+                                true
+                            } else {
+                                false
+                            }
+                        })
                 });
                 if packets.len() < count {
                     drops.fetch_add((count - packets.len()) as u64, Ordering::Relaxed);
