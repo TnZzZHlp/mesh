@@ -173,7 +173,7 @@ pub(crate) async fn outbound(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn outbound_queue(
+pub(crate) async fn outbound_queue(
     queue: usize,
     mut tun_rx: watch::Receiver<Option<Arc<MeshTun>>>,
     routing_table: &RwLock<RoutingTable>,
@@ -194,28 +194,62 @@ async fn outbound_queue(
     let mut cached_local_v4 = Ipv4Addr::UNSPECIFIED;
     let mut route_cache: Vec<(IpAddr, Arc<PeerSession>, Option<ForwardHeaderChoice>)> =
         Vec::with_capacity(ROUTE_CACHE_CAP);
+    // Cache only a `Weak<MeshTun>` across iterations so NO strong `Arc<MeshTun>` can ever outlive
+    // `_active_guard` (preserving the exact `OutboundDrain::wait_idle()` TUN-swap lifetime barrier
+    // while still avoiding Tokio `watch` RwLock acquisitions on the steady-state hot path).
+    // Invariant: `cached_tun` ALWAYS reflects the value at `tun_rx`'s last seen version; every
+    // successful `tun_rx.changed().await` clears `cached_tun` so the next iteration reloads from
+    // `tun_rx.borrow_and_update()` even if another worker still holds a strong `Arc` to the old TUN.
+    let mut cached_tun: std::sync::Weak<MeshTun> = std::sync::Weak::new();
     loop {
         let _active_guard = drain.enter();
-        let Some(tun) = tun_rx.borrow_and_update().clone() else {
+        let tun = if tun_rx.has_changed().unwrap_or(true) {
+            let next = tun_rx.borrow_and_update().clone();
+            cached_tun = next.as_ref().map(Arc::downgrade).unwrap_or_default();
+            next
+        } else {
+            match cached_tun.upgrade() {
+                Some(t) => Some(t),
+                None => {
+                    let next = tun_rx.borrow_and_update().clone();
+                    cached_tun = next.as_ref().map(Arc::downgrade).unwrap_or_default();
+                    next
+                }
+            }
+        };
+        let Some(tun) = tun else {
             drop(_active_guard);
             if tun_rx.changed().await.is_err() {
                 return Ok(());
             }
+            cached_tun = std::sync::Weak::new();
             continue;
         };
         if queue >= tun.queue_count() {
+            drop(tun);
             drop(_active_guard);
             if tun_rx.changed().await.is_err() {
                 return Ok(());
             }
+            cached_tun = std::sync::Weak::new();
             continue;
         }
         if let Some((_, peer, None)) = route_cache.first() {
             peer.pace_bulk().await;
         }
+        let mut gso_activity_peer: Option<Arc<PeerSession>> = None;
         let mut received = tokio::select! {
             biased;
-            _ = tun_rx.changed() => continue,
+            res = tun_rx.changed() => {
+                if let Some(peer) = gso_activity_peer.take() {
+                    peer.finish_tx_activity();
+                }
+                cached_tun = std::sync::Weak::new();
+                if res.is_err() {
+                    return Ok(());
+                }
+                continue;
+            }
             result = tun.recv_with_gso_on(queue, |buffer, n| {
                 let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
                 if interceptor.is_some() || policy_expired.load(Ordering::Relaxed) {return false;}
@@ -224,9 +258,26 @@ async fn outbound_queue(
                 route_cache
                     .iter()
                     .find(|(dst, _, hdr)| *dst == ip.dst_ip && hdr.is_none())
-                    .is_some_and(|(_, sess, _)| sess.try_send_gso(buffer, n, &ip))
+                    .is_some_and(|(_, sess, _)| {
+                        if sess.try_send_gso_deferred_activity(buffer, n, &ip) {
+                            match &gso_activity_peer {
+                                Some(prev) if Arc::ptr_eq(prev, sess) => {}
+                                Some(prev) => {
+                                    prev.finish_tx_activity();
+                                    gso_activity_peer = Some(sess.clone());
+                                }
+                                None => gso_activity_peer = Some(sess.clone()),
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    })
             }) => result?,
         };
+        if let Some(peer) = gso_activity_peer.take() {
+            peer.finish_tx_activity();
+        }
         let packets = received.packets();
         let batch_count = packets.len();
         let mut batch = mesh_dataplane::IpBatch::with_capacity(batch_count);
@@ -375,6 +426,10 @@ async fn outbound_queue(
         if dropped != 0 {
             datagram_drops.fetch_add(dropped as u64, Ordering::Relaxed);
         }
+        // Release the `RecvBatch` guard and `Arc<MeshTun>` before yielding or dropping `_active_guard`.
+        drop(received);
+        drop(tun);
+        drop(_active_guard);
 
         if batch_count >= 64 {
             tokio::task::yield_now().await;

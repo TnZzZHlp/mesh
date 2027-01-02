@@ -512,9 +512,23 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
             if let Some((_, peer)) = &cached_dst {
                 peer.pace_bulk().await;
             }
+            let mut gso_activity_peer: Option<Arc<PeerSession>> = None;
+            let mut note_gso_peer = |sess: &Arc<PeerSession>| match &gso_activity_peer {
+                Some(prev) if Arc::ptr_eq(prev, sess) => {}
+                Some(prev) => {
+                    prev.finish_tx_activity();
+                    gso_activity_peer = Some(sess.clone());
+                }
+                None => gso_activity_peer = Some(sess.clone()),
+            };
             let mut received = tokio::select! {
                 biased;
-                _ = shutdown_rx.changed() => break,
+                _ = shutdown_rx.changed() => {
+                    if let Some(peer) = gso_activity_peer.take() {
+                        peer.finish_tx_activity();
+                    }
+                    break;
+                }
                 res = tun.recv_with_gso_on(queue, |buffer, n| {
                     let raw = &buffer[mesh_protocol::gso::HEADROOM..][..n];
                     let Ok(ip) = mesh_protocol::gso::parse_ip_gso(raw) else {
@@ -523,7 +537,11 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                     if let Some((dst, sess)) = &cached_dst
                         && *dst == ip.dst_ip
                     {
-                        return sess.try_send_gso(buffer, n, &ip);
+                        if sess.try_send_gso_deferred_activity(buffer, n, &ip) {
+                            note_gso_peer(sess);
+                            return true;
+                        }
+                        return false;
                     }
                     routing_table
                         .lookup(ip.dst_ip)
@@ -531,10 +549,18 @@ pub async fn run_static_daemon(cfg: StaticDaemonConfig) -> Result<()> {
                         .and_then(|nh| static_sessions.get(&nh))
                         .is_some_and(|s| {
                             cached_dst = Some((ip.dst_ip, s.clone()));
-                            s.try_send_gso(buffer, n, &ip)
+                            if s.try_send_gso_deferred_activity(buffer, n, &ip) {
+                                note_gso_peer(s);
+                                true
+                            } else {
+                                false
+                            }
                         })
                 }) => res?,
             };
+            if let Some(peer) = gso_activity_peer.take() {
+                peer.finish_tx_activity();
+            }
             let packets = received.packets();
             let mut batch = mesh_dataplane::IpBatch::with_capacity(packets.len());
             for pkt in packets {

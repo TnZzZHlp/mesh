@@ -121,3 +121,114 @@ async fn dual_stack_probe_and_quic_share_port() {
     .await
     .unwrap();
 }
+
+/// F3 + F7: STUN registration occurring after `poll_recv` entry must still intercept the response,
+/// and dropping an older duplicate registration must not invalidate the replacement entry.
+#[test]
+fn stun_post_poll_registration_and_duplicate_ownership() {
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll, Waker};
+
+    struct RaceInner {
+        on_poll: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        server: SocketAddr,
+        payload: Vec<u8>,
+        delivered: AtomicBool,
+    }
+
+    impl std::fmt::Debug for RaceInner {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RaceInner").finish()
+        }
+    }
+
+    #[derive(Debug)]
+    struct DummyPoller;
+    impl UdpPoller for DummyPoller {
+        fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncUdpSocket for RaceInner {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(DummyPoller)
+        }
+        fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+            Ok(())
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:40000".parse().unwrap())
+        }
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(cb) = self.on_poll.lock().unwrap().take() {
+                cb();
+            }
+            if !self.delivered.swap(true, Ordering::AcqRel) {
+                bufs[0][..self.payload.len()].copy_from_slice(&self.payload);
+                meta[0] = RecvMeta {
+                    addr: self.server,
+                    len: self.payload.len(),
+                    stride: self.payload.len(),
+                    ecn: None,
+                    dst_ip: None,
+                };
+                return Poll::Ready(Ok(1));
+            }
+            Poll::Pending
+        }
+    }
+
+    let server: SocketAddr = "198.51.100.10:3478".parse().unwrap();
+    let id = [0x42u8; 12];
+    let resp = response(&id, &XOR);
+    let inner = Arc::new(RaceInner {
+        on_poll: Mutex::new(None),
+        server,
+        payload: resp,
+        delivered: AtomicBool::new(false),
+    });
+    let sock = Arc::new(Socket::new(inner.clone()));
+
+    // F3: pending_count is 0 upon entering poll_recv; probe registers DURING inner.poll_recv.
+    let sock_for_cb = sock.clone();
+    let (tx1, rx1) = oneshot::channel();
+    *inner.on_poll.lock().unwrap() = Some(Box::new(move || {
+        let epoch = sock_for_cb.next_gen.fetch_add(1, Ordering::Relaxed);
+        sock_for_cb
+            .pending
+            .lock()
+            .unwrap()
+            .insert((server, id), (epoch, tx1));
+        sock_for_cb.pending_count.fetch_add(1, Ordering::Release);
+    }));
+
+    let mut buf = [0u8; 64];
+    let mut slices = [IoSliceMut::new(&mut buf)];
+    let mut metas = [RecvMeta::default()];
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(&waker);
+    // Response must be intercepted (not passed through to QUIC), so poll_recv loops to Pending!
+    assert!(matches!(sock.poll_recv(&mut cx, &mut slices, &mut metas), Poll::Pending));
+    assert_eq!(rx1.blocking_recv().unwrap(), "8.8.4.4:4660".parse().unwrap());
+    assert_eq!(sock.pending_count.load(Ordering::Acquire), 0);
+
+    // F7: Duplicate transaction key — dropping original registration must NOT remove replacement!
+    let (old_tx, _old_rx) = oneshot::channel();
+    let (new_tx, new_rx) = oneshot::channel();
+    let old_reg = sock.register((server, id), old_tx);
+    let new_reg = sock.register((server, id), new_tx);
+    assert_eq!(sock.pending_count.load(Ordering::Acquire), 1);
+    drop(old_reg);
+    assert_eq!(sock.pending_count.load(Ordering::Acquire), 1);
+    assert!(sock.intercept(server, &response(&id, &XOR)));
+    assert_eq!(new_rx.blocking_recv().unwrap(), "8.8.4.4:4660".parse().unwrap());
+    drop(new_reg);
+    assert_eq!(sock.pending_count.load(Ordering::Acquire), 0);
+}

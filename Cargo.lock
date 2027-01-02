@@ -2823,6 +2823,7 @@ dependencies = [
 name = "mesh-transport"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "ed25519-dalek 2.2.0",
  "libc",

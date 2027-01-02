@@ -33,6 +33,21 @@ pub struct ParsedIp {
     pub is_fragment: bool,
     pub flow_key: Option<FlowKey>,
     pub is_interactive_hint: bool,
+    pub is_pure_tcp_ack: bool,
+}
+
+#[inline]
+fn is_pure_tcp_ack(pkt: &[u8], header_len: usize, proto: u8, is_fragment: bool) -> bool {
+    if is_fragment || proto != IPPROTO_TCP || pkt.len() < header_len + 20 {
+        return false;
+    }
+    let tcp_hdr_len = usize::from(pkt[header_len + 12] >> 4) * 4;
+    if tcp_hdr_len < 20 || header_len + tcp_hdr_len != pkt.len() {
+        return false;
+    }
+    // Pure TCP ACK: ACK (0x10) set; FIN (0x01), SYN (0x02), RST (0x04), PSH (0x08), URG (0x20)
+    // all clear; ECN bits (ECE 0x40 / CWR 0x80) allowed; zero TCP payload.
+    (pkt[header_len + 13] & 0x3f) == 0x10
 }
 
 fn validated_v4_header(pkt: &[u8]) -> Result<(usize, u16), ProtocolError> {
@@ -129,6 +144,8 @@ fn parse_v4(pkt: &[u8]) -> Result<ParsedIp, ProtocolError> {
             .map(|fk| matches!(fk.dst_port, 22 | 53) || matches!(fk.src_port, 22 | 53))
             .unwrap_or(false);
 
+    let is_pure_tcp_ack = is_pure_tcp_ack(&pkt[..limit], ihl_bytes, proto, is_fragment);
+
     Ok(ParsedIp {
         version: IpVersion::V4,
         src_ip,
@@ -139,6 +156,7 @@ fn parse_v4(pkt: &[u8]) -> Result<ParsedIp, ProtocolError> {
         is_fragment,
         flow_key,
         is_interactive_hint,
+        is_pure_tcp_ack,
     })
 }
 
@@ -215,6 +233,8 @@ fn parse_v6(pkt: &[u8]) -> Result<ParsedIp, ProtocolError> {
             .map(|fk| matches!(fk.dst_port, 22 | 53) || matches!(fk.src_port, 22 | 53))
             .unwrap_or(false);
 
+    let is_pure_tcp_ack = is_pure_tcp_ack(&pkt[..limit], offset, proto, is_fragment);
+
     Ok(ParsedIp {
         version: IpVersion::V6,
         src_ip,
@@ -225,6 +245,7 @@ fn parse_v6(pkt: &[u8]) -> Result<ParsedIp, ProtocolError> {
         is_fragment,
         flow_key,
         is_interactive_hint,
+        is_pure_tcp_ack,
     })
 }
 

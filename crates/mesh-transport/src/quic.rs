@@ -25,6 +25,7 @@ use crate::tcp::normalize_socket_addr;
 
 const UDP_SOCK_BUF_BYTES: usize = 8 * 1024 * 1024;
 pub const QUIC_DGRAM_BUF_BYTES: usize = 512 * 1024;
+const QUIC_DGRAM_RECV_BUF_BYTES: usize = 2 * 1024 * 1024;
 /// Minimum usable QUIC datagram payload accepted at handshake before PLPMTUD probes larger MTUs.
 const MIN_QUIC_HANDSHAKE_PAYLOAD: usize = 1000;
 
@@ -397,9 +398,18 @@ fn build_transport_config() -> Arc<TransportConfig> {
     cfg.max_idle_timeout(Some(Duration::from_secs(180).try_into().unwrap()));
     cfg.keep_alive_interval(None);
     cfg.initial_rtt(Duration::from_millis(80));
-    cfg.datagram_receive_buffer_size(Some(QUIC_DGRAM_BUF_BYTES));
+    cfg.datagram_receive_buffer_size(Some(QUIC_DGRAM_RECV_BUF_BYTES));
     cfg.datagram_send_buffer_size(QUIC_DGRAM_BUF_BYTES);
     cfg.send_window(8 * 1024 * 1024);
+    // Negotiate RFC 9000 ACK Frequency (gracefully ignored by peers without the extension):
+    // ACK every ~11 packets at high packet rates (5.5x fewer QUIC ACK packets/sec) while keeping
+    // max_ack_delay at 2ms and reordering_threshold at 2 so weak-net & loss recovery stay snappy.
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq
+        .ack_eliciting_threshold(10u32.into())
+        .max_ack_delay(Some(Duration::from_millis(2)))
+        .reordering_threshold(2u32.into());
+    cfg.ack_frequency_config(Some(ack_freq));
     cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
     Arc::new(cfg)
 }

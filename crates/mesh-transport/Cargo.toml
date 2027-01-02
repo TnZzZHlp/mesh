@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
 mesh-protocol.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true

@@ -44,8 +44,8 @@ pub enum PathState {
 pub const MIN_EFFECTIVE_RATE_BPS: f64 = 64.0 * 1024.0;
 /// Initial optimistic probe rate (25 MiB/s = 200 Mbit/s) so fast links don't stall on cold start.
 pub const INITIAL_RATE_BPS: f64 = 25.0 * 1024.0 * 1024.0;
-/// Upper sanity cap (2.5 GiB/s = 20 Gbit/s).
-pub const MAX_EFFECTIVE_RATE_BPS: f64 = 2.5 * 1024.0 * 1024.0 * 1024.0;
+/// Upper sanity cap (10 GiB/s = 80 Gbit/s) so multi-lane high-speed links are not artificially clamped.
+pub const MAX_EFFECTIVE_RATE_BPS: f64 = 10.0 * 1024.0 * 1024.0 * 1024.0;
 pub const PROBE_FAILURES_FOR_DOWN: u32 = 3;
 /// Expire measured congestion bandwidth after 3 minutes of inactivity so recovered paths are not permanently penalized.
 pub const BANDWIDTH_MEASUREMENT_TTL: Duration = Duration::from_secs(180);
@@ -87,13 +87,14 @@ pub struct PathStats {
     pub recent_backpressure: bool,
     pub(crate) pacing_gain: f64,
     pub(crate) queue_until: Instant,
-    recent_queued_bytes: usize,
+    pub(crate) recent_queued_bytes: usize,
     pub(crate) queue_sample_bytes: u64,
     pub(crate) last_queue_probe: Option<Instant>,
     queue_saturated: bool,
     pub(crate) tcp_gso: bool,
     pub(crate) tcp_gso_v6: bool,
-    pub(crate) fast_tcp: bool,
+    pub(crate) fast_tcp_tx_until: Option<Instant>,
+    pub(crate) fast_tcp_rx_until: Option<Instant>,
     pub(crate) restart_until: Instant,
     drain_sample: Option<(Instant, u64, usize)>,
     slow_window: bool,
@@ -151,7 +152,8 @@ impl PathStats {
             queue_saturated: false,
             tcp_gso: false,
             tcp_gso_v6: false,
-            fast_tcp: false,
+            fast_tcp_tx_until: None,
+            fast_tcp_rx_until: None,
             restart_until: now,
             drain_sample: None,
             slow_window: false,
@@ -181,6 +183,16 @@ impl PathStats {
         !self.shared_underlay && self.min_rtt_us < 1_000. && self.srtt_us < 35_000.
     }
 
+    /// Clean low-latency underlay suitable for fast-TCP GSO pinning, pure-ACK affinity, and burst
+    /// coalescing — including single-NIC `shared_underlay` peers whose link is verified healthy
+    /// and jitter-free (always false on weak-net / lossy / bufferbloated shared underlays).
+    #[inline]
+    pub(crate) fn clean_low_latency(&self) -> bool {
+        (self.low_latency() || self.gso_underlay_eligible())
+            && self.min_rtt_us < 1_000.
+            && self.srtt_us < 35_000.
+    }
+
     #[inline]
     pub(crate) fn gso_underlay_eligible(&self) -> bool {
         !self.shared_underlay
@@ -194,8 +206,7 @@ impl PathStats {
     pub(crate) fn include_inflight(&self) -> bool {
         cfg!(target_os = "linux")
             && self.identity.transport == TransportKind::Tcp
-            && !self.shared_underlay
-            && self.min_rtt_us < 1_000.
+            && self.clean_low_latency()
     }
 
     pub(crate) fn observe_tcp_drain(&mut self, queued: usize, now: Instant) {

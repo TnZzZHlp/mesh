@@ -23,13 +23,13 @@ use tracing::debug;
 use crate::error::TransportError;
 use crate::pki::{extract_node_id_from_cert_der, server_name_for_node};
 
-const CONTROL_QUEUE_CAP: usize = 128;
-const DATA_QUEUE_CAP: usize = 512;
-const READ_BATCH_FRAMES: usize = 128;
+pub(crate) const CONTROL_QUEUE_CAP: usize = 128;
+pub(crate) const DATA_QUEUE_CAP: usize = 512;
+pub(crate) const READ_BATCH_FRAMES: usize = 128;
 const WRITE_BATCH_MAX_BYTES: usize = 64 * 1024;
-const WRITE_BUFFER_CAP: usize = 72 * 1024;
+pub(crate) const WRITE_BUFFER_CAP: usize = 72 * 1024;
 const WRITE_BATCH_MAX_FRAMES: usize = 128;
-const READ_BUF_CAP: usize = 256 * 1024;
+pub(crate) const READ_BUF_CAP: usize = 256 * 1024;
 const TCP_SOCK_BUF_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const TCP_NOTSENT_LOWAT_DEFAULT: u32 = 32 * 1024;
@@ -56,21 +56,118 @@ impl TcpDial {
     }
 }
 
+/// Inbound event produced by `TcpDirectReceiver::recv_event` (zero-hop RX on `fast_tls`).
+pub enum TcpRxEvent {
+    Control(ControlMessage),
+    Data(Vec<Bytes>),
+}
+
+pub(crate) enum TcpPeerRx {
+    Channel {
+        ctrl_rx: mpsc::Receiver<ControlMessage>,
+        data_rx: TcpDataReceiver,
+        ctrl_open: bool,
+    },
+    FastTls(Box<crate::fast_tls::FastTlsRx>),
+}
+
 /// Authenticated TCP/TLS peer connection with bounded control-prioritized coalescing writer
 /// and zero-copy batched framing reader.
 pub struct TcpPeerConn {
     pub dial: Option<TcpDial>,
-    peer_node_id: NodeId,
-    negotiated_kx: Option<String>,
-    max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
-    ctrl_tx: mpsc::Sender<Bytes>,
-    data_tx: DataTx,
-    ctrl_rx: mpsc::Receiver<ControlMessage>,
-    data_rx: TcpDataReceiver,
+    pub(crate) peer_node_id: NodeId,
+    pub(crate) negotiated_kx: Option<String>,
+    pub(crate) max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
+    pub(crate) ctrl_tx: mpsc::Sender<QueuedControl>,
+    pub(crate) data_tx: DataTx,
+    pub(crate) rx: TcpPeerRx,
+    pub(crate) backlog: Arc<Backlog>,
+    pub(crate) direct_tx: Option<Arc<crate::fast_tls::FastTlsDirectTx>>,
+    pub(crate) fast_tls: bool,
+}
+
+/// Drop-accounted queued control frame. Even if `FrameWriter::drop` closes & drains the channel
+/// while a sender still holds an outstanding Tokio `mpsc::Permit`, Tokio drops the `QueuedControl`
+/// upon `permit.send`, reconciling `ctrl_pending` cleanly without leaks or underflow.
+pub(crate) struct QueuedControl {
+    frame: Option<Bytes>,
     backlog: Arc<Backlog>,
 }
 
+impl QueuedControl {
+    pub(crate) fn new(frame: Bytes, backlog: Arc<Backlog>) -> Self {
+        backlog.ctrl_pending.fetch_add(1, Ordering::Release);
+        Self {
+            frame: Some(frame),
+            backlog,
+        }
+    }
+
+    #[inline]
+    fn into_frame(mut self) -> Bytes {
+        self.frame.take().expect("QueuedControl consumed once")
+    }
+}
+
+impl Drop for QueuedControl {
+    fn drop(&mut self) {
+        if self.frame.is_some() {
+            self.backlog.ctrl_pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Drop-accounted queued data item. Owns both `backlog.bytes` and `backlog.slots` permits across
+/// channel queuing and outstanding Tokio `mpsc::Permit` reservations so writer shutdown can never
+/// leak queue occupancy or phantom byte accounting.
+pub(crate) struct QueuedData {
+    item: Option<TxItem>,
+    slots: usize,
+    bytes: usize,
+    backlog: Arc<Backlog>,
+}
+
+impl QueuedData {
+    fn new(item: TxItem, slots: usize, bytes: usize, backlog: Arc<Backlog>) -> Self {
+        backlog.bytes.fetch_add(bytes, Ordering::Release);
+        Self {
+            item: Some(item),
+            slots,
+            bytes,
+            backlog,
+        }
+    }
+
+    #[inline]
+    fn is_gso(&self) -> bool {
+        matches!(self.item, Some(TxItem::Gso { .. }))
+    }
+
+    #[inline]
+    fn into_parts(mut self) -> (TxItem, usize, usize) {
+        let item = self.item.take().expect("QueuedData consumed once");
+        let slots = std::mem::replace(&mut self.slots, 0);
+        let bytes = std::mem::replace(&mut self.bytes, 0);
+        (item, slots, bytes)
+    }
+}
+
+impl Drop for QueuedData {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.backlog.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+        if self.slots > 0 {
+            self.backlog.slots.add_permits(self.slots);
+        }
+    }
+}
+
 impl TcpPeerConn {
+    pub fn is_fast_tls(&self) -> bool {
+        self.fast_tls
+    }
+
     pub fn peer_node_id(&self) -> NodeId {
         self.peer_node_id
     }
@@ -97,27 +194,47 @@ impl TcpPeerConn {
 
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), TransportError> {
         let frame = msg.encode_frame()?;
-        self.ctrl_tx
-            .send(frame)
+        if let Some(direct) = &self.direct_tx {
+            match direct.try_send_frame_direct(&frame, MAX_CONTROL_FRAME_LEN) {
+                crate::fast_tls::DirectTxResult::Sent => return Ok(()),
+                crate::fast_tls::DirectTxResult::Error(err) => return Err(err),
+                crate::fast_tls::DirectTxResult::FallbackQueue => {}
+            }
+        }
+        let queued = QueuedControl::new(frame, self.backlog.clone());
+        let permit = self
+            .ctrl_tx
+            .reserve()
             .await
-            .map_err(|_| TransportError::Closed("tcp writer closed".into()))
+            .map_err(|_| TransportError::Closed("tcp writer closed".into()))?;
+        self.backlog.publish_control(permit, queued)
     }
 
     pub async fn recv_data(&mut self) -> Result<Bytes, TransportError> {
-        self.data_rx
-            .recv()
-            .await
-            .ok_or_else(|| TransportError::Closed("tcp reader closed".into()))
+        match &mut self.rx {
+            TcpPeerRx::Channel { data_rx, .. } => data_rx
+                .recv()
+                .await
+                .ok_or_else(|| TransportError::Closed("tcp reader closed".into())),
+            TcpPeerRx::FastTls(rx) => rx
+                .recv_data()
+                .await
+                .ok_or_else(|| TransportError::Closed("tcp reader closed".into())),
+        }
     }
 
     pub async fn recv_control(&mut self) -> Result<ControlMessage, TransportError> {
-        self.ctrl_rx
-            .recv()
-            .await
-            .ok_or_else(|| TransportError::Closed("tcp control reader closed".into()))
+        match &mut self.rx {
+            TcpPeerRx::Channel { ctrl_rx, .. } => ctrl_rx
+                .recv()
+                .await
+                .ok_or_else(|| TransportError::Closed("tcp control reader closed".into())),
+            TcpPeerRx::FastTls(rx) => rx.recv_control().await,
+        }
     }
 
-    pub fn split(self) -> (TcpPeerSender, TcpPeerReceiver) {
+    /// Split into sender and zero-hop direct receiver (no intermediate RX task/channel on fast_tls).
+    pub fn split_direct(self) -> (TcpPeerSender, TcpDirectReceiver) {
         (
             TcpPeerSender {
                 peer_node_id: self.peer_node_id,
@@ -125,11 +242,35 @@ impl TcpPeerConn {
                 ctrl_tx: self.ctrl_tx,
                 data_tx: self.data_tx,
                 backlog: self.backlog,
+                direct_tx: self.direct_tx,
+            },
+            TcpDirectReceiver {
+                peer_node_id: self.peer_node_id,
+                rx: self.rx,
+            },
+        )
+    }
+
+    pub fn split(self) -> (TcpPeerSender, TcpPeerReceiver) {
+        let (ctrl_rx, data_rx) = match self.rx {
+            TcpPeerRx::Channel {
+                ctrl_rx, data_rx, ..
+            } => (ctrl_rx, data_rx),
+            TcpPeerRx::FastTls(rx) => crate::fast_tls::spawn_rx_bridge(*rx),
+        };
+        (
+            TcpPeerSender {
+                peer_node_id: self.peer_node_id,
+                max_inner_mtu: self.max_inner_mtu,
+                ctrl_tx: self.ctrl_tx,
+                data_tx: self.data_tx,
+                backlog: self.backlog,
+                direct_tx: self.direct_tx,
             },
             TcpPeerReceiver {
                 peer_node_id: self.peer_node_id,
-                ctrl_rx: self.ctrl_rx,
-                data_rx: self.data_rx,
+                ctrl_rx,
+                data_rx,
             },
         )
     }
@@ -139,12 +280,18 @@ impl TcpPeerConn {
 pub struct TcpPeerSender {
     pub peer_node_id: NodeId,
     max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
-    ctrl_tx: mpsc::Sender<Bytes>,
-    data_tx: DataTx,
-    backlog: Arc<Backlog>,
+    pub(crate) ctrl_tx: mpsc::Sender<QueuedControl>,
+    pub(crate) data_tx: DataTx,
+    pub(crate) backlog: Arc<Backlog>,
+    pub(crate) direct_tx: Option<Arc<crate::fast_tls::FastTlsDirectTx>>,
 }
 
 impl TcpPeerSender {
+    #[inline]
+    pub fn supports_direct_tx(&self) -> bool {
+        self.direct_tx.is_some()
+    }
+
     pub fn max_inner_mtu(&self) -> u16 {
         self.max_inner_mtu
             .load(std::sync::atomic::Ordering::Acquire)
@@ -156,6 +303,14 @@ impl TcpPeerSender {
     }
     #[inline]
     pub fn try_send_data(&self, frame: Bytes) -> Result<(), TransportError> {
+        if let Some(direct) = &self.direct_tx {
+            let max_len = MAX_CONTROL_FRAME_LEN.max(DATA_HEADER_LEN + usize::from(self.max_inner_mtu()));
+            match direct.try_send_frame_direct(&frame, max_len) {
+                crate::fast_tls::DirectTxResult::Sent => return Ok(()),
+                crate::fast_tls::DirectTxResult::Error(err) => return Err(err),
+                crate::fast_tls::DirectTxResult::FallbackQueue => {}
+            }
+        }
         self.data_tx.try_send(TxItem::One(frame))
     }
 
@@ -168,10 +323,20 @@ impl TcpPeerSender {
 
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), TransportError> {
         let frame = msg.encode_frame()?;
-        self.ctrl_tx
-            .send(frame)
+        if let Some(direct) = &self.direct_tx {
+            match direct.try_send_frame_direct(&frame, MAX_CONTROL_FRAME_LEN) {
+                crate::fast_tls::DirectTxResult::Sent => return Ok(()),
+                crate::fast_tls::DirectTxResult::Error(err) => return Err(err),
+                crate::fast_tls::DirectTxResult::FallbackQueue => {}
+            }
+        }
+        let queued = QueuedControl::new(frame, self.backlog.clone());
+        let permit = self
+            .ctrl_tx
+            .reserve()
             .await
-            .map_err(|_| TransportError::Closed("tcp writer closed".into()))
+            .map_err(|_| TransportError::Closed("tcp writer closed".into()))?;
+        self.backlog.publish_control(permit, queued)
     }
 
     pub fn try_send_gso(
@@ -188,7 +353,9 @@ impl TcpPeerSender {
     }
 
     /// Enqueue a TCP GSO buffer whose virtio/IP/TCP header has already been validated
-    /// into a `ValidatedGso` borrowing proof token.
+    /// into a `ValidatedGso` borrowing proof token. GSO stays pipelined onto the lane's
+    /// dedicated L2-hot TX task so single-flow throughput pipelines TUN reads with AES-GCM + TCP
+    /// writes across cores and colliding TUN flows still encrypt in parallel across TCP lanes.
     pub fn try_send_gso_validated(
         &self,
         header: DataHeader,
@@ -228,8 +395,15 @@ impl TcpPeerSender {
         if packets.len() > WRITE_BATCH_MAX_FRAMES {
             return Err(TransportError::QueueFull);
         }
-        let mut wire = self.backlog.take_buffer();
         let limit = (DATA_HEADER_LEN + usize::from(self.max_inner_mtu())).min(u16::MAX as usize);
+        if let Some(direct) = &self.direct_tx {
+            match direct.try_send_ip_batch_direct(packets, limit) {
+                crate::fast_tls::DirectTxResult::Sent => return Ok(()),
+                crate::fast_tls::DirectTxResult::Error(err) => return Err(err),
+                crate::fast_tls::DirectTxResult::FallbackQueue => {}
+            }
+        }
+        let mut wire = self.backlog.take_buffer();
         for (header, payload) in packets {
             let size = DATA_HEADER_LEN + payload.len();
             if size > limit {
@@ -255,7 +429,10 @@ impl TcpPeerSender {
 
     #[inline]
     pub fn queue_len_approx(&self) -> usize {
-        DATA_QUEUE_CAP - self.backlog.slots.available_permits()
+        if self.backlog.slots.is_closed() {
+            return 0;
+        }
+        DATA_QUEUE_CAP.saturating_sub(self.backlog.slots.available_permits())
     }
 
     #[inline]
@@ -268,7 +445,12 @@ impl TcpPeerSender {
     }
 
     pub fn buffered_bytes(&self) -> usize {
-        self.backlog.bytes.load(Ordering::Relaxed) + self.backlog.writing.load(Ordering::Relaxed)
+        if self.backlog.slots.is_closed() {
+            return 0;
+        }
+        self.backlog.bytes.load(Ordering::Relaxed)
+            + self.backlog.writing.load(Ordering::Relaxed)
+            + self.backlog.direct_writing.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -313,6 +495,54 @@ impl TcpPeerSender {
     }
 }
 
+/// Zero-hop direct TCP receiver returned by `TcpPeerConn::split_direct`.
+pub struct TcpDirectReceiver {
+    pub peer_node_id: NodeId,
+    pub(crate) rx: TcpPeerRx,
+}
+
+impl TcpDirectReceiver {
+    /// Receive the next control message or data batch directly from the transport.
+    /// Cancel-safe for use inside `tokio::select!`.
+    pub async fn recv_event(&mut self) -> Option<TcpRxEvent> {
+        match &mut self.rx {
+            TcpPeerRx::FastTls(rx) => rx.recv_event().await,
+            TcpPeerRx::Channel {
+                ctrl_rx,
+                data_rx,
+                ctrl_open,
+            } => loop {
+                tokio::select! {
+                    biased;
+                    maybe_ctrl = ctrl_rx.recv(), if *ctrl_open => match maybe_ctrl {
+                        Some(msg) => return Some(TcpRxEvent::Control(msg)),
+                        None => *ctrl_open = false,
+                    },
+                    maybe_data = data_rx.recv_batch() => {
+                        return maybe_data.map(TcpRxEvent::Data);
+                    }
+                }
+            },
+        }
+    }
+
+    /// Wait until this receiver observes fatal cancellation (FastTls) or control closure/event
+    /// (Channel), without consuming any queued data frames.
+    pub async fn wait_fatal_or_ctrl(&mut self) {
+        match &mut self.rx {
+            TcpPeerRx::FastTls(rx) => rx.wait_fatal().await,
+            TcpPeerRx::Channel { ctrl_rx, .. } => {
+                // Only abort a pre-barrier wait on an unexpected control message; clean peer EOF
+                // (`None`) may still have valid data frames buffered in `data_rx` that must be
+                // drained once the primary-lane barrier arrives.
+                if ctrl_rx.recv().await.is_none() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+}
+
 pub struct TcpPeerReceiver {
     pub peer_node_id: NodeId,
     pub ctrl_rx: mpsc::Receiver<ControlMessage>,
@@ -320,8 +550,8 @@ pub struct TcpPeerReceiver {
 }
 
 pub struct TcpDataReceiver {
-    batches: mpsc::Receiver<Vec<Bytes>>,
-    pending: std::vec::IntoIter<Bytes>,
+    pub(crate) batches: mpsc::Receiver<Vec<Bytes>>,
+    pub(crate) pending: std::vec::IntoIter<Bytes>,
 }
 
 impl TcpDataReceiver {
@@ -356,20 +586,82 @@ impl TcpDataReceiver {
     }
 }
 
-struct Backlog {
-    gso: std::sync::Mutex<Vec<Vec<u8>>>,
-    pool: std::sync::Mutex<Vec<BytesMut>>,
-    slots: Semaphore,
-    bytes: AtomicUsize,
-    writing: AtomicUsize,
-    fast_mode: AtomicBool,
+const PUBLISH_CLOSED: usize = 1usize << (usize::BITS - 1);
+
+struct PublishGuard<'a>(&'a AtomicUsize);
+
+impl Drop for PublishGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub(crate) struct Backlog {
+    pub(crate) gso: std::sync::Mutex<Vec<Vec<u8>>>,
+    pub(crate) pool: std::sync::Mutex<Vec<BytesMut>>,
+    pub(crate) slots: Semaphore,
+    pub(crate) bytes: AtomicUsize,
+    pub(crate) writing: AtomicUsize,
+    pub(crate) direct_writing: AtomicUsize,
+    pub(crate) ctrl_pending: AtomicUsize,
+    /// Lock-free publish/shutdown barrier: high bit = `PUBLISH_CLOSED` set by `FrameWriter::drop`,
+    /// low bits = active `permit.send(...)` publishers. Guarantees no reserved Tokio `mpsc::Permit`
+    /// can publish an item into a dead channel after `FrameWriter::drop` finishes draining.
+    pub(crate) publish_state: AtomicUsize,
+    pub(crate) fast_mode: AtomicBool,
     #[cfg(target_os = "linux")]
-    applied_fast_lowat: std::sync::Mutex<Option<bool>>,
+    pub(crate) applied_fast_lowat: std::sync::Mutex<Option<bool>>,
     #[cfg(target_os = "linux")]
-    socket: std::sync::Weak<Socket>,
+    pub(crate) socket: std::sync::Weak<Socket>,
 }
 
 impl Backlog {
+    #[inline]
+    pub(crate) fn publish_control(
+        &self,
+        permit: mpsc::Permit<'_, QueuedControl>,
+        queued: QueuedControl,
+    ) -> Result<(), TransportError> {
+        let prev = self.publish_state.fetch_add(1, Ordering::AcqRel);
+        let _guard = PublishGuard(&self.publish_state);
+        if prev & PUBLISH_CLOSED != 0 {
+            drop(permit);
+            drop(queued);
+            return Err(TransportError::Closed("tcp writer closed".into()));
+        }
+        permit.send(queued);
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn publish_data(
+        self: &Arc<Self>,
+        permit: mpsc::Permit<'_, QueuedData>,
+        slots: tokio::sync::SemaphorePermit<'_>,
+        item: TxItem,
+        count: usize,
+        bytes: usize,
+    ) -> Result<(), TransportError> {
+        let prev = self.publish_state.fetch_add(1, Ordering::AcqRel);
+        let _guard = PublishGuard(&self.publish_state);
+        if prev & PUBLISH_CLOSED != 0 {
+            drop(permit);
+            drop(slots);
+            return Err(TransportError::Closed("tcp writer closed".into()));
+        }
+        let queued = QueuedData::new(item, count, bytes, self.clone());
+        slots.forget();
+        permit.send(queued);
+        Ok(())
+    }
+
+    fn close_publishers_and_wait(&self) {
+        self.publish_state
+            .fetch_or(PUBLISH_CLOSED, Ordering::AcqRel);
+        while self.publish_state.load(Ordering::Acquire) & !PUBLISH_CLOSED != 0 {
+            std::hint::spin_loop();
+        }
+    }
     fn take_buffer(&self) -> BytesMut {
         self.pool
             .try_lock()
@@ -519,6 +811,13 @@ pub async fn connect_tcp_peer_from(
         remote: addr,
         config: client_cfg.clone(),
     };
+    if client_cfg.enable_secret_extraction && crate::fast_tls::is_enabled() {
+        let mut conn =
+            crate::fast_tls::connect_tcp_fast_tls(stream, expected_peer, client_cfg, max_inner_mtu)
+                .await?;
+        conn.dial = Some(dial);
+        return Ok(conn);
+    }
     let mut conn = connect_tls_stream(stream, expected_peer, client_cfg, max_inner_mtu).await?;
     conn.dial = Some(dial);
     Ok(conn)
@@ -694,6 +993,14 @@ impl TcpPeerListener {
         let server_cfg = self.server_cfg.clone();
         let max_inner_mtu = self.max_inner_mtu.load(Ordering::Acquire);
         async move {
+            if server_cfg.enable_secret_extraction && crate::fast_tls::is_enabled() {
+                return tokio::time::timeout(
+                    ACCEPT_TLS_TIMEOUT,
+                    crate::fast_tls::accept_tcp_fast_tls(stream, server_cfg, max_inner_mtu),
+                )
+                .await
+                .map_err(|_| TransportError::Tls("tls server handshake timed out".into()))?;
+            }
             tokio::time::timeout(
                 ACCEPT_TLS_TIMEOUT,
                 accept_tls_stream(stream, server_cfg, max_inner_mtu),
@@ -727,7 +1034,7 @@ fn append_wire_frame(batch: &mut BytesMut, frame: &[u8], max_frame_len: usize) -
     true
 }
 
-enum TxItem {
+pub(crate) enum TxItem {
     One(Bytes),
     Batch(Vec<Bytes>),
     Wire(BytesMut, usize),
@@ -739,9 +1046,12 @@ enum TxItem {
 }
 
 #[derive(Clone)]
-struct DataTx {
-    tx: mpsc::Sender<TxItem>,
-    backlog: Arc<Backlog>,
+pub(crate) struct DataTx {
+    pub(crate) tx: mpsc::Sender<QueuedData>,
+    pub(crate) backlog: Arc<Backlog>,
+    /// Optional lifetime token held by all `TcpPeerConn`/`TcpPeerSender` handles for the fallback
+    /// `tokio_rustls` driver so it detects sender drop immediately even while queued frames remain.
+    pub(crate) _alive: Option<Arc<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl DataTx {
@@ -773,13 +1083,11 @@ impl DataTx {
             }
         })?;
         let item = make();
-        self.backlog.bytes.fetch_add(bytes, Ordering::Relaxed);
-        slots.forget();
-        permit.send(item);
-        Ok(())
+        self.backlog
+            .publish_data(permit, slots, item, count, bytes)
     }
 
-    async fn send(&self, frame: Bytes) -> Result<(), TransportError> {
+    pub(crate) async fn send(&self, frame: Bytes) -> Result<(), TransportError> {
         let closed = |_| TransportError::Closed("tcp writer closed".into());
         let slot = self.backlog.slots.acquire().await.map_err(closed)?;
         let permit = self
@@ -787,12 +1095,9 @@ impl DataTx {
             .reserve()
             .await
             .map_err(|_| TransportError::Closed("tcp writer closed".into()))?;
+        let bytes = frame.len() + 2;
         self.backlog
-            .bytes
-            .fetch_add(frame.len() + 2, Ordering::Relaxed);
-        slot.forget();
-        permit.send(TxItem::One(frame));
-        Ok(())
+            .publish_data(permit, slot, TxItem::One(frame), 1, bytes)
     }
 }
 
@@ -808,103 +1113,221 @@ impl TxItem {
     }
 }
 
-struct FrameWriter {
-    control: mpsc::Receiver<Bytes>,
-    data: mpsc::Receiver<TxItem>,
-    stashed: Option<TxItem>,
-    pending: std::vec::IntoIter<Bytes>,
-    batch: BytesMut,
-    gso: Vec<(Vec<u8>, usize)>,
-    offset: usize,
-    max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
-    backlog: Arc<Backlog>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FillBatch {
+    Ready,
+    Closed,
+    InvalidFrame,
+}
+
+pub(crate) struct FrameWriter {
+    pub(crate) control: mpsc::Receiver<QueuedControl>,
+    pub(crate) data: mpsc::Receiver<QueuedData>,
+    pub(crate) control_closed: bool,
+    pub(crate) data_closed: bool,
+    pub(crate) stashed: Option<QueuedData>,
+    pub(crate) pending: std::vec::IntoIter<Bytes>,
+    pub(crate) batch: BytesMut,
+    pub(crate) gso: Vec<(Vec<u8>, usize)>,
+    pub(crate) offset: usize,
+    pub(crate) max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
+    pub(crate) backlog: Arc<Backlog>,
 }
 
 impl Drop for FrameWriter {
     fn drop(&mut self) {
         self.backlog.slots.close();
+        self.data.close();
+        self.control.close();
+        // Fence off all concurrent `permit.send(...)` publishers BEFORE draining the channels so
+        // no sender holding an already-reserved Tokio `mpsc::Permit` can leave an undrained item
+        // stranded in a closed channel while surviving senders still exist.
+        self.backlog.close_publishers_and_wait();
+        let _ = self.stashed.take();
+        let mut pending_slots = 0usize;
+        let mut pending_bytes = 0usize;
+        for frame in self.pending.by_ref() {
+            pending_slots = pending_slots.saturating_add(1);
+            pending_bytes = pending_bytes.saturating_add(frame.len() + 2);
+        }
+        if pending_bytes > 0 {
+            self.backlog.bytes.fetch_sub(pending_bytes, Ordering::AcqRel);
+        }
+        if pending_slots > 0 {
+            self.backlog.slots.add_permits(pending_slots);
+        }
+        while self.data.try_recv().is_ok() {}
+        while self.control.try_recv().is_ok() {}
+        self.backlog.writing.store(0, Ordering::Release);
+        self.backlog.direct_writing.store(0, Ordering::Release);
     }
 }
 
 impl FrameWriter {
-    fn fill_batch(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
-        let mut count = 0;
-        let mut bytes = 0;
+    pub(crate) fn new(
+        control: mpsc::Receiver<QueuedControl>,
+        data: mpsc::Receiver<QueuedData>,
+        max_inner_mtu: Arc<std::sync::atomic::AtomicU16>,
+        backlog: Arc<Backlog>,
+    ) -> Self {
+        Self {
+            control,
+            data,
+            control_closed: false,
+            data_closed: false,
+            stashed: None,
+            pending: Vec::new().into_iter(),
+            batch: BytesMut::with_capacity(WRITE_BUFFER_CAP),
+            gso: Vec::with_capacity(4),
+            offset: 0,
+            max_inner_mtu,
+            backlog,
+        }
+    }
+
+    pub(crate) fn fill_batch(&mut self, cx: &mut Context<'_>) -> Poll<FillBatch> {
+        let mut count = 0usize;
+        let mut ctrl_count = 0usize;
+        let mut bytes = 0usize;
         let mut gso_bytes = 0usize;
         let fast = self.backlog.fast_mode.load(Ordering::Relaxed);
         let max_gso = if fast { 4 } else { 1 };
         let max_len = MAX_CONTROL_FRAME_LEN
             .max(DATA_HEADER_LEN + usize::from(self.max_inner_mtu.load(Ordering::Acquire)));
+        let mut invalid = false;
+
         for _ in 0..WRITE_BATCH_MAX_FRAMES {
             if self.batch.len() >= WRITE_BATCH_MAX_BYTES {
                 break;
             }
             let empty = self.batch.is_empty() && self.gso.is_empty();
-            let ctrl = if !self.gso.is_empty() {
+            let ctrl = if !self.gso.is_empty() || self.control_closed {
                 None
             } else if empty {
                 match self.control.poll_recv(cx) {
-                    Poll::Ready(None) => return Poll::Ready(false),
+                    Poll::Ready(None) => {
+                        self.control_closed = true;
+                        None
+                    }
                     Poll::Ready(frame) => frame,
                     Poll::Pending => None,
                 }
             } else {
-                self.control.try_recv().ok()
+                match self.control.try_recv() {
+                    Ok(frame) => Some(frame),
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        self.control_closed = true;
+                        None
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => None,
+                }
             };
-            let frame = if let Some(frame) = ctrl {
-                frame
+            let frame = if let Some(queued) = ctrl {
+                ctrl_count += 1;
+                queued.into_frame()
             } else {
                 let frame = if !self.gso.is_empty() {
-                    let Ok(item) = self.data.try_recv() else {
+                    if self.data_closed {
                         break;
+                    }
+                    let queued = match self.data.try_recv() {
+                        Ok(item) => item,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            self.data_closed = true;
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
                     };
-                    match item {
+                    if !queued.is_gso() {
+                        self.stashed = Some(queued);
+                        break;
+                    }
+                    let (
                         TxItem::Gso {
                             buffer: buf,
                             len,
                             frames,
-                        } => {
-                            count += frames;
-                            bytes += len;
-                            gso_bytes += len;
-                            self.gso.push((buf, len));
-                            if self.gso.len() >= max_gso
-                                || self.batch.len() + gso_bytes >= 256 * 1024
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                        other => {
-                            self.stashed = Some(other);
-                            break;
-                        }
+                        },
+                        q_slots,
+                        q_bytes,
+                    ) = queued.into_parts()
+                    else {
+                        unreachable!()
+                    };
+                    debug_assert_eq!((q_slots, q_bytes), (frames, len));
+                    count += q_slots;
+                    bytes += q_bytes;
+                    gso_bytes += len;
+                    self.gso.push((buf, len));
+                    if self.gso.len() >= max_gso || self.batch.len() + gso_bytes >= 256 * 1024 {
+                        break;
                     }
+                    continue;
                 } else if let Some(frame) = self.pending.next() {
                     frame
                 } else {
-                    let item = if let Some(item) = self.stashed.take() {
+                    let queued = if let Some(item) = self.stashed.take() {
                         item
+                    } else if self.data_closed {
+                        if empty {
+                            if self.control_closed {
+                                return Poll::Ready(FillBatch::Closed);
+                            }
+                            // Control channel is still open and was already polled Pending above.
+                            return Poll::Pending;
+                        }
+                        break;
                     } else if empty {
-                        let Some(item) = ready!(self.data.poll_recv(cx)) else {
-                            return Poll::Ready(false);
-                        };
-                        item
+                        match self.data.poll_recv(cx) {
+                            Poll::Ready(Some(item)) => item,
+                            Poll::Ready(None) => {
+                                self.data_closed = true;
+                                if self.control_closed {
+                                    return Poll::Ready(FillBatch::Closed);
+                                }
+                                // Control channel may still have messages; re-poll it once now.
+                                match self.control.poll_recv(cx) {
+                                    Poll::Ready(Some(queued)) => {
+                                        ctrl_count += 1;
+                                        let frame = queued.into_frame();
+                                        if !append_wire_frame(&mut self.batch, &frame, max_len) {
+                                            invalid = true;
+                                        }
+                                        break;
+                                    }
+                                    Poll::Ready(None) => {
+                                        self.control_closed = true;
+                                        return Poll::Ready(FillBatch::Closed);
+                                    }
+                                    Poll::Pending => return Poll::Pending,
+                                }
+                            }
+                            Poll::Pending => return Poll::Pending,
+                        }
                     } else {
-                        let Ok(item) = self.data.try_recv() else {
-                            break;
-                        };
-                        item
+                        match self.data.try_recv() {
+                            Ok(item) => item,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                self.data_closed = true;
+                                break;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                        }
                     };
+                    let (item, q_slots, q_bytes) = queued.into_parts();
                     match item {
-                        TxItem::One(frame) => frame,
+                        TxItem::One(frame) => {
+                            debug_assert_eq!((q_slots, q_bytes), (1, frame.len() + 2));
+                            frame
+                        }
                         TxItem::Gso {
                             buffer: buf,
                             len,
                             frames,
                         } => {
-                            count += frames;
-                            bytes += len;
+                            debug_assert_eq!((q_slots, q_bytes), (frames, len));
+                            count += q_slots;
+                            bytes += q_bytes;
                             gso_bytes += len;
                             self.gso.push((buf, len));
                             if self.gso.len() >= max_gso
@@ -915,8 +1338,9 @@ impl FrameWriter {
                             continue;
                         }
                         TxItem::Wire(mut wire, frames) => {
-                            bytes += wire.len();
-                            count += frames;
+                            debug_assert_eq!((q_slots, q_bytes), (frames, wire.len()));
+                            bytes += q_bytes;
+                            count += q_slots;
                             if self.batch.is_empty() {
                                 std::mem::swap(&mut self.batch, &mut wire);
                             } else {
@@ -930,7 +1354,10 @@ impl FrameWriter {
                         }
                         TxItem::Batch(frames) => {
                             self.pending = frames.into_iter();
-                            self.pending.next().unwrap()
+                            let Some(first) = self.pending.next() else {
+                                continue;
+                            };
+                            first
                         }
                     }
                 };
@@ -939,18 +1366,41 @@ impl FrameWriter {
                 frame
             };
             if !append_wire_frame(&mut self.batch, &frame, max_len) {
-                return Poll::Ready(false);
+                invalid = true;
+                break;
             }
         }
+        if invalid {
+            if count != 0 {
+                self.backlog.slots.add_permits(count);
+                self.backlog.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            }
+            if ctrl_count != 0 {
+                self.backlog
+                    .ctrl_pending
+                    .fetch_sub(ctrl_count, Ordering::AcqRel);
+            }
+            self.batch.clear();
+            self.gso.clear();
+            self.backlog.writing.store(0, Ordering::Release);
+            return Poll::Ready(FillBatch::InvalidFrame);
+        }
+        // Publish `writing` BEFORE decrementing `bytes`/`ctrl_pending` so concurrent direct-TX
+        // checks (which load `bytes` -> `ctrl_pending` -> `writing` with Acquire) never observe a
+        // transient zero while a dequeued batch is waiting to be sealed and written.
+        self.backlog
+            .writing
+            .store(self.batch.len() + gso_bytes, Ordering::Release);
         if count != 0 {
             self.backlog.slots.add_permits(count);
-            self.backlog.bytes.fetch_sub(bytes, Ordering::Relaxed);
+            self.backlog.bytes.fetch_sub(bytes, Ordering::AcqRel);
         }
-        self.backlog.writing.store(
-            self.batch.len() + gso_bytes,
-            Ordering::Relaxed,
-        );
-        Poll::Ready(true)
+        if ctrl_count != 0 {
+            self.backlog
+                .ctrl_pending
+                .fetch_sub(ctrl_count, Ordering::AcqRel);
+        }
+        Poll::Ready(FillBatch::Ready)
     }
 
     fn poll_tls<S: AsyncRead + AsyncWrite + Unpin>(
@@ -969,8 +1419,15 @@ impl FrameWriter {
                 }
             }
             if self.batch.is_empty() && self.gso.is_empty() {
-                if !ready!(self.fill_batch(cx)) {
-                    return Poll::Ready(Ok(()));
+                match ready!(self.fill_batch(cx)) {
+                    FillBatch::Ready => {}
+                    FillBatch::Closed => return Poll::Ready(Ok(())),
+                    FillBatch::InvalidFrame => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "invalid outbound tcp frame",
+                        )));
+                    }
                 }
             }
             let total = self.batch.len() + self.gso.iter().map(|g| g.1).sum::<usize>();
@@ -1120,7 +1577,7 @@ fn poll_flush_underlay<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn deliver_frames(
+pub(crate) async fn deliver_frames(
     read_buf: &mut BytesMut,
     max_inner_mtu: &std::sync::atomic::AtomicU16,
     peer_node_id: NodeId,
@@ -1221,30 +1678,25 @@ where
         slots: Semaphore::new(DATA_QUEUE_CAP),
         bytes: AtomicUsize::new(0),
         writing: AtomicUsize::new(0),
+        direct_writing: AtomicUsize::new(0),
+        ctrl_pending: AtomicUsize::new(0),
+        publish_state: AtomicUsize::new(0),
         fast_mode: AtomicBool::new(false),
         #[cfg(target_os = "linux")]
         applied_fast_lowat: std::sync::Mutex::new(None),
     });
     let (ctrl_tx, control) = mpsc::channel(CONTROL_QUEUE_CAP);
     let (tx, data) = mpsc::channel(DATA_QUEUE_CAP);
+    let (tx_alive, mut tx_dropped) = tokio::sync::oneshot::channel::<()>();
     let data_tx = DataTx {
         tx,
         backlog: backlog.clone(),
+        _alive: Some(Arc::new(tx_alive)),
     };
     let (ctrl_in_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(CONTROL_QUEUE_CAP);
     let (data_in_tx, batches) = mpsc::channel::<Vec<Bytes>>(32);
     let shared_mtu = Arc::new(std::sync::atomic::AtomicU16::new(max_inner_mtu));
-    let mut writer = FrameWriter {
-        control,
-        data,
-        stashed: None,
-        pending: Vec::new().into_iter(),
-        batch: BytesMut::with_capacity(WRITE_BUFFER_CAP),
-        gso: Vec::with_capacity(4),
-        offset: 0,
-        max_inner_mtu: shared_mtu.clone(),
-        backlog: backlog.clone(),
-    };
+    let mut writer = FrameWriter::new(control, data, shared_mtu.clone(), backlog.clone());
     let rx_mtu = shared_mtu.clone();
 
     tokio::spawn(async move {
@@ -1268,33 +1720,126 @@ where
         let mut slab_size = READ_BUF_CAP;
         let mut read_buf = BytesMut::with_capacity(slab_size);
         let mut retired = std::collections::VecDeque::<BytesMut>::new();
-        let drive = async {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WriteState {
+            Active,
+            ShuttingDown,
+            Closed,
+        }
+        let mut write_state = WriteState::Active;
+        let mut read_closed = false;
+        let mut tx_alive = true;
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
+        let mut ctrl_in_tx = Some(ctrl_in_tx);
+        let mut data_in_tx = Some(data_in_tx);
+        let poll_write_side = |cx: &mut Context<'_>,
+                               write_state: &mut WriteState,
+                               writer: &mut FrameWriter,
+                               stream: &mut tokio_rustls::TlsStream<tokio::io::BufReader<S>>|
+         -> Poll<std::io::Result<bool>> {
             loop {
-                if !read_buf.try_reclaim(64 * 1024) {
-                    if read_buf.len() > 16 * 1024 {
-                        slab_size = READ_BUF_CAP * 2;
-                    }
-                    let mut slab = retired
-                        .iter_mut()
-                        .position(|buf| buf.try_reclaim(slab_size))
-                        .map(|idx| retired.swap_remove_back(idx).unwrap())
-                        .unwrap_or_else(|| BytesMut::with_capacity(slab_size));
-                    slab.extend_from_slice(&read_buf);
-                    read_buf.clear();
-                    while retired.len() >= 4 {
-                        retired.pop_front();
-                    }
-                    retired.push_back(std::mem::replace(&mut read_buf, slab));
+                match *write_state {
+                    WriteState::Active => match writer.poll_tls(cx, stream) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) => *write_state = WriteState::ShuttingDown,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    },
+                    WriteState::ShuttingDown => match Pin::new(&mut *stream).poll_shutdown(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) => {
+                            *write_state = WriteState::Closed;
+                            return Poll::Ready(Ok(true));
+                        }
+                        Poll::Ready(Err(e)) => {
+                            debug!(%peer_node_id, error = %e, "tcp half-close shutdown error");
+                            *write_state = WriteState::Closed;
+                            return Poll::Ready(Ok(true));
+                        }
+                    },
+                    WriteState::Closed => return Poll::Pending,
                 }
-                let mut eof = false;
-                let read = poll_fn(|cx| {
+            }
+        };
+        while !read_closed || write_state != WriteState::Closed {
+            if read_closed {
+                // Remote sent clean EOF (half-close); allow unrestricted outbound TX while any
+                // local sender handle remains alive, then enforce a bounded 1s final drain once
+                // all local senders drop so a non-reading peer can never leak the task/stream.
+                let write_fut = poll_fn(|cx| {
                     let fast = writer.backlog.fast_mode.load(Ordering::Relaxed);
                     if fast != applied_tls_fast {
                         set_tls_limit(&mut stream, fast);
                         applied_tls_fast = fast;
                     }
-                    if let Poll::Ready(result) = writer.poll_tls(cx, &mut stream) {
-                        return Poll::Ready(result.map(|_| 0));
+                    poll_write_side(cx, &mut write_state, &mut writer, &mut stream)
+                });
+                tokio::pin!(write_fut);
+                let res = loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut write_fut => break res,
+                        _ = &mut tx_dropped, if tx_alive => {
+                            tx_alive = false;
+                            drain_deadline = Some(
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                            );
+                        }
+                        _ = tokio::time::sleep_until(
+                            drain_deadline.unwrap_or_else(tokio::time::Instant::now),
+                        ), if drain_deadline.is_some() => {
+                            debug!(%peer_node_id, "fallback tcp half-close drain timed out after sender drop");
+                            write_state = WriteState::Closed;
+                            break Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "half-close write drain timed out",
+                            ));
+                        }
+                    }
+                };
+                if let Err(e) = res {
+                    debug!(%peer_node_id, error = %e, "tcp half-close write error");
+                    break;
+                }
+                continue;
+            }
+            if !read_buf.try_reclaim(64 * 1024) {
+                if read_buf.len() > 16 * 1024 {
+                    slab_size = READ_BUF_CAP * 2;
+                }
+                let mut slab = retired
+                    .iter_mut()
+                    .position(|buf| buf.try_reclaim(slab_size))
+                    .map(|idx| retired.swap_remove_back(idx).unwrap())
+                    .unwrap_or_else(|| BytesMut::with_capacity(slab_size));
+                slab.extend_from_slice(&read_buf);
+                read_buf.clear();
+                while retired.len() >= 4 {
+                    retired.pop_front();
+                }
+                retired.push_back(std::mem::replace(&mut read_buf, slab));
+            }
+            let mut eof = false;
+            let mut read_err = false;
+            let data_closed = data_in_tx.as_ref().unwrap().closed();
+            let ctrl_closed = ctrl_in_tx.as_ref().unwrap().closed();
+            let read_res = tokio::select! {
+                _ = data_closed => {
+                    // Local receiver dropped: abort connection immediately.
+                    break;
+                }
+                _ = ctrl_closed => {
+                    break;
+                }
+                res = poll_fn(|cx| {
+                    let fast = writer.backlog.fast_mode.load(Ordering::Relaxed);
+                    if fast != applied_tls_fast {
+                        set_tls_limit(&mut stream, fast);
+                        applied_tls_fast = fast;
+                    }
+                    if let Poll::Ready(Err(e)) =
+                        poll_write_side(cx, &mut write_state, &mut writer, &mut stream)
+                    {
+                        return Poll::Ready(Err(e));
                     }
                     let mut total = 0;
                     for _ in 0..32 {
@@ -1306,7 +1851,7 @@ where
                             Poll::Ready(Ok(n)) => total += n,
                             Poll::Ready(Err(e)) => {
                                 debug!(%peer_node_id, error = %e, "tcp read error");
-                                eof = true;
+                                read_err = true;
                                 break;
                             }
                             Poll::Pending if total == 0 => return Poll::Pending,
@@ -1317,24 +1862,24 @@ where
                         }
                     }
                     Poll::Ready(Ok(total))
-                })
-                .await;
-                match read {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(e) => {
-                        debug!(%peer_node_id, error = %e, "tcp io error");
-                        break;
-                    }
-                }
+                }) => res,
+            };
+            if let Err(e) = read_res {
+                debug!(%peer_node_id, error = %e, "tcp io error");
+                break;
+            }
+            if read_err {
+                break;
+            }
+            if !read_buf.is_empty() {
                 let mut deliver = pin!(deliver_frames(
                     &mut read_buf,
                     &rx_mtu,
                     peer_node_id,
-                    &ctrl_in_tx,
-                    &data_in_tx
+                    ctrl_in_tx.as_ref().unwrap(),
+                    data_in_tx.as_ref().unwrap(),
                 ));
-                if !poll_fn(|cx| {
+                let delivered = poll_fn(|cx| {
                     if let Poll::Ready(ok) = deliver.as_mut().poll(cx) {
                         return Poll::Ready(ok);
                     }
@@ -1343,22 +1888,26 @@ where
                         set_tls_limit(&mut stream, fast);
                         applied_tls_fast = fast;
                     }
-                    writer.poll_tls(cx, &mut stream).map(|_| false)
+                    match poll_write_side(cx, &mut write_state, &mut writer, &mut stream) {
+                        Poll::Ready(Err(_)) => Poll::Ready(false),
+                        _ => Poll::Pending,
+                    }
                 })
-                .await
-                    || eof
-                {
+                .await;
+                if !delivered {
                     break;
                 }
             }
-        };
-        tokio::select! {
-            _ = data_in_tx.closed() => {}
-            _ = ctrl_in_tx.closed() => {}
-            _ = drive => {}
+            if eof {
+                read_closed = true;
+                ctrl_in_tx = None;
+                data_in_tx = None;
+            }
         }
         writer.backlog.writing.store(0, Ordering::Relaxed);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), stream.shutdown()).await;
+        if write_state != WriteState::Closed {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), stream.shutdown()).await;
+        }
     });
 
     TcpPeerConn {
@@ -1368,12 +1917,17 @@ where
         max_inner_mtu: shared_mtu,
         ctrl_tx,
         data_tx,
-        ctrl_rx,
-        data_rx: TcpDataReceiver {
-            batches,
-            pending: Default::default(),
+        rx: TcpPeerRx::Channel {
+            ctrl_rx,
+            data_rx: TcpDataReceiver {
+                batches,
+                pending: Default::default(),
+            },
+            ctrl_open: true,
         },
         backlog,
+        direct_tx: None,
+        fast_tls: false,
     }
 }
 
@@ -1553,5 +2107,184 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_tls_bidirectional_half_close_preserves_opposite_direction() {
+        let ca = NetworkCa::generate("fallback-half-close").unwrap();
+        let a = DeviceIdentity::generate();
+        let b = DeviceIdentity::generate();
+        let client = build_client_config(&ca.issue_member_cert(&a).unwrap(), ALPN_MESH_DATA).unwrap();
+        let server = build_server_config(&ca.issue_member_cert(&b).unwrap(), ALPN_MESH_DATA).unwrap();
+
+        let (s_cli, s_srv) = tokio::io::duplex(64 * 1024);
+        let (a_conn, b_conn) = tokio::try_join!(
+            connect_tls_stream(s_cli, b.node_id(), client, DEFAULT_INNER_MTU),
+            accept_tls_stream(s_srv, server, DEFAULT_INNER_MTU),
+        )
+        .unwrap();
+        let (a_tx, mut a_rx) = a_conn.split();
+        let (b_tx, mut b_rx) = b_conn.split();
+
+        for seq in 0..64u64 {
+            let f = encode_data_datagram(
+                &DataHeader::new(0, seq, 1, seq),
+                &[seq as u8; 1000],
+                DEFAULT_INNER_MTU,
+            )
+            .unwrap();
+            a_tx.try_send_data(f).unwrap();
+        }
+        // Local TX half-close on A: drains all 64 queued frames and sends close_notify.
+        drop(a_tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for seq in 0..64u64 {
+                let got = b_rx.data_rx.recv().await.expect("missing drained frame");
+                let (hdr, _) = decode_data_frame(&got, DEFAULT_INNER_MTU).unwrap();
+                assert_eq!(hdr.packet_seq, seq);
+            }
+            assert!(b_rx.data_rx.recv().await.is_none());
+            assert!(b_rx.ctrl_rx.recv().await.is_none());
+
+            // Remote EOF on B MUST NOT terminate B's outbound TX: B sends a reply after EOF!
+            let reply = encode_data_datagram(
+                &DataHeader::new(0, 999, 2, 0),
+                &[0xbb; 200],
+                DEFAULT_INNER_MTU,
+            )
+            .unwrap();
+            b_tx.try_send_data(reply).unwrap();
+            drop(b_tx);
+
+            let got_reply = a_rx
+                .data_rx
+                .recv()
+                .await
+                .expect("half-closed peer reply lost in fallback TLS driver");
+            assert_eq!(
+                decode_data_frame(&got_reply, DEFAULT_INNER_MTU)
+                    .unwrap()
+                    .0
+                    .packet_seq,
+                999
+            );
+            assert!(a_rx.data_rx.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+
+        // Backpressured non-reading peer after remote half-close: once local handles drop,
+        // the fallback driver MUST exit within the bounded drain window and drop the stream.
+        struct DropNotifyStream {
+            inner: tokio::io::DuplexStream,
+            dropped: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+        impl Drop for DropNotifyStream {
+            fn drop(&mut self) {
+                if let Some(tx) = self.dropped.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl AsyncRead for DropNotifyStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for DropNotifyStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let client2 =
+            build_client_config(&ca.issue_member_cert(&a).unwrap(), ALPN_MESH_DATA).unwrap();
+        let server2 =
+            build_server_config(&ca.issue_member_cert(&b).unwrap(), ALPN_MESH_DATA).unwrap();
+        let (s_cli2, s_srv2) = tokio::io::duplex(4096);
+        let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel();
+        let tracked_srv = DropNotifyStream {
+            inner: s_srv2,
+            dropped: Some(drop_tx),
+        };
+        // Connect peer A directly with raw `TlsConnector` (no background reader task!) so after
+        // A sends `close_notify` via `shutdown()`, A genuinely stops reading the duplex pipe.
+        let connector2 = TlsConnector::from(client2);
+        let server_name2 = server_name_for_node(&b.node_id()).unwrap();
+        let (mut a_tls2, b_conn2) = tokio::try_join!(
+            async {
+                connector2
+                    .connect(server_name2, s_cli2)
+                    .await
+                    .map_err(|e| TransportError::Tls(e.to_string()))
+            },
+            accept_tls_stream(tracked_srv, server2, DEFAULT_INNER_MTU),
+        )
+        .unwrap();
+        let (b_tx2, mut b_rx2) = b_conn2.split();
+
+        // Peer A sends TLS `close_notify` and then genuinely stops reading `a_tls2`.
+        a_tls2.shutdown().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), b_rx2.data_rx.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Peer B floods outbound TX far beyond the 4 KiB duplex pipe, permanently backpressuring
+        // `spawn_framed_driver` in its `read_closed` branch.
+        for seq in 0..64u64 {
+            let f = encode_data_datagram(
+                &DataHeader::new(0, seq, 1, seq),
+                &[0xcc; 1024],
+                DEFAULT_INNER_MTU,
+            )
+            .unwrap();
+            b_tx2.try_send_data(f).unwrap();
+        }
+        // While `b_tx2` remains alive, B's driver must NOT time out or drop the stream.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            drop_rx.try_recv().is_err(),
+            "driver must stay alive while local sender handle is still held"
+        );
+
+        let dropped_at = std::time::Instant::now();
+        drop(b_tx2);
+        drop(b_rx2);
+
+        // Once all local handles drop, B's fallback driver MUST hit the bounded 1s drain deadline
+        // and drop the underlying stream (no task/stream/buffer leak).
+        tokio::time::timeout(std::time::Duration::from_secs(3), &mut drop_rx)
+            .await
+            .expect("fallback TLS driver leaked stream/task under permanent half-close backpressure")
+            .expect("stream drop notifier cancelled");
+        assert!(
+            dropped_at.elapsed() >= std::time::Duration::from_millis(900),
+            "expected writer to remain blocked until the 1s drain deadline (elapsed {:?})",
+            dropped_at.elapsed()
+        );
+        drop(a_tls2);
     }
 }

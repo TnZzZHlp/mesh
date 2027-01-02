@@ -385,6 +385,9 @@ pub fn build_server_config_with_provider(
     cfg.max_early_data_size = 0;
     cfg.send_tls13_tickets = 0;
     cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    if alpn == ALPN_MESH_DATA {
+        cfg.enable_secret_extraction = true;
+    }
     Ok(Arc::new(cfg))
 }
 
@@ -417,6 +420,9 @@ pub fn build_client_config_with_provider(
     cfg.alpn_protocols = vec![alpn.to_vec()];
     cfg.enable_early_data = false;
     cfg.resumption = Resumption::disabled();
+    if alpn == ALPN_MESH_DATA {
+        cfg.enable_secret_extraction = true;
+    }
     Ok(Arc::new(cfg))
 }
 

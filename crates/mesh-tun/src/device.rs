@@ -796,23 +796,7 @@ impl MeshTun {
         if total <= 1 {
             return 0;
         }
-        let ip = mesh_protocol::gso::ip_payload(pkt);
-        if ip.len() >= 24 && (ip[0] >> 4) == 4 {
-            let ihl = usize::from(ip[0] & 0x0f) * 4;
-            if ip.len() >= ihl + 4 {
-                let ports = u32::from_ne_bytes([
-                    ip[ihl],
-                    ip[ihl + 1],
-                    ip[ihl + 2],
-                    ip[ihl + 3],
-                ]);
-                return (ports.wrapping_mul(0x9e37_79b1) >> 24) as usize % total;
-            }
-        } else if ip.len() >= 44 && (ip[0] >> 4) == 6 {
-            let ports = u32::from_ne_bytes([ip[40], ip[41], ip[42], ip[43]]);
-            return (ports.wrapping_mul(0x9e37_79b1) >> 24) as usize % total;
-        }
-        0
+        queue_index_for_ip(mesh_protocol::gso::ip_payload(pkt), total)
     }
 
     pub async fn recv_batch(&self) -> io::Result<MutexGuard<'_, RecvBatch>> {
@@ -987,14 +971,16 @@ impl MeshTun {
                     remaining = &remaining[1..];
                     continue;
                 }
-                // Pure TCP ACKs / tiny control packets (<= 64B) cannot be GRO-coalesced;
-                // bypass GROTable lock and heap buffers.
-                if remaining[0].len() <= 64 {
+                // Pure TCP ACKs / tiny control packets (<= 80B, covering IPv4 + IPv6 TCP ACKs
+                // with 12-byte timestamp options) cannot be GRO-coalesced; bypass GROTable lock
+                // and heap buffers while preserving flow-consistent queue hashing.
+                if remaining[0].len() <= 80 {
                     let frame = framed(&remaining[0], &mut stack);
-                    let res = match self.dev.try_send(&frame) {
+                    let dev = self.queue_dev(self.queue_index_for_packet(&remaining[0]));
+                    let res = match dev.try_send(&frame) {
                         Ok(_) => Ok(()),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            self.dev.send(&frame).await.map(|_| ())
+                            dev.send(&frame).await.map(|_| ())
                         }
                         Err(e) => Err(e),
                     };
@@ -1005,6 +991,8 @@ impl MeshTun {
                     remaining = &remaining[1..];
                     continue;
                 }
+                let q = self.queue_index_for_packet(&remaining[0]);
+                let dev = self.queue_dev(q);
                 let mut writer = self.writer.lock().await;
                 let GroWriter { table, buffers } = writer.get_or_insert_with(|| GroWriter {
                     table: GROTable::new(),
@@ -1013,7 +1001,11 @@ impl MeshTun {
                 let n = remaining
                     .iter()
                     .take(IDEAL_BATCH_SIZE)
-                    .take_while(|p| p.first() != Some(&1) && p.len() > 64)
+                    .take_while(|p| {
+                        p.first() != Some(&1)
+                            && p.len() > 80
+                            && self.queue_index_for_packet(p) == q
+                    })
                     .count();
                 let chunk = &remaining[..n];
                 remaining = &remaining[n..];
@@ -1028,7 +1020,14 @@ impl MeshTun {
                     if count == 0 {
                         break;
                     }
-                    if let Err(e) = self.dev.send(&buffers[0]).await {
+                    let res = match dev.try_send(&buffers[0]) {
+                        Ok(_) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            dev.send(&buffers[0]).await.map(|_| ())
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = res {
                         return (delivered, Some(e));
                     }
                     delivered += count;
@@ -1042,8 +1041,7 @@ impl MeshTun {
                     buf.resize(VIRTIO_NET_HDR_LEN, 0);
                     buf.extend_from_slice(pkt);
                 }
-                if let Err(e) = self
-                    .dev
+                if let Err(e) = dev
                     .send_multiple(table, &mut buffers[..chunk.len()], VIRTIO_NET_HDR_LEN)
                     .await
                 {
@@ -1088,8 +1086,8 @@ impl MeshTun {
     pub async fn send(&self, pkt: &[u8]) -> Result<usize, TunError> {
         #[cfg(target_os = "linux")]
         if self.offload_enabled {
-            return Ok(self
-                .dev
+            let dev = self.queue_dev(self.queue_index_for_packet(pkt));
+            return Ok(dev
                 .send(&framed(pkt, &mut [0; VIRTIO_NET_HDR_LEN + 2048]))
                 .await?
                 .saturating_sub(VIRTIO_NET_HDR_LEN));
@@ -1102,8 +1100,8 @@ impl MeshTun {
     pub fn try_send(&self, pkt: &[u8]) -> std::io::Result<usize> {
         #[cfg(target_os = "linux")]
         if self.offload_enabled {
-            return Ok(self
-                .dev
+            let dev = self.queue_dev(self.queue_index_for_packet(pkt));
+            return Ok(dev
                 .try_send(&framed(pkt, &mut [0; VIRTIO_NET_HDR_LEN + 2048]))?
                 .saturating_sub(VIRTIO_NET_HDR_LEN));
         }
@@ -1349,6 +1347,71 @@ impl MeshTun {
         Ok(())
     }
 }
+#[cfg(target_os = "linux")]
+#[inline]
+fn queue_index_for_ip(ip: &[u8], total: usize) -> usize {
+    if total <= 1 || ip.len() < 20 {
+        return 0;
+    }
+    match ip[0] >> 4 {
+        4 => {
+            let ihl = usize::from(ip[0] & 0x0f) * 4;
+            let is_fragment = (ip[6] & 0x3f) != 0 || ip[7] != 0;
+            let proto = ip[9];
+            if !is_fragment
+                && matches!(proto, mesh_protocol::IPPROTO_TCP | mesh_protocol::IPPROTO_UDP)
+                && ihl >= 20
+                && ip.len() >= ihl + 4
+            {
+                let ports = u32::from_ne_bytes([ip[ihl], ip[ihl + 1], ip[ihl + 2], ip[ihl + 3]]);
+                return (ports.wrapping_mul(0x9e37_79b1) >> 24) as usize % total;
+            }
+            0
+        }
+        6 if ip.len() >= 44 => {
+            let next_hdr = ip[6];
+            if matches!(
+                next_hdr,
+                mesh_protocol::IPPROTO_TCP | mesh_protocol::IPPROTO_UDP
+            ) {
+                let ports = u32::from_ne_bytes([ip[40], ip[41], ip[42], ip[43]]);
+                return (ports.wrapping_mul(0x9e37_79b1) >> 24) as usize % total;
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn queue_index_handles_fragments_and_v6_extensions_deterministically() {
+    // Non-fragment IPv4 TCP hashes deterministically by ports.
+    let mut v4 = vec![0u8; 40];
+    v4[0] = 0x45;
+    v4[9] = mesh_protocol::IPPROTO_TCP;
+    v4[20..24].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    let q = queue_index_for_ip(&v4, 4);
+    assert!(q < 4);
+    // Same flow with larger payload hashes identically.
+    let mut v4_big = v4.clone();
+    v4_big.resize(1280, 0xaa);
+    assert_eq!(queue_index_for_ip(&v4_big, 4), q);
+    // IPv4 fragment falls back safely to queue 0 instead of reading bogus ports.
+    let mut v4_frag = v4.clone();
+    v4_frag[6] = 0x20; // MF flag
+    assert_eq!(queue_index_for_ip(&v4_frag, 4), 0);
+    // IPv6 TCP hashes deterministically; IPv6 with extension header falls back to queue 0.
+    let mut v6 = vec![0u8; 60];
+    v6[0] = 0x60;
+    v6[6] = mesh_protocol::IPPROTO_TCP;
+    v6[40..44].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    assert_eq!(queue_index_for_ip(&v6, 4), q);
+    let mut v6_ext = v6.clone();
+    v6_ext[6] = 44; // Fragment extension header
+    assert_eq!(queue_index_for_ip(&v6_ext, 4), 0);
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn policy_changes_keep_default_route() {

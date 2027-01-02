@@ -5,16 +5,38 @@ use tokio::sync::oneshot;
 
 const EXTRA: usize = 3;
 const SLOT_SHIFT: u32 = 7;
+/// Jitter-tolerant TTL for fast (>500 Mbps) TCP mode (~1.9x the 200ms reporting cadence, yet
+/// <500ms so brief idle transitions tear down extra lanes promptly); full slow reporting windows
+/// (`us >= 100ms`) also clear `fast_rx`/`fast_tx` immediately.
+const FAST_LANE_TTL: Duration = Duration::from_millis(380);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LaneStop {
+    /// Performance-driven retirement (slow link / idle): `Lane.sender` initiated TLS half-close
+    /// (`close_notify`); the RX task retains any pending barrier and drains remote in-flight RX
+    /// frames until peer EOF or the bounded 3s deadline. Dropping `Lane` without sending
+    /// `LaneStop::Graceful` (e.g. `revoke()`, `close_all_paths()`, or `Lanes::remove()`) signals
+    /// immediate terminal abort with zero draining.
+    Graceful,
+}
 
 struct Lane {
     sender: PathSender,
     token: u64,
-    _stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<LaneStop>>,
+}
+
+impl Lane {
+    fn retire_graceful(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(LaneStop::Graceful);
+        }
+    }
 }
 
 pub(super) struct Lanes {
-    dial: Option<TcpDial>,
-    nonce: u64,
+    pub(super) dial: Option<TcpDial>,
+    pub(super) nonce: u64,
     slots: [Option<Lane>; EXTRA],
     gates: [watch::Sender<u64>; EXTRA],
     fast_rx: Option<Instant>,
@@ -22,6 +44,7 @@ pub(super) struct Lanes {
     retry: Option<Instant>,
     outgoing: u64,
     delivered: bool,
+    slow_ticks: u8,
 }
 
 impl Lanes {
@@ -39,6 +62,7 @@ impl Lanes {
             retry: None,
             outgoing: 0,
             delivered: false,
+            slow_ticks: 0,
         }
     }
 
@@ -46,6 +70,8 @@ impl Lanes {
         self.delivered |= bytes != 0;
         if us >= 10_000 && bytes > us.saturating_mul(63) {
             self.fast_rx = Some(Instant::now());
+        } else if us >= 100_000 {
+            self.fast_rx = None;
         }
     }
 
@@ -53,6 +79,8 @@ impl Lanes {
         self.delivered |= bytes != 0;
         if us >= 10_000 && bytes > us.saturating_mul(63) {
             self.fast_tx = Some(Instant::now());
+        } else if us >= 100_000 {
+            self.fast_tx = None;
         }
     }
 
@@ -76,49 +104,30 @@ impl Lanes {
         self.outgoing |= 1 << (id % 64);
     }
 
-    pub(super) fn fast_tx(&self, now: Instant) -> bool {
-        self.fast_tx
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(280))
+    #[inline]
+    pub(super) fn should_trigger_multi_flow(&self) -> bool {
+        self.dial.is_some() && !self.active() && self.outgoing.count_ones() >= 2
     }
 
-    pub(super) fn fast(&self, now: Instant) -> bool {
-        self.fast_tx(now)
-            || self
-                .fast_rx
-                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(280))
+    /// Immediately kick off extra TCP data lanes as soon as >=2 bulk GSO flows are observed on
+    /// either TX or RX on a freshly measured >500 Mbps link (`self.fast(now)`), instead of waiting
+    /// up to 200ms for the next periodic probe/report tick. Never forges `fast_tx`/`fast_rx`.
+    pub(super) fn trigger_if_multi_flow(&mut self, sess: &Arc<PeerSession>, id: u64, now: Instant) {
+        self.trigger_if_multi_flow_with_incoming(sess, id, now, 0);
     }
 
-    fn active(&self) -> bool {
-        self.slots.iter().any(Option::is_some)
-    }
-
-    pub(super) fn congested(&self) -> bool {
-        self.slots
-            .iter()
-            .flatten()
-            .any(|lane| lane.sender.is_congested())
-    }
-
-    pub(super) fn tick(&mut self, sess: &Arc<PeerSession>, id: u64, now: Instant, incoming: u64) {
-        let outgoing = std::mem::take(&mut self.outgoing);
+    pub(super) fn trigger_if_multi_flow_with_incoming(
+        &mut self,
+        sess: &Arc<PeerSession>,
+        id: u64,
+        now: Instant,
+        incoming: u64,
+    ) {
         let Some(dial) = &self.dial else { return };
-        let delivered = std::mem::take(&mut self.delivered);
-        if self.fast_rx.is_none() && self.fast_tx.is_none() {
-            return;
-        }
-        if !self.fast(now) {
-            if self.active() && (delivered || outgoing != 0 || self.slots.iter().flatten().any(|lane| {
-                matches!(&lane.sender, PathSender::Tcp(t) if t.queued_bytes(true) != 0)
-            })) {
-                return;
-            }
-            self.slots = Default::default();
-            self.fast_rx = None;
-            self.fast_tx = None;
-            self.retry = None;
-            return;
-        }
-        if incoming.count_ones() < 2 && outgoing.count_ones() < 2 && !self.active() {
+        if self.active()
+            || (self.outgoing.count_ones() < 2 && incoming.count_ones() < 2)
+            || !self.fast(now)
+        {
             return;
         }
         if self.retry.is_some_and(|at| now < at) {
@@ -144,6 +153,110 @@ impl Lanes {
             });
         }
     }
+
+    pub(super) fn fast_tx_until(&self) -> Option<Instant> {
+        self.fast_tx.map(|at| at + FAST_LANE_TTL)
+    }
+
+    pub(super) fn fast_rx_until(&self) -> Option<Instant> {
+        self.fast_rx.map(|at| at + FAST_LANE_TTL)
+    }
+
+    pub(super) fn fast_tx(&self, now: Instant) -> bool {
+        self.fast_tx
+            .is_some_and(|at| now.saturating_duration_since(at) < FAST_LANE_TTL)
+    }
+
+    pub(super) fn fast_rx(&self, now: Instant) -> bool {
+        self.fast_rx
+            .is_some_and(|at| now.saturating_duration_since(at) < FAST_LANE_TTL)
+    }
+
+    pub(super) fn fast(&self, now: Instant) -> bool {
+        self.fast_tx(now) || self.fast_rx(now)
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
+
+    pub(super) fn congested(&self) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|lane| lane.sender.is_congested())
+    }
+
+    /// Returns `true` when secondary lanes were cleared so callers can refresh session-wide
+    /// `multi_lane_active` across all paths while holding `TxState`.
+    pub(super) fn tick(
+        &mut self,
+        sess: &Arc<PeerSession>,
+        id: u64,
+        now: Instant,
+        incoming: u64,
+    ) -> bool {
+        let outgoing = std::mem::take(&mut self.outgoing);
+        let Some(dial) = &self.dial else {
+            return false;
+        };
+        let delivered = std::mem::take(&mut self.delivered);
+        if !self.active() && self.fast_rx.is_none() && self.fast_tx.is_none() {
+            return false;
+        }
+        if !self.fast(now) {
+            let secondary_busy = self.slots.iter().flatten().any(|lane| {
+                matches!(&lane.sender, PathSender::Tcp(t) if t.queued_bytes(true) != 0)
+            });
+            if self.active() {
+                self.slow_ticks = self.slow_ticks.saturating_add(1);
+                // Tear down extra lanes once idle OR after ~1s (5 consecutive slow ticks) with
+                // drained secondary send queues so a sudden drop from Gbps -> shaped Mbps never
+                // keeps 4 parallel TCP congestion controllers competing on a narrow bottleneck.
+                if secondary_busy || ((delivered || outgoing != 0) && self.slow_ticks < 5) {
+                    return false;
+                }
+            }
+            let was_active = self.active();
+            for slot in &mut self.slots {
+                if let Some(lane) = slot.take() {
+                    lane.retire_graceful();
+                }
+            }
+            self.fast_rx = None;
+            self.fast_tx = None;
+            self.retry = None;
+            self.slow_ticks = 0;
+            return was_active;
+        }
+        self.slow_ticks = 0;
+        if incoming.count_ones() < 2 && outgoing.count_ones() < 2 && !self.active() {
+            return false;
+        }
+        if self.retry.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.retry = Some(now + Duration::from_secs(3));
+        for (slot, lane) in self.slots.iter().enumerate() {
+            if lane.is_some() {
+                continue;
+            }
+            let sess = sess.clone();
+            let dial = dial.clone();
+            let nonce = self.nonce;
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    sess.open_lane(id, dial, nonce, slot),
+                )
+                .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    debug!(id, slot, ?result, "TCP data lane unavailable");
+                }
+            });
+        }
+        false
+    }
 }
 
 impl PathIo {
@@ -158,7 +271,7 @@ impl PathIo {
 
     pub(super) fn route(&self, packet: &Prepared<'_>) -> (usize, &PathSender) {
         match packet {
-            Prepared::Ip(h, _, _) => self.lane(h.flow_id),
+            Prepared::Ip(h, _, _, _) => self.lane(h.flow_id),
             _ => (0, &self.sender),
         }
     }
@@ -209,7 +322,7 @@ fn invalid() -> TransportError {
 }
 
 impl PeerSession {
-    async fn open_lane(
+    pub(super) async fn open_lane(
         self: &Arc<Self>,
         id: u64,
         dial: TcpDial,
@@ -242,7 +355,7 @@ impl PeerSession {
         ) {
             return Err(invalid());
         }
-        self.install_lane(id, slot, remote.conn_nonce, conn)
+        self.install_lane(id, slot, remote.conn_nonce, conn).await
     }
 
     fn lane_peer(&self, h: &PeerHello) -> bool {
@@ -282,21 +395,53 @@ impl PeerSession {
             reason: None,
         })
         .await?;
-        self.install_lane(id, slot, token, conn)?;
+        self.install_lane(id, slot, token, conn).await?;
         Ok(id)
     }
 
-    fn install_lane(
+    pub(super) async fn install_lane(
         self: &Arc<Self>,
         id: u64,
         slot: usize,
         token: u64,
         conn: TcpPeerConn,
     ) -> Result<(), TransportError> {
-        let (sender, mut receiver) = conn.split();
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(TransportError::Closed("session revoked".into()));
+        }
+        let mut paths_closed = self.paths_closed.subscribe();
+        let (sender, mut receiver) = conn.split_direct();
         let (stop, mut stopped) = oneshot::channel();
+        // Pause direct lane-0 TX and drain any <=15us in-flight direct-TX packets on lane 0
+        // before emitting the fence marker so no lane-0 packet can ever overtake the fence.
+        struct PauseGuard(Arc<AtomicUsize>);
+        impl Drop for PauseGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let (_pause_guard, lane0_inflight) = {
+            let st = self.tx.lock().unwrap();
+            if self.revoked.load(Ordering::Acquire) || paths_closed.has_changed().unwrap_or(true) {
+                return Err(invalid());
+            }
+            let i = st
+                .path_stats
+                .iter()
+                .position(|p| p.path_id == id && p.state != PathState::Down)
+                .ok_or_else(invalid)?;
+            let io = &st.path_senders[i];
+            io.lane0_pause.fetch_add(1, Ordering::AcqRel);
+            (PauseGuard(io.lane0_pause.clone()), io.lane0_inflight.clone())
+        };
+        while lane0_inflight.load(Ordering::Acquire) > 0 {
+            tokio::task::yield_now().await;
+        }
         let (mut gate, rx, tcp_gso_rx) = {
             let mut st = self.tx.lock().unwrap();
+            if self.revoked.load(Ordering::Acquire) || paths_closed.has_changed().unwrap_or(true) {
+                return Err(invalid());
+            }
             let i = st
                 .path_stats
                 .iter()
@@ -321,29 +466,133 @@ impl PeerSession {
             lanes.slots[slot] = Some(Lane {
                 sender: PathSender::Tcp(sender),
                 token,
-                _stop: stop,
+                stop: Some(stop),
             });
-            (
+            let res = (
                 lanes.gates[slot].subscribe(),
                 io.rx.clone(),
                 io.tcp_gso_rx.clone(),
-            )
+            );
+            self.refresh_multi_lane_locked(&st);
+            res
         };
+        drop(_pause_guard);
         info!(id, slot, "attached encrypted TCP data lane");
         let sess = self.clone();
         tokio::spawn(async move {
             let mut state = RxLoop::new(sess.handlers.subscribe());
             state.tcp_gso = tcp_gso_rx;
             state.secondary = true;
-            tokio::select! {
-                _ = &mut stopped => return,
-                _ = receiver.ctrl_rx.recv() => {},
-                _ = async {
-                    if !matches!(tokio::time::timeout(Duration::from_secs(3),gate.wait_for(|v| *v == token)).await, Ok(Ok(_))) { return; }
-                    while let Some(frames) = receiver.data_rx.recv_batch().await {
-                        sess.handle_inbound_batch(id, frames, &mut state, &rx).await;
+            let mut drain_deadline: Option<tokio::time::Instant> = None;
+            let barrier_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut stop_pending = true;
+            let gate_ok = loop {
+                if sess.revoked.load(Ordering::Acquire)
+                    || paths_closed.has_changed().unwrap_or(true)
+                {
+                    break false;
+                }
+                if *gate.borrow() == token {
+                    break true;
+                }
+                let deadline =
+                    drain_deadline.map_or(barrier_deadline, |d| d.min(barrier_deadline));
+                tokio::select! {
+                    biased;
+                    _ = paths_closed.changed() => break false,
+                    res = gate.wait_for(|v| *v == token) => break res.is_ok(),
+                    res = &mut stopped, if stop_pending => {
+                        stop_pending = false;
+                        match res {
+                            Ok(LaneStop::Graceful) => {
+                                // Graceful retirement before barrier completion: arm the
+                                // bounded 3s drain deadline and retain the pending barrier
+                                // so peer in-flight secondary frames can still be drained
+                                // once the primary-lane fence arrives.
+                                drain_deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                            }
+                            Err(_) => break false,
+                        }
                     }
-                } => {}
+                    _ = receiver.wait_fatal_or_ctrl() => break false,
+                    _ = tokio::time::sleep_until(deadline) => break false,
+                }
+            };
+            if gate_ok {
+                loop {
+                    if sess.revoked.load(Ordering::Acquire)
+                        || paths_closed.has_changed().unwrap_or(true)
+                    {
+                        break;
+                    }
+                    let maybe_ev = tokio::select! {
+                        biased;
+                        _ = paths_closed.changed() => break,
+                        res = &mut stopped, if stop_pending => {
+                            stop_pending = false;
+                            match res {
+                                Ok(LaneStop::Graceful) => {
+                                    // Graceful performance-driven retirement: `Lane.sender`
+                                    // initiated TLS half-close (`close_notify`). Keep draining
+                                    // remote in-flight RX frames until peer EOF or bounded 3s
+                                    // deadline, while remaining immediately abortable on
+                                    // `paths_closed` / `revoke()`.
+                                    drain_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        _ = tokio::time::sleep_until(
+                            drain_deadline.unwrap_or_else(tokio::time::Instant::now),
+                        ), if drain_deadline.is_some() => break,
+                        ev = receiver.recv_event() => ev,
+                    };
+                    match maybe_ev {
+                        Some(mesh_transport::TcpRxEvent::Control(_)) | None => break,
+                        Some(mesh_transport::TcpRxEvent::Data(frames)) => {
+                            if sess.revoked.load(Ordering::Acquire)
+                                || paths_closed.has_changed().unwrap_or(true)
+                            {
+                                break;
+                            }
+                            // Observe revocation/shutdown (`paths_closed`), individual lane
+                            // removal (`stopped -> Err`), graceful retirement (`stopped -> Ok`
+                            // arming the 3s drain deadline), and the bounded 3s drain deadline
+                            // even while `handle_inbound_batch` is blocked on delivery.
+                            let batch = sess.handle_inbound_batch(id, frames, &mut state, &rx);
+                            tokio::pin!(batch);
+                            let aborted = loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = paths_closed.changed() => break true,
+                                    res = &mut stopped, if stop_pending => {
+                                        stop_pending = false;
+                                        match res {
+                                            Ok(LaneStop::Graceful) => {
+                                                drain_deadline = Some(
+                                                    tokio::time::Instant::now()
+                                                        + Duration::from_secs(3),
+                                                );
+                                            }
+                                            Err(_) => break true,
+                                        }
+                                    }
+                                    _ = tokio::time::sleep_until(
+                                        drain_deadline
+                                            .unwrap_or_else(tokio::time::Instant::now),
+                                    ), if drain_deadline.is_some() => break true,
+                                    _ = &mut batch => break false,
+                                }
+                            };
+                            if aborted {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             let mut st = sess.tx.lock().unwrap();
             if let Some(i) = st.path_stats.iter().position(|p| p.path_id == id)
@@ -351,6 +600,7 @@ impl PeerSession {
                 && lanes.slots[slot].as_ref().is_some_and(|l| l.token == token)
             {
                 lanes.slots[slot] = None;
+                sess.refresh_multi_lane_locked(&st);
             }
         });
         Ok(())

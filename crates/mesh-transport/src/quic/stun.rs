@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::future::poll_fn;
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
@@ -22,14 +23,20 @@ type Transaction = (SocketAddr, [u8; 12]);
 #[derive(Debug)]
 pub(super) struct Socket {
     inner: Arc<dyn AsyncUdpSocket>,
-    pending: Mutex<HashMap<Transaction, oneshot::Sender<SocketAddrV4>>>,
+    pending: Mutex<HashMap<Transaction, (u64, oneshot::Sender<SocketAddrV4>)>>,
+    pending_count: AtomicUsize,
+    next_gen: AtomicU64,
 }
 
-struct Registration<'a>(&'a Socket, Transaction);
+struct Registration<'a>(&'a Socket, Transaction, u64);
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.0.pending.lock().unwrap().remove(&self.1);
+        let mut pending = self.0.pending.lock().unwrap();
+        if pending.get(&self.1).is_some_and(|(epoch, _)| *epoch == self.2) {
+            pending.remove(&self.1);
+            self.0.pending_count.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -38,15 +45,27 @@ impl Socket {
         Self {
             inner,
             pending: Mutex::default(),
+            pending_count: AtomicUsize::new(0),
+            next_gen: AtomicU64::new(1),
         }
     }
 
+    #[cfg(test)]
+    fn register(
+        &self,
+        key: Transaction,
+        tx: oneshot::Sender<SocketAddrV4>,
+    ) -> Registration<'_> {
+        let epoch = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let mut pending = self.pending.lock().unwrap();
+        let replaced = pending.insert(key, (epoch, tx)).is_some();
+        if !replaced {
+            self.pending_count.fetch_add(1, Ordering::Release);
+        }
+        Registration(self, key, epoch)
+    }
+
     pub(super) async fn probe(&self, server: SocketAddr) -> Option<SocketAddrV4> {
-        let mut id = [0; 12];
-        rustls::crypto::aws_lc_rs::default_provider()
-            .secure_random
-            .fill(&mut id)
-            .ok()?;
         let destination = match (self.local_addr().ok()?, server) {
             (SocketAddr::V6(_), SocketAddr::V4(v4)) => {
                 SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
@@ -54,9 +73,26 @@ impl Socket {
             _ => server,
         };
         let (tx, rx) = oneshot::channel();
-        let key = (server, id);
-        self.pending.lock().unwrap().insert(key, tx);
-        let _registration = Registration(self, key);
+        let (id, _registration) = {
+            let mut id = [0; 12];
+            let mut chosen = None;
+            for _ in 0..8 {
+                rustls::crypto::aws_lc_rs::default_provider()
+                    .secure_random
+                    .fill(&mut id)
+                    .ok()?;
+                let key = (server, id);
+                let mut pending = self.pending.lock().unwrap();
+                if !pending.contains_key(&key) {
+                    let epoch = self.next_gen.fetch_add(1, Ordering::Relaxed);
+                    pending.insert(key, (epoch, tx));
+                    self.pending_count.fetch_add(1, Ordering::Release);
+                    chosen = Some((id, Registration(self, key, epoch)));
+                    break;
+                }
+            }
+            chosen?
+        };
         let request = binding_request(id);
         let transmit = Transmit {
             destination,
@@ -92,7 +128,10 @@ impl Socket {
             return false;
         }
         if let Some(mapped) = mapped_address(packet) {
-            let _ = pending.remove(&key).unwrap().send(mapped);
+            if let Some((_, sender)) = pending.remove(&key) {
+                self.pending_count.fetch_sub(1, Ordering::AcqRel);
+                let _ = sender.send(mapped);
+            }
         }
         true
     }
@@ -126,6 +165,12 @@ impl AsyncUdpSocket for Socket {
     ) -> Poll<io::Result<usize>> {
         loop {
             let n = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+            // Check pending_count AFTER inner.poll_recv succeeds: any STUN response received by
+            // `inner.poll_recv` was sent strictly after `pending_count.fetch_add(1, Release)`,
+            // eliminating any registration race while skipping per-datagram scanning on the QUIC hot path.
+            if self.pending_count.load(Ordering::Acquire) == 0 {
+                return Poll::Ready(Ok(n));
+            }
             let mut count = 0;
             for i in 0..n {
                 let mut info = meta[i];

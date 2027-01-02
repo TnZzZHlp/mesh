@@ -291,39 +291,212 @@ async fn cached_node_intercepts_before_routing_across_tun_swap() -> anyhow::Resu
         assert!(error.to_string().contains("unreachable"), "{error}");
     }
     let session = handle.diagnostics.sessions.read().await[&other.node_id()].clone();
-    let exchange = async |peer: tokio::net::UnixDatagram| -> anyhow::Result<()> {
+    let exchange = async |peer: &tokio::net::UnixDatagram| -> anyhow::Result<()> {
         peer.send(b"query").await?;
         let mut buf = [0; 32];
         let n = tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut buf)).await??;
         assert_eq!(&buf[..n], b"reply");
         Ok(())
     };
-    exchange(peer).await?;
+    exchange(&peer).await?;
     handle.set_power_mode(PowerMode::Idle);
     handle.notify_network_change();
-    let (tun, peer) = pair()?;
+    let (tun, peer2) = pair()?;
     handle.replace_tun(tun).await?;
     assert!(Arc::ptr_eq(
         &session,
         &handle.diagnostics.sessions.read().await[&other.node_id()]
     ));
-    exchange(peer).await?;
+    exchange(&peer2).await?;
 
-    // Detach TUN while keeping background sessions alive, then re-attach
+    // P1-2: Detach TUN while keeping background sessions alive — ALL 4 outbound workers
+    // (including inactive workers 1..3 on a single-queue TUN) MUST have dropped their strong
+    // `Arc<MeshTun>` BEFORE `detach_tun()` returns, closing the underlying fd immediately!
     handle.detach_tun().await?;
+    assert!(
+        peer2.send(b"after-detach").await.is_err(),
+        "detached TUN fd must already be closed when detach_tun() returns (no leaked strong Arc<MeshTun>)"
+    );
     let snap = handle.snapshot().await;
     assert_eq!(snap["tun_attached"], false);
     assert!(Arc::ptr_eq(
         &session,
         &handle.diagnostics.sessions.read().await[&other.node_id()]
     ));
-    let (tun, peer) = pair()?;
+    let (tun, peer3) = pair()?;
     handle.replace_tun(tun).await?;
     let snap = handle.snapshot().await;
     assert_eq!(snap["tun_attached"], true);
-    exchange(peer).await?;
+    exchange(&peer3).await?;
 
     tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await??;
     fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// P1-1 regression test: `outbound_queue`'s `Weak<MeshTun>` cache MUST be invalidated on every
+/// `tun_rx.changed()` wakeup, even when another strong `Arc<MeshTun>` to the old TUN is still
+/// alive (otherwise `has_changed()` returns `false` and `cached_tun.upgrade()` pins the worker
+/// onto the obsolete TUN across replacement or blocks `OutboundDrain::wait_idle()` across detach).
+#[cfg(unix)]
+#[tokio::test]
+async fn outbound_queue_invalidates_cached_tun_when_old_arc_remains_alive() -> anyhow::Result<()> {
+    use chrono::Utc;
+    use mesh_protocol::{
+        DEFAULT_INNER_MTU, DeviceIdentity, MemberRecord, MemberRole, NetworkId, NetworkSnapshot,
+        RootKeyFingerprint,
+    };
+    use mesh_tun::MeshTun;
+    use std::{
+        collections::HashMap,
+        os::{fd::IntoRawFd, unix::net::UnixDatagram},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64},
+        },
+    };
+
+    struct TagInterceptor;
+    impl PacketInterceptor for TagInterceptor {
+        fn intercept(&self, packet: &[u8], _: &TunInjector) -> InterceptOutcome {
+            InterceptOutcome::Reply(bytes::Bytes::copy_from_slice(packet))
+        }
+    }
+
+    let ip: std::net::Ipv4Addr = "10.204.0.1".parse()?;
+    let pair = move || -> anyhow::Result<(Arc<MeshTun>, tokio::net::UnixDatagram)> {
+        let (a, b) = UnixDatagram::pair()?;
+        b.set_nonblocking(true)?;
+        let tun = unsafe { MeshTun::from_raw_fd(a.into_raw_fd(), ip, 24, DEFAULT_INNER_MTU) }?;
+        Ok((Arc::new(tun), tokio::net::UnixDatagram::from_std(b)?))
+    };
+
+    let member = DeviceIdentity::generate();
+    let root = DeviceIdentity::generate();
+    let fp = RootKeyFingerprint::from_verifying_key(&root.verifying_key());
+    let network = NetworkId::new_random(fp, [0; 32]);
+    let now = Utc::now().timestamp();
+    let snapshot = NetworkSnapshot {
+        version: 1,
+        network_uuid: network.network_uuid,
+        root_fingerprint: fp,
+        revision: 1,
+        issued_at: now - 1,
+        expires_at: now + 3600,
+        inner_mtu: DEFAULT_INNER_MTU,
+        network_cidr: "10.204.0.0/24".into(),
+        members: vec![MemberRecord {
+            node_id: member.node_id(),
+            ed25519_pubkey: member.public_key_bytes(),
+            nickname: Some("self".into()),
+            roles: vec![MemberRole::Member],
+            virtual_ip: ip,
+            managed_ips: Vec::new(),
+        }],
+        routes: Vec::new(),
+        peer_path_overrides: Vec::new(),
+        ip_config: None,
+    };
+    let diag = crate::diagnostics::Diagnostics {
+        pings: crate::ping::PingWaiters::default(),
+        topology: Arc::new(tokio::sync::RwLock::new(
+            mesh_dataplane::TopologyRouter::new(member.node_id(), ip),
+        )),
+        local_node_id: member.node_id(),
+        local_ips: Arc::new(tokio::sync::RwLock::new(vec!["10.204.0.1/32".parse()?])),
+        pair_keys: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        mtu: Arc::new(AtomicU16::new(DEFAULT_INNER_MTU)),
+        policy_issued_at: Arc::new(AtomicI64::new(now)),
+        policy_expired: Arc::new(AtomicBool::new(false)),
+        tun_attached: Arc::new(AtomicBool::new(true)),
+        datagram_drops: Arc::new(AtomicU64::new(0)),
+        sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        snapshot: Arc::new(tokio::sync::RwLock::new(snapshot)),
+        routing_table: Arc::new(tokio::sync::RwLock::new(mesh_tun::RoutingTable::default())),
+        exit_node: Arc::new(tokio::sync::RwLock::new(None)),
+        policy_lock: Arc::new(tokio::sync::Mutex::new(())),
+    };
+    let routing_table = Arc::new(tokio::sync::RwLock::new(mesh_tun::RoutingTable::default()));
+    let policy_rev = Arc::new(AtomicU64::new(1));
+    let (injector, mut inj_rx) = TunInjector::channel(16);
+    let drain = crate::packets::OutboundDrain::default();
+
+    let (old_tun, old_peer) = pair()?;
+    let (new_tun, new_peer) = pair()?;
+    let (tun_tx, tun_rx0) = tokio::sync::watch::channel(Some(old_tun.clone()));
+    let tun_rx1 = tun_tx.subscribe();
+
+    // Spawn BOTH an active worker (queue 0) and an inactive worker (queue 1 >= queue_count 1).
+    let w0 = {
+        let routing_table = routing_table.clone();
+        let policy_rev = policy_rev.clone();
+        let diag = diag.clone();
+        let injector = injector.clone();
+        let drain = drain.clone();
+        tokio::spawn(async move {
+            let interceptor = TagInterceptor;
+            crate::packets::outbound_queue(
+                0,
+                tun_rx0,
+                &routing_table,
+                &policy_rev,
+                &diag,
+                Some(&interceptor),
+                &injector,
+                &drain,
+            )
+            .await
+        })
+    };
+    let w1 = {
+        let routing_table = routing_table.clone();
+        let policy_rev = policy_rev.clone();
+        let diag = diag.clone();
+        let injector = injector.clone();
+        let drain = drain.clone();
+        tokio::spawn(async move {
+            let interceptor = TagInterceptor;
+            crate::packets::outbound_queue(
+                1,
+                tun_rx1,
+                &routing_table,
+                &policy_rev,
+                &diag,
+                Some(&interceptor),
+                &injector,
+                &drain,
+            )
+            .await
+        })
+    };
+
+    // 1. Prime worker 0 on old_tun so its `cached_tun` Weak points to `old_tun`.
+    old_peer.send(b"from-old").await?;
+    let msg = tokio::time::timeout(Duration::from_secs(1), inj_rx.recv())
+        .await?
+        .expect("expected reply from old_tun");
+    assert_eq!(msg.as_ref(), b"from-old");
+
+    // 2. Replace TUN while holding `old_tun` alive externally (simulating another worker still
+    //    holding the old Arc<MeshTun>). Worker 0 MUST switch to `new_tun`, not re-upgrade `old_tun`!
+    tun_tx.send_replace(Some(new_tun.clone()));
+    new_peer.send(b"from-new").await?;
+    let msg = tokio::time::timeout(Duration::from_secs(1), inj_rx.recv())
+        .await?
+        .expect("worker stayed pinned on stale old_tun instead of reading new_tun");
+    assert_eq!(msg.as_ref(), b"from-new");
+
+    // 3. Detach TUN while holding BOTH `old_tun` and `new_tun` alive externally. Both workers
+    //    MUST observe `None` and drop their `_active_guard`, allowing `wait_idle()` to complete!
+    tun_tx.send_replace(None);
+    tokio::time::timeout(Duration::from_secs(1), drain.wait_idle())
+        .await
+        .expect("OutboundDrain::wait_idle hung because a worker upgraded a stale cached_tun");
+
+    drop(tun_tx);
+    w0.await??;
+    w1.await??;
+    drop(old_tun);
+    drop(new_tun);
     Ok(())
 }

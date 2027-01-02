@@ -77,7 +77,7 @@ const DOWN_PATH_RETENTION: Duration = Duration::from_secs(60);
 const MAX_RETAINED_DOWN_PATHS: usize = 4;
 
 enum Prepared<'a> {
-    Ip(DataHeader, &'a [u8], bool),
+    Ip(DataHeader, &'a [u8], bool, bool),
     Raw(Bytes, bool),
 }
 
@@ -248,6 +248,16 @@ struct PathIo {
     remote_gso: bool,
     remote_gso_v6: bool,
     mtu_tx: Option<watch::Sender<u16>>,
+    lane0_pause: Arc<AtomicUsize>,
+    lane0_inflight: Arc<AtomicUsize>,
+}
+
+pub(super) struct Lane0InflightGuard(pub(super) Arc<AtomicUsize>);
+
+impl Drop for Lane0InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -255,12 +265,38 @@ struct PathRxCounters {
     bulk_flows: AtomicU64,
     bytes: AtomicU64,
     packets: AtomicU64,
+    /// Serializes `(timestamp, byte_baseline)` updates coherently across all lanes via nonblocking
+    /// `try_lock` (called at most once per 1ms per lane) while keeping `bytes` lock-free atomic.
+    rate_sample: StdMutex<Option<(Instant, u64)>>,
 }
 
 impl PathRxCounters {
     fn record(&self, bytes: u64, packets: u64) {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
         self.packets.fetch_add(packets, Ordering::Relaxed);
+    }
+
+    /// Coherent aggregate RX rate sample shared across ALL lanes (primary + secondary) every
+    /// >=25ms without blocking any lane.
+    fn try_sample_rate(&self, now: Instant) -> Option<(u64, u64)> {
+        let Ok(mut state) = self.rate_sample.try_lock() else {
+            return None;
+        };
+        let cur_bytes = self.bytes.load(Ordering::Relaxed);
+        match *state {
+            None => {
+                *state = Some((now, cur_bytes));
+                None
+            }
+            Some((prev_at, prev_bytes)) => {
+                let dt_us = now.saturating_duration_since(prev_at).as_micros() as u64;
+                if dt_us < 25_000 {
+                    return None;
+                }
+                *state = Some((now, cur_bytes));
+                Some((cur_bytes.saturating_sub(prev_bytes), dt_us))
+            }
+        }
     }
 }
 
@@ -331,6 +367,8 @@ const FLUSHER_FAST_TIMER: u8 = 2;
 const PING_POWER_KNOWN: u64 = 1 << 62;
 const PING_POWER_IDLE: u64 = 1;
 
+const DELIVERY_SHARDS: usize = 8;
+
 /// Logical session with a single peer across multiple heterogeneous paths (QUIC, TCP).
 /// Split TX/RX locks (`std::sync::Mutex`) eliminate async mutex overhead and TX/RX contention.
 pub struct PeerSession {
@@ -338,6 +376,7 @@ pub struct PeerSession {
     local_node_id: NodeId,
     local_boot_epoch: u64,
     warming: AtomicBool,
+    self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     reconnect: std::sync::OnceLock<mpsc::Sender<NodeId>>,
     network_uuid: [u8; 16],
     root_fingerprint: RootKeyFingerprint,
@@ -352,6 +391,8 @@ pub struct PeerSession {
     revoked: AtomicBool,
     next_path_id: AtomicU64,
     inner_mtu: AtomicU16,
+    bulk_pacing_eligible: AtomicBool,
+    multi_lane_active: AtomicBool,
     recent_packets: [AtomicU64; 1024],
     local_gso: std::sync::atomic::AtomicBool,
     peer_capabilities: std::sync::atomic::AtomicU32,
@@ -360,7 +401,10 @@ pub struct PeerSession {
     rx: StdMutex<ReorderBuffer>,
     rx_notify: Arc<tokio::sync::Notify>,
     rx_flusher_state: Arc<std::sync::atomic::AtomicU8>,
-    ordered_delivery: tokio::sync::Mutex<()>,
+    /// Flow-striped ordered delivery locks (always acquired in ascending shard index 0..DELIVERY_SHARDS
+    /// to preserve strict per-flow FIFO across `ReorderBuffer` -> TUN while allowing unrelated flows
+    /// on concurrent TCP lanes to inject into TUN in parallel without global serialization).
+    ordered_delivery: [tokio::sync::Mutex<()>; DELIVERY_SHARDS],
     probes: Arc<StdMutex<HashMap<u64, HashMap<u64, Instant>>>>,
     handlers: watch::Sender<RxHandlers>,
     inbound_ip_tx: mpsc::Sender<(NodeId, Bytes)>,
@@ -413,14 +457,44 @@ impl<'a> IpBatch<'a> {
     }
 }
 
-trait BatchSource {
-    async fn next_batch(&mut self) -> Option<Vec<Bytes>>;
+trait TcpEventSource {
+    async fn next_event(&mut self) -> Option<mesh_transport::TcpRxEvent>;
 }
 
-impl BatchSource for mesh_transport::tcp::TcpDataReceiver {
-    async fn next_batch(&mut self) -> Option<Vec<Bytes>> {
-        self.recv_batch().await
+impl TcpEventSource for mesh_transport::TcpDirectReceiver {
+    async fn next_event(&mut self) -> Option<mesh_transport::TcpRxEvent> {
+        self.recv_event().await
     }
+}
+
+#[cfg(test)]
+struct ChannelEventSource<D> {
+    ctrl_rx: mpsc::Receiver<ControlMessage>,
+    data_rx: D,
+    ctrl_open: bool,
+}
+
+#[cfg(test)]
+impl<D: BatchSource> TcpEventSource for ChannelEventSource<D> {
+    async fn next_event(&mut self) -> Option<mesh_transport::TcpRxEvent> {
+        loop {
+            tokio::select! {
+                biased;
+                maybe_ctrl = self.ctrl_rx.recv(), if self.ctrl_open => match maybe_ctrl {
+                    Some(msg) => return Some(mesh_transport::TcpRxEvent::Control(msg)),
+                    None => self.ctrl_open = false,
+                },
+                maybe_data = self.data_rx.next_batch() => {
+                    return maybe_data.map(mesh_transport::TcpRxEvent::Data);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+trait BatchSource {
+    async fn next_batch(&mut self) -> Option<Vec<Bytes>>;
 }
 
 #[cfg(test)]
@@ -447,6 +521,7 @@ impl PeerSession {
             local_node_id,
             local_boot_epoch,
             warming: AtomicBool::new(false),
+            self_weak: std::sync::OnceLock::new(),
             reconnect: Default::default(),
             network_uuid,
             root_fingerprint,
@@ -465,6 +540,8 @@ impl PeerSession {
             peer_node_id,
             next_path_id: AtomicU64::new(1),
             inner_mtu: AtomicU16::new(inner_mtu),
+            bulk_pacing_eligible: AtomicBool::new(false),
+            multi_lane_active: AtomicBool::new(false),
             recent_packets: [const { AtomicU64::new(0) }; 1024],
             local_gso: Default::default(),
             peer_capabilities: Default::default(),
@@ -490,11 +567,12 @@ impl PeerSession {
             rx: StdMutex::new(ReorderBuffer::default()),
             rx_notify: rx_notify.clone(),
             rx_flusher_state: rx_flusher_state.clone(),
-            ordered_delivery: tokio::sync::Mutex::new(()),
+            ordered_delivery: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             probes: Arc::new(StdMutex::new(HashMap::new())),
             handlers: watch::channel(RxHandlers::default()).0,
             inbound_ip_tx,
         });
+        let _ = session.self_weak.set(Arc::downgrade(&session));
 
         // Event-driven reorder-buffer expiry flusher (0 wakeups when idle, <=200Hz under active traffic)
         let weak = Arc::downgrade(&session);
@@ -537,7 +615,13 @@ impl PeerSession {
                     }
                 }
                 let Some(sess) = weak.upgrade() else { break };
-                let _order = sess.ordered_delivery.lock().await;
+                // Acquire all delivery shards in strictly ascending index order (matching
+                // `handle_inbound_batch`) to prevent lock-order inversion while draining timeouts.
+                let mut _orders: [Option<tokio::sync::MutexGuard<'_, ()>>; DELIVERY_SHARDS] =
+                    Default::default();
+                for (i, shard) in sess.ordered_delivery.iter().enumerate() {
+                    _orders[i] = Some(shard.lock().await);
+                }
                 let mut flushed = sess.rx.lock().unwrap().flush_expired(Instant::now());
                 if !flushed.is_empty() {
                     let handlers = sess.handlers.borrow().clone();
@@ -742,8 +826,12 @@ impl PeerSession {
                 remote_gso: false,
                 remote_gso_v6: false,
                 mtu_tx: None,
+                lane0_pause: Arc::new(AtomicUsize::new(0)),
+                lane0_inflight: Arc::new(AtomicUsize::new(0)),
             });
             st.refresh_underlays();
+            self.refresh_bulk_pacing_locked(&st);
+            self.refresh_multi_lane_locked(&st);
             self.recompute_peer_idle_locked(&st);
             // Publish epoch transition and clear old probe waiters strictly inside the tx lock
             // so concurrent epoch updates can never publish notifications out of commit order.
@@ -854,7 +942,7 @@ impl PeerSession {
         let path_id;
         let initial_activity_seq;
         let rx = Arc::new(PathRxCounters::default());
-        let (sender, receiver) = conn.split();
+        let (sender, receiver) = conn.split_direct();
         let (mtu_tx, mtu_rx) = watch::channel(inner_mtu);
         let tx_mtu;
         let effective_gso;
@@ -926,8 +1014,12 @@ impl PeerSession {
                 remote_gso,
                 remote_gso_v6,
                 mtu_tx: Some(mtu_tx),
+                lane0_pause: Arc::new(AtomicUsize::new(0)),
+                lane0_inflight: Arc::new(AtomicUsize::new(0)),
             });
             st.refresh_underlays();
+            self.refresh_bulk_pacing_locked(&st);
+            self.refresh_multi_lane_locked(&st);
             self.recompute_peer_idle_locked(&st);
             // Publish epoch transition and clear old probe waiters strictly inside the tx lock
             // so concurrent epoch updates can never publish notifications out of commit order.
@@ -1038,6 +1130,7 @@ impl PeerSession {
             hdr,
             ip_pkt,
             hdr.flow_id != 0 && parsed.proto == IPPROTO_TCP,
+            parsed.is_pure_tcp_ack,
         ))
     }
 
@@ -1142,6 +1235,23 @@ impl PeerSession {
     }
 
     #[inline]
+    fn refresh_bulk_pacing_locked(&self, st: &TxState) {
+        self.bulk_pacing_eligible.store(
+            EedScheduler::bulk_pause_eligible(&st.path_stats),
+            Ordering::Relaxed,
+        );
+    }
+
+    #[inline]
+    fn refresh_multi_lane_locked(&self, st: &TxState) {
+        let active = st
+            .path_senders
+            .iter()
+            .any(|io| io.lanes.as_ref().is_some_and(|l| l.active()));
+        self.multi_lane_active.store(active, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub(crate) fn note_data_activity(&self) {
         let seq = self
             .activity_seq
@@ -1160,19 +1270,43 @@ impl PeerSession {
     ) -> Result<u64, TransportError> {
         self.note_data_activity();
         let now = Instant::now();
-        let (path_id, lane, sender, frame, copy) = {
+        let (path_id, lane, sender, frame, copy, _lane0_guard) = {
             let mut st = self.tx.lock().unwrap();
             let mut prepared = prepare(&mut st)?;
             let decision = Self::schedule(&mut st, &mut prepared, now, 1)
                 .ok_or_else(|| TransportError::Closed("no healthy path available".into()))?;
             let (lane, sender) = st.path_senders[decision.path_idx].route(&prepared);
             let sender = sender.clone();
+            let guard = if lane == 0 && matches!(sender, PathSender::Tcp(_)) {
+                let io = &st.path_senders[decision.path_idx];
+                if io.lane0_pause.load(Ordering::Acquire) == 0 {
+                    io.lane0_inflight.fetch_add(1, Ordering::AcqRel);
+                    Some(Lane0InflightGuard(io.lane0_inflight.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let (frame, duplicate) = Self::datagram(&mut st, prepared, decision.path_idx, now);
             let copy = duplicate.map(|backup| (backup, frame.clone()));
-            (decision.path_id, lane, sender, frame, copy)
+            if lane == 0 && matches!(sender, PathSender::Tcp(_)) && guard.is_none() {
+                // Fence serialization in progress on lane 0: enqueue before releasing tx lock.
+                if let Err(err) = sender.send_data(frame) {
+                    self.record_failure(&mut st, decision.path_id, lane, &err, now);
+                    return Err(err);
+                }
+                drop(st);
+                if let Some((backup, copy)) = copy {
+                    let _ = backup.send_data(copy);
+                }
+                return Ok(decision.path_id);
+            }
+            (decision.path_id, lane, sender, frame, copy, guard)
         };
         if let Err(err) = sender.send_data(frame) {
-            Self::record_failure(&mut self.tx.lock().unwrap(), path_id, lane, &err, now);
+            let mut st = self.tx.lock().unwrap();
+            self.record_failure(&mut st, path_id, lane, &err, now);
             return Err(err);
         }
         if let Some((backup, copy)) = copy {
@@ -1181,12 +1315,13 @@ impl PeerSession {
         Ok(path_id)
     }
 
-    fn record_failure(st: &mut TxState, id: u64, lane: usize, err: &TransportError, now: Instant) {
+    fn record_failure(&self, st: &mut TxState, id: u64, lane: usize, err: &TransportError, now: Instant) {
         if let Some(i) = st.path_stats.iter().position(|p| p.path_id == id) {
             if lane != 0 && !matches!(err, TransportError::QueueFull) {
                 if let Some(lanes) = &mut st.path_senders[i].lanes {
                     lanes.remove(lane);
                 }
+                self.refresh_multi_lane_locked(st);
                 return;
             }
             let p = &mut st.path_stats[i];
@@ -1196,7 +1331,9 @@ impl PeerSession {
                 p.mark_down();
                 st.path_senders[i].lanes = None;
                 st.refresh_underlays();
+                self.refresh_multi_lane_locked(st);
             }
+            self.refresh_bulk_pacing_locked(st);
         }
     }
 
@@ -1310,14 +1447,15 @@ impl PeerSession {
         now: Instant,
         batch_size: u8,
     ) -> Option<crate::ScheduleDecision> {
-        let (wire_bytes, flow_id, interactive, reorder) = match &prepared {
-            Prepared::Ip(hdr, pkt, tcp) => (
+        let (wire_bytes, flow_id, interactive, reorder, pure_ack) = match &prepared {
+            Prepared::Ip(hdr, pkt, tcp, pure_ack) => (
                 DATA_HEADER_LEN + pkt.len(),
                 hdr.flow_id,
                 hdr.is_interactive(),
                 *tcp,
+                *pure_ack,
             ),
-            Prepared::Raw(frame, interactive) => (frame.len(), 0, *interactive, false),
+            Prepared::Raw(frame, interactive) => (frame.len(), 0, *interactive, false, false),
         };
         Self::sample_queues(st, now, batch_size, interactive);
         let TxState {
@@ -1326,10 +1464,17 @@ impl PeerSession {
             ..
         } = *st;
 
-        let decision =
-            scheduler.select_path(path_stats, wire_bytes, flow_id, interactive, reorder, now)?;
+        let decision = scheduler.select_path_with_ack(
+            path_stats,
+            wire_bytes,
+            flow_id,
+            interactive,
+            reorder,
+            pure_ack,
+            now,
+        )?;
         if decision.recent_multipath
-            && let Prepared::Ip(hdr, _, true) = prepared
+            && let Prepared::Ip(hdr, _, true, _) = prepared
         {
             hdr.flags |= FLAG_REORDER_ELIGIBLE;
         }
@@ -1343,7 +1488,7 @@ impl PeerSession {
         now: Instant,
     ) -> (Bytes, Option<PathSender>) {
         let (frame, flow_id, interactive) = match prepared {
-            Prepared::Ip(hdr, pkt, _) => {
+            Prepared::Ip(hdr, pkt, _, _) => {
                 if !st.tx_slab.try_reclaim(DATA_HEADER_LEN + pkt.len()) {
                     std::mem::swap(&mut st.tx_slab, &mut st.spare_slab);
                     if !st.tx_slab.try_reclaim(256 * 1024) {
@@ -1446,6 +1591,8 @@ impl PeerSession {
                 &mut removed_ids,
                 &mut removed_senders,
             );
+            self.refresh_bulk_pacing_locked(&st);
+            self.refresh_multi_lane_locked(&st);
             self.recompute_peer_idle_locked(&st);
         }
         self.probes.lock().unwrap().remove(&path_id);
@@ -1509,6 +1656,8 @@ impl PeerSession {
         }
         st.path_stats.clear();
         st.path_senders.clear();
+        self.bulk_pacing_eligible.store(false, Ordering::Relaxed);
+        self.multi_lane_active.store(false, Ordering::Relaxed);
     }
 
     pub async fn total_switches(&self) -> u64 {
@@ -1701,7 +1850,7 @@ impl PeerSession {
         let mut data_gen = generation.clone();
         let mut data_epoch = self.peer_epoch.subscribe();
         tokio::spawn(async move {
-            let mut frames = Vec::with_capacity(64);
+            let mut frames = Vec::with_capacity(128);
             loop {
                 if *data_epoch.borrow_and_update() != my_epoch {
                     break;
@@ -1724,7 +1873,7 @@ impl PeerSession {
                             continue;
                         }
                         frames.push(dgram);
-                        while frames.len() < 64 {
+                        while frames.len() < 128 {
                             let mut next = std::pin::pin!(c_data.recv_data());
                             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                             let std::task::Poll::Ready(Ok(frame)) = next.as_mut().poll(&mut cx)
@@ -1792,7 +1941,7 @@ impl PeerSession {
         generation: watch::Receiver<()>,
         my_epoch: Option<u64>,
         sender: mesh_transport::TcpPeerSender,
-        receiver: mesh_transport::TcpPeerReceiver,
+        receiver: mesh_transport::TcpDirectReceiver,
         rx: Arc<PathRxCounters>,
         tcp_gso: Arc<std::sync::atomic::AtomicU8>,
         mtu_rx: watch::Receiver<u16>,
@@ -1803,9 +1952,6 @@ impl PeerSession {
         let mut epoch_rx = self.peer_epoch.subscribe();
         let sess = self.clone();
         tokio::spawn(async move {
-            let mesh_transport::TcpPeerReceiver {
-                ctrl_rx, data_rx, ..
-            } = receiver;
             tokio::select! {
                 biased;
                 _ = async {
@@ -1825,8 +1971,7 @@ impl PeerSession {
                         let sender = sender.clone();
                         async move { sender.send_control(&msg).await }
                     },
-                    ctrl_rx,
-                    data_rx,
+                    receiver,
                     rx,
                     tcp_gso,
                     mtu_rx,
@@ -1843,25 +1988,37 @@ impl PeerSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn drive_tcp_path_loop<F, Fut, D>(
+    async fn drive_tcp_path_loop<F, Fut, E>(
         self: &Arc<Self>,
         path_id: u64,
         mut generation: watch::Receiver<()>,
         mut send_ctrl: F,
-        mut ctrl_rx: mpsc::Receiver<ControlMessage>,
-        mut data_rx: D,
+        mut events: E,
         rx: Arc<PathRxCounters>,
         tcp_gso: Arc<std::sync::atomic::AtomicU8>,
         mut mtu_rx: watch::Receiver<u16>,
     ) where
         F: FnMut(ControlMessage) -> Fut,
         Fut: std::future::Future<Output = Result<(), TransportError>>,
-        D: BatchSource,
+        E: TcpEventSource,
     {
         let mut state = RxLoop::new(self.handlers.subscribe());
-        state.tcp_gso = tcp_gso;
-        let mut ctrl_open = true;
+        state.tcp_gso = tcp_gso.clone();
         let mut mtu_open = true;
+        // Single-flow RX pipeline: when only the primary TCP lane is active, offload pure-GSO
+        // TUN injection onto a dedicated 4-slot worker so AES-GCM decryption and TUN write
+        // overlap across 2 cores (+40% single-flow throughput). Automatically drains and switches
+        // to zero-hop direct RX whenever extra TCP lanes activate or non-GSO/barrier/control
+        // frames arrive, keeping multi-flow LLC misses minimal and FIFO ordering 100% strict.
+        let mut rx_pipe: Option<(mpsc::Sender<Vec<Bytes>>, tokio::task::JoinHandle<()>)> = None;
+        async fn drain_rx_pipe(
+            pipe: &mut Option<(mpsc::Sender<Vec<Bytes>>, tokio::task::JoinHandle<()>)>,
+        ) {
+            if let Some((tx, handle)) = pipe.take() {
+                drop(tx);
+                let _ = handle.await;
+            }
+        }
         loop {
             tokio::select! {
                 biased;
@@ -1883,26 +2040,63 @@ impl PeerSession {
                         mtu_open = false;
                     }
                 }
-                maybe_ctrl = ctrl_rx.recv(), if ctrl_open => {
-                    match maybe_ctrl {
-                        Some(msg) => self.handle_control_msg(path_id, msg).await,
-                        None => {
-                            // Drain any buffered data batches before tearing down the path.
-                            ctrl_open = false;
+                maybe_ev = events.next_event() => {
+                    match maybe_ev {
+                        Some(mesh_transport::TcpRxEvent::Control(msg)) => {
+                            drain_rx_pipe(&mut rx_pipe).await;
+                            self.handle_control_msg(path_id, msg).await;
                         }
-                    }
-                }
-                maybe_data = data_rx.next_batch() => {
-                    match maybe_data {
-                        Some(frames) => {
-                            let barrier = frames.iter().any(|f| lanes::marker(f).is_some());
-                            if barrier {
-                                self.receive_barriers(path_id, frames, &mut state, &rx).await;
+                        Some(mesh_transport::TcpRxEvent::Data(frames)) => {
+                            let pure_gso = !self.multi_lane_active.load(Ordering::Relaxed)
+                                && !frames.is_empty()
+                                && frames.iter().all(|f| {
+                                    f.first() == Some(&(mesh_protocol::FrameKind::Data as u8))
+                                        && f.get(DATA_HEADER_LEN) == Some(&1)
+                                        && lanes::marker(f).is_none()
+                                });
+                            if pure_gso {
+                                if rx_pipe.is_none() {
+                                    let (ptx, mut prx) = mpsc::channel::<Vec<Bytes>>(4);
+                                    let sess_p = self.clone();
+                                    let rx_p = rx.clone();
+                                    let gso_p = tcp_gso.clone();
+                                    let handle = tokio::spawn(async move {
+                                        let mut pstate = RxLoop::new(sess_p.handlers.subscribe());
+                                        pstate.tcp_gso = gso_p;
+                                        while let Some(batch) = prx.recv().await {
+                                            if sess_p.revoked.load(Ordering::Acquire) {
+                                                break;
+                                            }
+                                            sess_p
+                                                .handle_inbound_batch(path_id, batch, &mut pstate, &rx_p)
+                                                .await;
+                                        }
+                                    });
+                                    rx_pipe = Some((ptx, handle));
+                                }
+                                if let Some((ptx, _)) = &rx_pipe {
+                                    let sent = tokio::select! {
+                                        biased;
+                                        _ = generation.changed() => break,
+                                        res = ptx.send(frames) => res.is_ok(),
+                                    };
+                                    if sent {
+                                        continue;
+                                    }
+                                    drain_rx_pipe(&mut rx_pipe).await;
+                                }
                             } else {
-                                self.handle_inbound_batch(path_id, frames, &mut state, &rx).await;
+                                drain_rx_pipe(&mut rx_pipe).await;
+                                let barrier = frames.iter().any(|f| lanes::marker(f).is_some());
+                                if barrier {
+                                    self.receive_barriers(path_id, frames, &mut state, &rx).await;
+                                } else {
+                                    self.handle_inbound_batch(path_id, frames, &mut state, &rx).await;
+                                }
                             }
                         }
                         None => {
+                            drain_rx_pipe(&mut rx_pipe).await;
                             self.mark_path_down(path_id).await;
                             break;
                         }
@@ -1910,6 +2104,7 @@ impl PeerSession {
                 }
             }
         }
+        drain_rx_pipe(&mut rx_pipe).await;
     }
 
     fn pending_verify_deadline(&self, path_id: u64) -> Option<tokio::time::Instant> {
@@ -2192,14 +2387,24 @@ impl PeerSession {
                         None
                     };
                     let io = &mut st.path_senders[idx];
-                    if let Some(lanes) = &mut io.lanes {
+                    let lanes_changed = if let Some(lanes) = &mut io.lanes {
                         lanes.observe_rx(delta_bytes, win_us);
                         let incoming = io.rx.bulk_flows.swap(0, Ordering::Relaxed);
-                        lanes.tick(&sess, path_id, now, incoming);
+                        let cleared = lanes.tick(&sess, path_id, now, incoming);
                         let fast_tx = lanes.fast_tx(now);
+                        let fast_tx_until = lanes.fast_tx_until();
+                        let fast_rx_until = lanes.fast_rx_until();
                         io.set_fast_mode(fast_tx);
-                        st.path_stats[idx].fast_tcp = fast_tx;
+                        st.path_stats[idx].fast_tcp_tx_until = fast_tx_until;
+                        st.path_stats[idx].fast_tcp_rx_until = fast_rx_until;
+                        cleared
+                    } else {
+                        false
+                    };
+                    if lanes_changed {
+                        sess.refresh_multi_lane_locked(&st);
                     }
+                    sess.refresh_bulk_pacing_locked(&st);
                     let sender = &st.path_senders[idx].sender;
                     let recovery_probe = if !recovering && !sender.is_congested() {
                         st.tails.recovery_burst(&st.path_stats[idx], now)
@@ -2289,19 +2494,26 @@ impl PeerSession {
         state: &mut RxLoop,
         rx: &PathRxCounters,
     ) {
+        if self.revoked.load(Ordering::Acquire) {
+            return;
+        }
         let inner_mtu = self.inner_mtu.load(Ordering::Acquire);
         if state.updates.has_changed().unwrap_or(false) {
             state.handlers = state.updates.borrow_and_update().clone();
         }
         let peer_id = self.peer_node_id;
         let (mut bytes, mut packets) = (0, 0);
-        let mut reorder = false;
+        let mut reorder_shards = 0u8;
+        let mut rx_multi_flow_mask = 0u64;
         for mut frame in frames {
             let len = frame.len() as u64;
             if frame.first() == Some(&(mesh_protocol::FrameKind::Forward as u8))
                 || frame.first() == Some(&(mesh_protocol::FrameKind::ForwardV2 as u8))
                 || frame.first() == Some(&(mesh_protocol::FrameKind::Ping as u8))
             {
+                if self.revoked.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Some(forward) = &state.handlers.forward {
                     forward(peer_id, frame);
                 }
@@ -2336,38 +2548,59 @@ impl PeerSession {
                     continue;
                 }
                 if len > u64::from(inner_mtu) + DATA_HEADER_LEN as u64 && !state.secondary {
-                    rx.bulk_flows
-                        .fetch_or(1 << (hdr.flow_id % 64), Ordering::Relaxed);
+                    let bit = 1u64 << (hdr.flow_id % 64);
+                    let prev = rx.bulk_flows.fetch_or(bit, Ordering::Relaxed);
+                    let combined = prev | bit;
+                    if prev.count_ones() < 2 && combined.count_ones() >= 2 {
+                        rx_multi_flow_mask = combined;
+                    }
                 }
                 frame.advance(DATA_HEADER_LEN);
                 let key = hdr
                     .is_reorder_eligible()
                     .then_some((hdr.flow_id, hdr.flow_seq));
-                reorder |= key.is_some();
+                if key.is_some() {
+                    reorder_shards |= 1u8 << ((hdr.flow_id as usize) % DELIVERY_SHARDS);
+                }
                 state.decoded.push((key, frame));
             }
             bytes += len;
             packets += 1;
         }
-        if packets > 0 {
-            let now = Instant::now();
-            if state
-                .last_activity
-                .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(1))
-            {
-                self.record_inbound(path_id, now, None);
-                state.last_activity = Some(now);
-            }
-        }
         rx.record(bytes, packets);
         if packets > 0 {
-            self.note_data_activity();
+            let now = Instant::now();
+            if rx_multi_flow_mask != 0
+                || state
+                    .last_activity
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(1))
+            {
+                let rx_sample = rx.try_sample_rate(now);
+                self.record_inbound_with_rx_rate(
+                    path_id,
+                    now,
+                    None,
+                    rx_sample,
+                    rx_multi_flow_mask,
+                );
+                self.note_data_activity();
+                state.last_activity = Some(now);
+            } else if self.idle_waiters.load(Ordering::Acquire) > 0 {
+                self.note_data_activity();
+            }
         }
-        let _order = if reorder {
-            Some(self.ordered_delivery.lock().await)
-        } else {
-            None
-        };
+        let reorder = reorder_shards != 0;
+        let mut _orders: [Option<tokio::sync::MutexGuard<'_, ()>>; DELIVERY_SHARDS] =
+            Default::default();
+        if reorder {
+            // Fast path: 1-flow GSO batch acquires only its single flow shard; multi-flow batches
+            // acquire each touched shard in strictly ascending index order (zero-alloc, deadlock-free).
+            for (shard, slot) in _orders.iter_mut().enumerate() {
+                if reorder_shards & (1u8 << shard) != 0 {
+                    *slot = Some(self.ordered_delivery[shard].lock().await);
+                }
+            }
+        }
         let (has_work, needs_fast) = {
             let mut buffer = reorder.then(|| self.rx.lock().unwrap());
             for (key, payload) in state.decoded.drain(..) {
@@ -2392,16 +2625,34 @@ impl PeerSession {
         self.deliver_ready(&state.handlers, &mut state.ready).await;
     }
 
+    async fn wait_revoked(&self) {
+        let mut closed = self.paths_closed.subscribe();
+        loop {
+            if self.revoked.load(Ordering::Acquire) {
+                return;
+            }
+            if closed.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
     async fn deliver_ready(&self, handlers: &RxHandlers, ready: &mut Vec<Bytes>) {
+        if self.revoked.load(Ordering::Acquire) {
+            ready.clear();
+            return;
+        }
         let peer_id = self.peer_node_id;
         if (ready.len() > 1 || ready.first().and_then(|p| p.first()) == Some(&1))
             && let Some(sink) = &handlers.batch_sink
         {
-            let handled = if let Some(write) = sink(peer_id, ready) {
-                write.await;
-                true
-            } else {
-                false
+            let handled = match sink(peer_id, ready) {
+                Some(write) => tokio::select! {
+                    biased;
+                    _ = self.wait_revoked() => true,
+                    _ = write => true,
+                },
+                None => false,
             };
             if handled {
                 ready.clear();
@@ -2409,6 +2660,9 @@ impl PeerSession {
             }
         }
         for pkt in ready.drain(..) {
+            if self.revoked.load(Ordering::Acquire) {
+                return;
+            }
             if pkt.first() == Some(&1) {
                 continue;
             }
@@ -2417,12 +2671,66 @@ impl PeerSession {
             {
                 continue;
             }
-            let _ = self.inbound_ip_tx.send((peer_id, pkt)).await;
+            match self.inbound_ip_tx.try_send((peer_id, pkt)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    tokio::select! {
+                        biased;
+                        _ = self.wait_revoked() => return,
+                        _ = self.inbound_ip_tx.send(item) => {}
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+            }
         }
     }
 
     fn record_inbound(&self, path_id: u64, now: Instant, rtt: Option<Duration>) {
-        let replay = self.tx.lock().unwrap().receive(path_id, now, rtt);
+        self.record_inbound_with_rx_rate(path_id, now, rtt, None, 0);
+    }
+
+    fn record_inbound_with_rx_rate(
+        &self,
+        path_id: u64,
+        now: Instant,
+        rtt: Option<Duration>,
+        rx_sample: Option<(u64, u64)>,
+        rx_multi_flow_mask: u64,
+    ) {
+        let replay = {
+            let mut st = self.tx.lock().unwrap();
+            let replay = st.receive(path_id, now, rtt);
+            if (rx_sample.is_some() || rx_multi_flow_mask != 0)
+                && let Some(idx) = st.path_stats.iter().position(|p| p.path_id == path_id)
+            {
+                let TxState {
+                    path_stats,
+                    path_senders,
+                    ..
+                } = &mut *st;
+                if let Some(lanes) = &mut path_senders[idx].lanes {
+                    if let Some((delta_bytes, win_us)) = rx_sample {
+                        lanes.observe_rx(delta_bytes, win_us);
+                        path_stats[idx].fast_tcp_rx_until = lanes.fast_rx_until();
+                    }
+                    if rx_multi_flow_mask != 0
+                        && lanes.fast(now)
+                        && let Some(sess) = self.self_weak.get().and_then(|w| w.upgrade())
+                    {
+                        lanes.trigger_if_multi_flow_with_incoming(
+                            &sess,
+                            path_id,
+                            now,
+                            rx_multi_flow_mask,
+                        );
+                    }
+                }
+            }
+            if rtt.is_some() {
+                self.refresh_bulk_pacing_locked(&st);
+            }
+            replay
+        };
         if let Some((sender, frames)) = replay {
             for frame in frames {
                 let _ = sender.send_data(frame);
@@ -2485,8 +2793,12 @@ impl PeerSession {
                     if let Some(lanes) = &mut st.path_senders[i].lanes {
                         lanes.observe_tx(rep.delivered_bytes, rep.window_us);
                         let fast_tx = lanes.fast_tx(now);
+                        let fast_tx_until = lanes.fast_tx_until();
+                        if fast_tx && let Some(sess) = self.self_weak.get().and_then(|w| w.upgrade()) {
+                            lanes.trigger_if_multi_flow(&sess, path_id, now);
+                        }
                         st.path_senders[i].set_fast_mode(fast_tx);
-                        st.path_stats[i].fast_tcp = fast_tx;
+                        st.path_stats[i].fast_tcp_tx_until = fast_tx_until;
                     }
                     st.path_stats[i].apply_delivery_report(
                         rep.window_us,
@@ -2496,6 +2808,7 @@ impl PeerSession {
                         now,
                     );
                 }
+                self.refresh_bulk_pacing_locked(&st);
                 let active = st.path_stats.iter().filter(|p| p.state != PathState::Down);
                 let jitter_us = match (active.clone().next(), active.clone().nth(1)) {
                     (Some(first), Some(_))
@@ -2802,8 +3115,11 @@ async fn tcp_path_loop_drains_buffered_data_when_ctrl_closed_and_mtu_send_fails(
             mtu_attempts_c.fetch_add(1, Ordering::Relaxed);
             async { Err(TransportError::Closed("writer closed".into())) }
         },
-        ctrl_rx,
-        queued,
+        ChannelEventSource {
+            ctrl_rx,
+            data_rx: queued,
+            ctrl_open: true,
+        },
         rx_counters,
         gso,
         mtu_rx,
@@ -3059,4 +3375,1154 @@ async fn revoked_session_stays_revoked_and_clears_paths() {
     peer.revoke("member revoked").await;
     assert!(peer.revoked.load(Ordering::Acquire));
     assert!(peer.tx.lock().unwrap().path_stats.is_empty());
+}
+
+/// F5, F6, F9 regression tests:
+/// - F5: Expiring one TCP path's secondary lanes must NOT clear session-wide `multi_lane_active`
+///   while another TCP path still has active secondary lanes.
+/// - F6: QUIC `observe_quic` crossing `min_rtt_us < 1000` must refresh `bulk_pacing_eligible`.
+/// - F9: Reverse TCP ACK affinity requires pure TCP ACK, fresh time-qualified fast measurement,
+///   uncongested/unshaped state, and compares qualifying TCP paths by estimated arrival.
+#[tokio::test]
+async fn round2_dataplane_invariants_multi_lane_pacing_and_ack_affinity() {
+    use crate::path::AddressFamily;
+    use mesh_protocol::DeviceIdentity;
+    use mesh_transport::{
+        ALPN_MESH_DATA, NetworkCa, TcpPeerListener, build_client_config, build_server_config,
+        connect_tcp_peer,
+    };
+
+    // --- F9: Scheduler reverse TCP ACK affinity ---
+    let mut sched = EedScheduler::new(default_scheduler_config());
+    let now = Instant::now();
+    let mk_path = |id, transport, rtt_us| {
+        let mut p = PathStats::new(
+            id,
+            PathIdentity {
+                transport,
+                family: AddressFamily::V4,
+                local_addr: None,
+                remote_addr: format!("10.0.{id}.2:443").parse().unwrap(),
+            },
+            1280,
+            now,
+        );
+        p.record_probe_rtt(Duration::from_micros(rtt_us), now);
+        p.effective_rate_bps = 100_000_000.;
+        p
+    };
+
+    // Path 1: QUIC 150us; Path 2: TCP 600us (fast); Path 3: TCP 350us (fast, faster arrival!).
+    let mut paths = vec![
+        mk_path(1, TransportKind::Quic, 150),
+        mk_path(2, TransportKind::Tcp, 600),
+        mk_path(3, TransportKind::Tcp, 350),
+    ];
+    paths[1].fast_tcp_rx_until = Some(now + Duration::from_millis(200));
+    paths[2].fast_tcp_rx_until = Some(now + Duration::from_millis(200));
+
+    // 1. Pure TCP ACK picks faster qualifying TCP path (id=3, 350us) over vector-first TCP (id=2)
+    //    and over QUIC (id=1).
+    let d_ack = sched
+        .select_path_with_ack(&mut paths, 76, 1, true, true, true, now)
+        .unwrap();
+    assert_eq!(d_ack.path_id, 3);
+
+    // 2. Non-ACK interactive TCP packet (e.g. small SSH/PSH: is_pure_tcp_ack = false) uses full EED
+    //    and picks lowest-RTT QUIC (id=1, 150us).
+    let d_ssh = sched
+        .select_path_with_ack(&mut paths, 76, 2, true, true, false, now)
+        .unwrap();
+    assert_eq!(d_ssh.path_id, 1);
+
+    // 3. After 300ms (past 280ms lifetime), cached fast_tcp_rx_until expires -> falls back to QUIC!
+    let t2 = now + Duration::from_millis(300);
+    let d_expired = sched
+        .select_path_with_ack(&mut paths, 76, 3, true, true, true, t2)
+        .unwrap();
+    assert_eq!(d_expired.path_id, 1);
+
+    // 4. Recent backpressure or asymmetric rate reduction disqualifies TCP -> falls back to QUIC!
+    let t3 = t2 + Duration::from_millis(50);
+    paths[1].fast_tcp_rx_until = None;
+    paths[2].fast_tcp_rx_until = None;
+    paths[2].fast_tcp_tx_until = Some(t3 + Duration::from_millis(200));
+    paths[2].effective_rate_bps = 10_000_000.; // asymmetrically shaped below 32 MB/s
+    let d_shaped = sched
+        .select_path_with_ack(&mut paths, 76, 4, true, true, true, t3)
+        .unwrap();
+    assert_eq!(d_shaped.path_id, 1);
+
+    let t4 = t3 + Duration::from_millis(50);
+    paths[2].effective_rate_bps = 100_000_000.;
+    paths[2].recent_backpressure = true;
+    let d_bp = sched
+        .select_path_with_ack(&mut paths, 76, 5, true, true, true, t4)
+        .unwrap();
+    assert_eq!(d_bp.path_id, 1);
+
+    // 5. Clean single-NIC `shared_underlay` (mesh host/join) qualifies for pure-ACK affinity,
+    //    while weak-net / lossy `shared_underlay` stays excluded and falls back to QUIC!
+    let t5 = t4 + Duration::from_millis(50);
+    paths[2].recent_backpressure = false;
+    paths[2].shared_underlay = true;
+    paths[2].fast_tcp_rx_until = Some(t5 + Duration::from_millis(300));
+    let d_shared_clean = sched
+        .select_path_with_ack(&mut paths, 76, 6, true, true, true, t5)
+        .unwrap();
+    assert_eq!(d_shared_clean.path_id, 3);
+    let t6 = t5 + Duration::from_millis(50);
+    paths[2].loss_rate = 0.02;
+    let d_shared_lossy = sched
+        .select_path_with_ack(&mut paths, 76, 7, true, true, true, t6)
+        .unwrap();
+    assert_eq!(d_shared_lossy.path_id, 1);
+    paths[2].loss_rate = 0.0;
+    paths[2].shared_underlay = false;
+
+    // Verify ParsedIp::is_pure_tcp_ack for both IPv4 and IPv6 (including zero-payload PSH+ACK / URG+ACK).
+    let mut ack_v4 = [0u8; 40];
+    ack_v4[0] = 0x45;
+    ack_v4[3] = 40;
+    ack_v4[9] = IPPROTO_TCP;
+    ack_v4[32] = 0x50;
+    ack_v4[33] = 0x10; // pure ACK
+    assert!(mesh_protocol::parse_ip(&ack_v4).unwrap().is_pure_tcp_ack);
+    ack_v4[33] = 0x50; // ECN ECE + pure ACK
+    assert!(mesh_protocol::parse_ip(&ack_v4).unwrap().is_pure_tcp_ack);
+    ack_v4[33] = 0x18; // zero-payload PSH+ACK -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&ack_v4).unwrap().is_pure_tcp_ack);
+    ack_v4[33] = 0x30; // zero-payload URG+ACK -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&ack_v4).unwrap().is_pure_tcp_ack);
+    ack_v4[33] = 0x12; // SYN+ACK -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&ack_v4).unwrap().is_pure_tcp_ack);
+    ack_v4[33] = 0x11; // FIN+ACK -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&ack_v4).unwrap().is_pure_tcp_ack);
+    let mut data_v4 = [0u8; 44];
+    data_v4[..40].copy_from_slice(&ack_v4);
+    data_v4[3] = 44;
+    data_v4[33] = 0x10; // ACK with 4B payload -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&data_v4).unwrap().is_pure_tcp_ack);
+
+    let mut ack_v6 = [0u8; 60];
+    ack_v6[0] = 0x60;
+    ack_v6[5] = 20; // payload_len = 20 (TCP header only)
+    ack_v6[6] = IPPROTO_TCP;
+    ack_v6[52] = 0x50;
+    ack_v6[53] = 0x10; // pure ACK
+    assert!(mesh_protocol::parse_ip(&ack_v6).unwrap().is_pure_tcp_ack);
+    ack_v6[53] = 0x50; // ECN ECE + pure ACK
+    assert!(mesh_protocol::parse_ip(&ack_v6).unwrap().is_pure_tcp_ack);
+    ack_v6[53] = 0x18; // zero-payload PSH+ACK -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&ack_v6).unwrap().is_pure_tcp_ack);
+    ack_v6[53] = 0x30; // zero-payload URG+ACK -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&ack_v6).unwrap().is_pure_tcp_ack);
+    ack_v6[53] = 0x12; // SYN+ACK -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&ack_v6).unwrap().is_pure_tcp_ack);
+    ack_v6[53] = 0x11; // FIN+ACK -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&ack_v6).unwrap().is_pure_tcp_ack);
+    let mut data_v6 = [0u8; 64];
+    data_v6[..60].copy_from_slice(&ack_v6);
+    data_v6[5] = 24;
+    data_v6[53] = 0x10; // ACK with 4B payload -> MUST be false
+    assert!(!mesh_protocol::parse_ip(&data_v6).unwrap().is_pure_tcp_ack);
+
+    // --- F6: QUIC observe_quic crossing min_rtt_us < 1000 refreshes bulk_pacing_eligible ---
+    let (in_tx, _in_rx) = mpsc::channel(8);
+    let peer = PeerSession::new(
+        NodeId([10u8; 32]),
+        1,
+        NodeId([20u8; 32]),
+        [30u8; 16],
+        RootKeyFingerprint([40u8; 32]),
+        1280,
+        default_scheduler_config(),
+        in_tx,
+    );
+    {
+        let mut st = peer.tx.lock().unwrap();
+        let mut p_tcp = mk_path(1, TransportKind::Tcp, 400);
+        p_tcp.effective_rate_bps = 10_000_000.;
+        let mut p_quic = mk_path(2, TransportKind::Quic, 2000);
+        p_quic.effective_rate_bps = 10_000_000.;
+        st.path_stats.push(p_tcp);
+        st.path_stats.push(p_quic);
+        peer.refresh_bulk_pacing_locked(&st);
+        assert!(!peer.bulk_pacing_eligible.load(Ordering::Relaxed));
+
+        let prev = mesh_transport::QuicPathStats {
+            rtt: Duration::from_micros(2000),
+            cwnd: 65536,
+            lost_packets: 0,
+            sent_packets: 10,
+            datagram_send_buffer_space: 512 * 1024,
+        };
+        let next = mesh_transport::QuicPathStats {
+            rtt: Duration::from_micros(500),
+            cwnd: 65536,
+            lost_packets: 0,
+            sent_packets: 50,
+            datagram_send_buffer_space: 512 * 1024,
+        };
+        st.path_stats[1].observe_quic(prev, next);
+        peer.refresh_bulk_pacing_locked(&st);
+        assert!(peer.bulk_pacing_eligible.load(Ordering::Relaxed));
+    }
+
+    // --- F5: Two active multi-lane TCP paths, expiring only one preserves multi_lane_active ---
+    let ca = NetworkCa::generate("f5-lanes").unwrap();
+    let a = DeviceIdentity::from_secret_bytes([81; 32]);
+    let b = DeviceIdentity::from_secret_bytes([82; 32]);
+    let client_cfg = build_client_config(&ca.issue_member_cert(&a).unwrap(), ALPN_MESH_DATA).unwrap();
+    let server_cfg = build_server_config(&ca.issue_member_cert(&b).unwrap(), ALPN_MESH_DATA).unwrap();
+    let listener1 = TcpPeerListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg.clone(), 1120)
+        .await
+        .unwrap();
+    let listener2 = TcpPeerListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg, 1120)
+        .await
+        .unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let id1 = PathIdentity {
+        transport: TransportKind::Tcp,
+        family: AddressFamily::V4,
+        local_addr: Some("127.0.0.1:0".parse().unwrap()),
+        remote_addr: addr1,
+    };
+    let id2 = PathIdentity {
+        transport: TransportKind::Tcp,
+        family: AddressFamily::V4,
+        local_addr: Some("127.0.0.2:0".parse().unwrap()),
+        remote_addr: addr2,
+    };
+    let left = PeerSession::new(
+        a.node_id(),
+        1,
+        b.node_id(),
+        [0; 16],
+        RootKeyFingerprint([0; 32]),
+        1120,
+        default_scheduler_config(),
+        mpsc::channel(4).0,
+    );
+    let right = PeerSession::new(
+        b.node_id(),
+        2,
+        a.node_id(),
+        [0; 16],
+        RootKeyFingerprint([0; 32]),
+        1120,
+        default_scheduler_config(),
+        mpsc::channel(4).0,
+    );
+    left.enable_tcp_gso();
+    right.enable_tcp_gso();
+    let (c1, (s1, _)) = tokio::try_join!(
+        connect_tcp_peer(addr1, b.node_id(), client_cfg.clone(), 1120),
+        listener1.accept()
+    )
+    .unwrap();
+    let (c2, (s2, _)) = tokio::try_join!(
+        connect_tcp_peer(addr2, b.node_id(), client_cfg, 1120),
+        listener2.accept()
+    )
+    .unwrap();
+    let (pid1, _) = tokio::try_join!(
+        left.attach_tcp_path(c1, id1.clone()),
+        right.attach_tcp_path(s1, id1.clone())
+    )
+    .unwrap();
+    let (pid2, _) = tokio::try_join!(
+        left.attach_tcp_path(c2, id2.clone()),
+        right.attach_tcp_path(s2, id2.clone())
+    )
+    .unwrap();
+    // Open 1 secondary lane on BOTH path 1 and path 2.
+    let (dial1, nonce1, dial2, nonce2) = {
+        let mut st = left.tx.lock().unwrap();
+        let i1 = st.path_stats.iter().position(|p| p.path_id == pid1).unwrap();
+        let i2 = st.path_stats.iter().position(|p| p.path_id == pid2).unwrap();
+        let l1 = st.path_senders[i1].lanes.as_mut().unwrap();
+        l1.observe_tx(20_000_000, 200_000);
+        let d1 = (l1.dial.clone().unwrap(), l1.nonce);
+        let l2 = st.path_senders[i2].lanes.as_mut().unwrap();
+        l2.observe_tx(20_000_000, 200_000);
+        let d2 = (l2.dial.clone().unwrap(), l2.nonce);
+        (d1.0, d1.1, d2.0, d2.1)
+    };
+    tokio::try_join!(left.open_lane(pid1, dial1, nonce1, 0), async {
+        let (conn, _) = listener1.accept().await?;
+        right.attach_tcp_path(conn, id1).await
+    })
+    .unwrap();
+    tokio::try_join!(left.open_lane(pid2, dial2, nonce2, 0), async {
+        let (conn, _) = listener2.accept().await?;
+        right.attach_tcp_path(conn, id2).await
+    })
+    .unwrap();
+    assert!(left.multi_lane_active.load(Ordering::Relaxed));
+
+    // Wait briefly for secondary-lane handshake TIOCOUTQ ACKs to drain (async fallback TLS).
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let busy = {
+                let st = left.tx.lock().unwrap();
+                st.path_senders.iter().any(|io| io.extra_queue(Some(true)) != 0)
+            };
+            if !busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("secondary lane handshake TIOCOUTQ did not drain");
+
+    // Expire ONLY path 1 via tick() well past FAST_LANE_TTL -> multi_lane_active MUST stay true!
+    {
+        let mut st = left.tx.lock().unwrap();
+        let i1 = st.path_stats.iter().position(|p| p.path_id == pid1).unwrap();
+        let expire_now = Instant::now() + Duration::from_secs(2);
+        let lanes1 = st.path_senders[i1].lanes.as_mut().unwrap();
+        let cleared = lanes1.tick(&left, pid1, expire_now, 0) || lanes1.tick(&left, pid1, expire_now, 0);
+        assert!(cleared);
+        left.refresh_multi_lane_locked(&st);
+    }
+    assert!(
+        left.multi_lane_active.load(Ordering::Relaxed),
+        "expiring path 1 must not clear multi_lane_active while path 2 still has active lanes"
+    );
+
+    // Expire path 2 as well -> now multi_lane_active MUST flip to false!
+    {
+        let mut st = left.tx.lock().unwrap();
+        let i2 = st.path_stats.iter().position(|p| p.path_id == pid2).unwrap();
+        let expire_now = Instant::now() + Duration::from_secs(2);
+        let lanes2 = st.path_senders[i2].lanes.as_mut().unwrap();
+        let cleared = lanes2.tick(&left, pid2, expire_now, 0) || lanes2.tick(&left, pid2, expire_now, 0);
+        assert!(cleared);
+        left.refresh_multi_lane_locked(&st);
+    }
+    assert!(!left.multi_lane_active.load(Ordering::Relaxed));
+}
+
+/// Regression tests for all Round 3 `pi` findings (P1-1, P2-1..P2-6):
+/// - P1-1: Clearing `fast_rx`/`fast_tx` on slow windows must still run `slow_ticks` teardown.
+/// - P2-1: `PathRxCounters::try_sample_rate` publishes coherent non-overlapping deltas.
+/// - P2-2: Shared-underlay `extend_tcp_run` records every appended segment into `Tails` history.
+/// - P2-3: RX-qualified ACK affinity rejects positively measured slow outbound links.
+/// - P2-4: `SchedulingMode::PerFlowFallback` keeps pinned flows on QUIC even for pure TCP ACKs.
+/// - P2-5: Fast-TCP bulk pinning enforces `fast_tcp_tx_until` directly at scheduling time.
+/// - P2-6: Retiring a secondary lane drains remote in-flight RX frames instead of cancelling delivery.
+#[tokio::test]
+async fn round3_pi_invariants_teardown_sampling_protection_and_scheduler() {
+    use crate::path::AddressFamily;
+    use mesh_protocol::{DeviceIdentity, IPPROTO_TCP};
+    use mesh_transport::{
+        ALPN_MESH_DATA, NetworkCa, TcpPeerListener, build_client_config, build_server_config,
+        connect_tcp_peer,
+    };
+
+    let now = Instant::now();
+    let mk_path = |id: u64, transport: TransportKind, rtt_us: u64| {
+        let mut p = PathStats::new(
+            id,
+            PathIdentity {
+                transport,
+                family: AddressFamily::V4,
+                local_addr: None,
+                remote_addr: format!("10.200.0.{id}:4433").parse().unwrap(),
+            },
+            1280,
+            now,
+        );
+        p.record_probe_rtt(Duration::from_micros(rtt_us), now);
+        p.state = PathState::Healthy;
+        p
+    };
+
+    // --- P2-1: Coherent PathRxCounters::try_sample_rate ---
+    let counters = PathRxCounters::default();
+    counters.record(10_000, 10);
+    assert!(counters.try_sample_rate(now).is_none()); // baseline init
+    counters.record(50_000, 50);
+    assert!(counters.try_sample_rate(now + Duration::from_millis(10)).is_none()); // < 25ms
+    let (db1, dt1) = counters
+        .try_sample_rate(now + Duration::from_millis(30))
+        .expect("expected 30ms sample");
+    assert_eq!(db1, 50_000);
+    assert_eq!(dt1, 30_000);
+    counters.record(25_000, 25);
+    let (db2, dt2) = counters
+        .try_sample_rate(now + Duration::from_millis(60))
+        .expect("expected second 30ms sample");
+    assert_eq!(db2, 25_000);
+    assert_eq!(dt2, 30_000);
+
+    // --- P2-3: RX-qualified ACK affinity enforces outbound capacity when measured ---
+    let mut sched = EedScheduler::new(default_scheduler_config());
+    let mut paths = vec![
+        mk_path(1, TransportKind::Quic, 150),
+        mk_path(2, TransportKind::Tcp, 400),
+    ];
+    paths[1].fast_tcp_rx_until = Some(now + Duration::from_millis(300));
+    // Unmeasured unidirectional receiver (`bandwidth_measured == false`): stays on fast TCP!
+    assert!(!paths[1].is_bandwidth_measured(now));
+    assert_eq!(
+        sched
+            .select_path_with_ack(&mut paths, 76, 1, true, true, true, now)
+            .unwrap()
+            .path_id,
+        2
+    );
+    // Positively measured slow outbound TCP (10 Mbps): MUST fall back to lower-RTT QUIC!
+    let t1 = now + Duration::from_millis(10);
+    paths[1].bandwidth_measured = true;
+    paths[1].bandwidth_measured_at = Some(t1);
+    paths[1].effective_rate_bps = 1_250_000.;
+    assert_eq!(
+        sched
+            .select_path_with_ack(&mut paths, 76, 2, true, true, true, t1)
+            .unwrap()
+            .path_id,
+        1
+    );
+
+    // --- P2-4: PerFlowFallback keeps pinned flow on QUIC even for pure TCP ACKs ---
+    let mut fb_sched = EedScheduler::new(SchedulerConfig {
+        mode: SchedulingMode::PerFlowFallback,
+        ..default_scheduler_config()
+    });
+    let mut fb_paths = vec![
+        mk_path(1, TransportKind::Quic, 150),
+        mk_path(2, TransportKind::Tcp, 400),
+    ];
+    // Establish flow 7 on QUIC (lowest RTT, interactive seed avoids QUIC bulk coalescing_cost).
+    assert_eq!(
+        fb_sched
+            .select_path_with_ack(&mut fb_paths, 76, 7, true, true, false, now)
+            .unwrap()
+            .path_id,
+        1
+    );
+    // Now TCP becomes fast; pure ACK for flow 7 MUST remain pinned on QUIC!
+    fb_paths[1].fast_tcp_rx_until = Some(now + Duration::from_millis(300));
+    assert_eq!(
+        fb_sched
+            .select_path_with_ack(&mut fb_paths, 76, 7, true, true, true, now + Duration::from_millis(5))
+            .unwrap()
+            .path_id,
+        1
+    );
+
+    // --- P2-5: Fast-TCP bulk flow pinning expires strictly at fast_tcp_tx_until ---
+    let mut pin_sched = EedScheduler::new(default_scheduler_config());
+    let mut pin_paths = vec![
+        mk_path(1, TransportKind::Quic, 100),
+        mk_path(2, TransportKind::Tcp, 1200),
+    ];
+    pin_paths[1].min_rtt_us = 400.0; // clean_low_latency requires min_rtt < 1000us
+    pin_paths[0].effective_rate_bps = 10_000_000.; // 1280B tx = 128us + 50us = 178us < TCP 606us
+    pin_paths[1].effective_rate_bps = 200_000_000.;
+    pin_paths[1].fast_tcp_tx_until = Some(now + Duration::from_millis(200));
+    // Seed flow 9 on TCP by temporarily bumping QUIC RTT.
+    pin_paths[0].srtt_us = 4_000.0;
+    assert_eq!(
+        pin_sched
+            .select_path_with_ack(&mut pin_paths, 1280, 9, false, true, false, now)
+            .unwrap()
+            .path_id,
+        2
+    );
+    // Restore QUIC to 100us: while within fast_tcp_tx_until, flow 9 stays pinned on TCP!
+    pin_paths[0].srtt_us = 100.0;
+    assert_eq!(
+        pin_sched
+            .select_path_with_ack(
+                &mut pin_paths,
+                1280,
+                9,
+                false,
+                true,
+                false,
+                now + Duration::from_millis(50),
+            )
+            .unwrap()
+            .path_id,
+        2
+    );
+    // Once past fast_tcp_tx_until (250ms > 200ms), pinning expires -> switches to faster QUIC!
+    assert_eq!(
+        pin_sched
+            .select_path_with_ack(
+                &mut pin_paths,
+                1280,
+                9,
+                false,
+                true,
+                false,
+                now + Duration::from_millis(250),
+            )
+            .unwrap()
+            .path_id,
+        1
+    );
+
+    // --- P2-2: Shared-underlay extend_tcp_run populates Tails history for appended segments ---
+    let mut tx_peer = PeerSession::new(
+        NodeId([1; 32]),
+        1,
+        NodeId([2; 32]),
+        [0; 16],
+        RootKeyFingerprint([1; 32]),
+        1280,
+        default_scheduler_config(),
+        mpsc::channel(4).0,
+    );
+    {
+        let mut st = tx_peer.tx.lock().unwrap();
+        let mut p_tcp = mk_path(1, TransportKind::Tcp, 400);
+        p_tcp.shared_underlay = true;
+        p_tcp.srtt_us = 2_000.0; // > 1ms -> protect_shared_stream active, while clean_low_latency true!
+        p_tcp.effective_rate_bps = 200_000_000.;
+        let mut p_quic = mk_path(2, TransportKind::Quic, 400);
+        p_quic.identity.remote_addr = p_tcp.identity.remote_addr;
+        p_quic.shared_underlay = true;
+        p_quic.last_rx_at = now;
+        st.path_stats.push(p_tcp);
+        st.path_stats.push(p_quic);
+        let mk_seg = |seq: u32| {
+            let mut p = vec![0u8; 512];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&(512u16).to_be_bytes());
+            p[9] = IPPROTO_TCP;
+            p[24..28].copy_from_slice(&seq.to_be_bytes());
+            p[32] = 0x50;
+            p[33] = 0x10;
+            p
+        };
+        let p0 = mk_seg(1000);
+        let p1 = mk_seg(1472);
+        let p2 = mk_seg(1944);
+        let ip0 = mesh_protocol::parse_ip(&p0).unwrap();
+        let ip1 = mesh_protocol::parse_ip(&p1).unwrap();
+        let ip2 = mesh_protocol::parse_ip(&p2).unwrap();
+        let Prepared::Ip(h0, _, _, _) = PeerSession::prepare_ip(&mut st, &p0, &ip0, now).unwrap()
+        else {
+            unreachable!()
+        };
+        st.protect_shared_stream(0, &h0, &p0, now);
+        let mut packets = vec![(h0, p0.as_slice())];
+        let rest = [(p1.as_slice(), ip1), (p2.as_slice(), ip2)];
+        assert_eq!(st.extend_tcp_run(0, now, &ip0, &mut packets, &rest), 2);
+        // After silence on the shared underlay, a retransmit of p0 seeds pending recovery_head,
+        // and recovery_burst MUST pull both appended segments (p1, p2) from Tails history!
+        let silent_now = now + Duration::from_secs(2);
+        st.protect_shared_stream(0, &h0, &p0, silent_now);
+        let (_, burst) = st
+            .tails
+            .recovery_burst(&st.path_stats[1], silent_now)
+            .expect("expected shared-stream recovery history");
+        assert_eq!(
+            burst.len(),
+            3,
+            "extend_tcp_run must record every appended segment into Tails"
+        );
+    }
+    let _ = &mut tx_peer;
+
+    // --- P1-1 & P2-6: Slow-window immediate clear STILL tears down active secondary lanes,
+    //     AND retiring a lane drains remote in-flight RX frames instead of cancelling delivery ---
+    let ca = NetworkCa::generate("r3-lanes").unwrap();
+    let a = DeviceIdentity::from_secret_bytes([77; 32]);
+    let b = DeviceIdentity::from_secret_bytes([78; 32]);
+    let server_cfg =
+        build_server_config(&ca.issue_member_cert(&b).unwrap(), ALPN_MESH_DATA).unwrap();
+    let client_cfg =
+        build_client_config(&ca.issue_member_cert(&a).unwrap(), ALPN_MESH_DATA).unwrap();
+    let listener = TcpPeerListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg, 1280)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let id = PathIdentity {
+        transport: TransportKind::Tcp,
+        family: AddressFamily::V4,
+        local_addr: Some("127.0.0.1:0".parse().unwrap()),
+        remote_addr: addr,
+    };
+    let (left_in_tx, mut left_in_rx) = mpsc::channel(16);
+    let left = PeerSession::new(
+        a.node_id(),
+        1,
+        b.node_id(),
+        [0; 16],
+        RootKeyFingerprint([0; 32]),
+        1280,
+        default_scheduler_config(),
+        left_in_tx,
+    );
+    let right = PeerSession::new(
+        b.node_id(),
+        2,
+        a.node_id(),
+        [0; 16],
+        RootKeyFingerprint([0; 32]),
+        1280,
+        default_scheduler_config(),
+        mpsc::channel(16).0,
+    );
+    left.enable_tcp_gso();
+    right.enable_tcp_gso();
+    let (c, (s, _)) = tokio::try_join!(
+        connect_tcp_peer(addr, b.node_id(), client_cfg, 1280),
+        listener.accept()
+    )
+    .unwrap();
+    let (pid, _) = tokio::try_join!(
+        left.attach_tcp_path(c, id.clone()),
+        right.attach_tcp_path(s, id.clone())
+    )
+    .unwrap();
+    let (dial, nonce) = {
+        let mut st = left.tx.lock().unwrap();
+        let i = st.path_stats.iter().position(|p| p.path_id == pid).unwrap();
+        let lanes = st.path_senders[i].lanes.as_mut().unwrap();
+        lanes.observe_tx(20_000_000, 200_000);
+        (lanes.dial.clone().unwrap(), lanes.nonce)
+    };
+    tokio::try_join!(left.open_lane(pid, dial, nonce, 0), async {
+        let (conn, _) = listener.accept().await?;
+        right.attach_tcp_path(conn, id).await
+    })
+    .unwrap();
+    assert!(left.multi_lane_active.load(Ordering::Relaxed));
+
+    // Wait briefly so right's secondary lane passes its barrier gate.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Right sends a packet on its secondary lane (slot 0 -> flow_id=1) right BEFORE left retires it!
+    let mut pkt = vec![0u8; 64];
+    pkt[0] = 0x45;
+    pkt[3] = 64;
+    pkt[9] = IPPROTO_TCP;
+    pkt[12..16].copy_from_slice(&[10, 0, 0, 2]);
+    pkt[16..20].copy_from_slice(&[10, 0, 0, 1]);
+    pkt[20..22].copy_from_slice(&1234u16.to_be_bytes());
+    pkt[22..24].copy_from_slice(&5678u16.to_be_bytes());
+    let hdr = DataHeader::new(0, 42, 1, 1);
+    let encoded = mesh_protocol::encode_data_datagram(&hdr, &pkt, 1280).unwrap();
+    {
+        let st = right.tx.lock().unwrap();
+        let i = st.path_stats.iter().position(|p| p.path_id == 1).unwrap();
+        let (_, sender) = st.path_senders[i].lane(1);
+        sender.send_data(encoded).unwrap();
+    }
+
+    // P1-1: Clear BOTH fast_rx and fast_tx via slow 200ms reports -> tick() MUST STILL run
+    //       5-tick teardown while traffic is active (delivered == true) instead of early-returning!
+    {
+        let mut st = left.tx.lock().unwrap();
+        let i = st.path_stats.iter().position(|p| p.path_id == pid).unwrap();
+        let lanes = st.path_senders[i].lanes.as_mut().unwrap();
+        lanes.observe_rx(100_000, 200_000); // clears fast_rx -> None
+        lanes.observe_tx(100_000, 200_000); // clears fast_tx -> None
+        let tick_now = Instant::now();
+        for _ in 0..4 {
+            lanes.observe_rx(100_000, 200_000); // sets delivered = true, keeps fast_rx = None
+            assert!(!lanes.tick(&left, pid, tick_now, 0));
+            assert!(lanes.active());
+        }
+        // 5th slow tick with drained secondary send queues MUST retire the lane!
+        lanes.observe_rx(100_000, 200_000);
+        assert!(lanes.tick(&left, pid, tick_now, 0));
+        assert!(!lanes.active());
+        left.refresh_multi_lane_locked(&st);
+    }
+    assert!(!left.multi_lane_active.load(Ordering::Relaxed));
+
+    // P2-6: The packet sent by right on secondary lane slot 0 MUST still be drained and delivered!
+    let (from_peer, delivered) = tokio::time::timeout(Duration::from_secs(3), left_in_rx.recv())
+        .await
+        .expect("timed out waiting for drained secondary-lane RX packet")
+        .expect("inbound_ip_tx closed");
+    assert_eq!(from_peer, b.node_id());
+    assert_eq!(delivered.as_ref(), pkt.as_slice());
+
+    // And right MUST cleanly retire its side upon receiving left's graceful close_notify!
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while right.multi_lane_active.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("right did not retire secondary lane after left half-closed");
+}
+
+/// Regression tests for Round 3 re-review findings:
+/// - P1-2: `revoke()` immediately aborts established secondary lanes (no 3s drain) and prevents
+///   `handle_inbound_batch` / `deliver_ready` from forwarding or delivering packets after revocation.
+/// - P2-1: Graceful lane retirement BEFORE primary-lane barrier completion retains the pending
+///   barrier and drains peer in-flight secondary frames once the fence arrives.
+#[tokio::test]
+async fn round3_pi_lane_revocation_and_pre_barrier_retirement() {
+    use crate::path::AddressFamily;
+    use mesh_protocol::{DeviceIdentity, IPPROTO_TCP};
+    use mesh_transport::{
+        ALPN_MESH_DATA, NetworkCa, TcpPeerListener, build_client_config, build_server_config,
+        connect_tcp_peer,
+    };
+
+    let ca = NetworkCa::generate("r3-revoke-barrier").unwrap();
+    let a = DeviceIdentity::from_secret_bytes([81; 32]);
+    let b = DeviceIdentity::from_secret_bytes([82; 32]);
+    let server_cfg =
+        build_server_config(&ca.issue_member_cert(&b).unwrap(), ALPN_MESH_DATA).unwrap();
+    let client_cfg =
+        build_client_config(&ca.issue_member_cert(&a).unwrap(), ALPN_MESH_DATA).unwrap();
+    let listener = TcpPeerListener::bind("127.0.0.1:0".parse().unwrap(), server_cfg, 1280)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let id = PathIdentity {
+        transport: TransportKind::Tcp,
+        family: AddressFamily::V4,
+        local_addr: Some("127.0.0.1:0".parse().unwrap()),
+        remote_addr: addr,
+    };
+
+    let mk_pkt = |tag: u8| {
+        let mut pkt = vec![0u8; 64];
+        pkt[0] = 0x45;
+        pkt[3] = 64;
+        pkt[9] = IPPROTO_TCP;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&5678u16.to_be_bytes());
+        pkt[63] = tag;
+        pkt
+    };
+
+    // --- Part 1 (P1-2): Revocation aborts secondary lane immediately & blocks inbound dispatch ---
+    {
+        let (left_in_tx, mut left_in_rx) = mpsc::channel(1);
+        let left = PeerSession::new(
+            a.node_id(),
+            1,
+            b.node_id(),
+            [0; 16],
+            RootKeyFingerprint([0; 32]),
+            1280,
+            default_scheduler_config(),
+            left_in_tx,
+        );
+        let right = PeerSession::new(
+            b.node_id(),
+            2,
+            a.node_id(),
+            [0; 16],
+            RootKeyFingerprint([0; 32]),
+            1280,
+            default_scheduler_config(),
+            mpsc::channel(16).0,
+        );
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        {
+            let forwarded = forwarded.clone();
+            left.set_forward_rx_handler(Arc::new(move |_, _| {
+                forwarded.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        left.enable_tcp_gso();
+        right.enable_tcp_gso();
+        let (c, (s, _)) = tokio::try_join!(
+            connect_tcp_peer(addr, b.node_id(), client_cfg.clone(), 1280),
+            listener.accept()
+        )
+        .unwrap();
+        let (pid, _) = tokio::try_join!(
+            left.attach_tcp_path(c, id.clone()),
+            right.attach_tcp_path(s, id.clone())
+        )
+        .unwrap();
+        let (dial, nonce) = {
+            let mut st = left.tx.lock().unwrap();
+            let i = st.path_stats.iter().position(|p| p.path_id == pid).unwrap();
+            let lanes = st.path_senders[i].lanes.as_mut().unwrap();
+            lanes.observe_tx(20_000_000, 200_000);
+            (lanes.dial.clone().unwrap(), lanes.nonce)
+        };
+        tokio::try_join!(left.open_lane(pid, dial, nonce, 0), async {
+            let (conn, _) = listener.accept().await?;
+            right.attach_tcp_path(conn, id.clone()).await
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Send two packets on right's secondary lane: pkt1 fills the 1-slot channel, pkt2 blocks
+        // delivery inside `handle_inbound_batch` -> `deliver_ready`.
+        let pkt1 = mk_pkt(0x11);
+        let pkt2 = mk_pkt(0x22);
+        let f1 =
+            mesh_protocol::encode_data_datagram(&DataHeader::new(0, 1, 1, 1), &pkt1, 1280).unwrap();
+        let f2 =
+            mesh_protocol::encode_data_datagram(&DataHeader::new(0, 2, 1, 2), &pkt2, 1280).unwrap();
+        {
+            let st = right.tx.lock().unwrap();
+            let i = st.path_stats.iter().position(|p| p.path_id == 1).unwrap();
+            let (_, sender) = st.path_senders[i].lane(1);
+            sender.send_data(f1).unwrap();
+            sender.send_data(f2).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Revoke left while right keeps its secondary lane open (no EOF!).
+        left.revoke("member revoked").await;
+        // Drain the single pre-revocation buffered packet (pkt1).
+        let (_, first) = tokio::time::timeout(Duration::from_millis(200), left_in_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), pkt1.as_slice());
+
+        // Right sends a post-revocation packet on its still-open secondary lane.
+        let pkt3 = mk_pkt(0x33);
+        let f3 =
+            mesh_protocol::encode_data_datagram(&DataHeader::new(0, 3, 1, 3), &pkt3, 1280).unwrap();
+        {
+            let st = right.tx.lock().unwrap();
+            if let Some(i) = st.path_stats.iter().position(|p| p.path_id == 1) {
+                let (_, sender) = st.path_senders[i].lane(1);
+                let _ = sender.send_data(f3);
+            }
+        }
+        // Neither blocked pkt2 nor post-revocation pkt3 may be delivered after revoke()!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), left_in_rx.recv())
+                .await
+                .is_err(),
+            "revoked session must NOT deliver blocked or post-revocation secondary-lane packets"
+        );
+        // Direct handle_inbound_batch call after revoke() must also drop data & forward frames.
+        let mut state = RxLoop::new(left.handlers.subscribe());
+        let rx = PathRxCounters::default();
+        left.handle_inbound_batch(
+            pid,
+            vec![
+                Bytes::from_static(&[mesh_protocol::FrameKind::Forward as u8, 1, 2, 3]),
+                mesh_protocol::encode_data_datagram(&DataHeader::new(0, 4, 1, 4), &pkt3, 1280)
+                    .unwrap(),
+            ],
+            &mut state,
+            &rx,
+        )
+        .await;
+        assert_eq!(forwarded.load(Ordering::Relaxed), 0);
+        assert!(left_in_rx.try_recv().is_err());
+    }
+
+    // --- Part 2 (P2-1): Graceful retirement BEFORE barrier completion still drains frames ---
+    {
+        let (left_in_tx, mut left_in_rx) = mpsc::channel(16);
+        let left = PeerSession::new(
+            a.node_id(),
+            1,
+            b.node_id(),
+            [0; 16],
+            RootKeyFingerprint([0; 32]),
+            1280,
+            default_scheduler_config(),
+            left_in_tx,
+        );
+        let right = PeerSession::new(
+            b.node_id(),
+            2,
+            a.node_id(),
+            [0; 16],
+            RootKeyFingerprint([0; 32]),
+            1280,
+            default_scheduler_config(),
+            mpsc::channel(16).0,
+        );
+        left.enable_tcp_gso();
+        right.enable_tcp_gso();
+        let (c0, (s0, _)) = tokio::try_join!(
+            connect_tcp_peer(addr, b.node_id(), client_cfg.clone(), 1280),
+            listener.accept()
+        )
+        .unwrap();
+        let (pid, _) = tokio::try_join!(
+            left.attach_tcp_path(c0, id.clone()),
+            right.attach_tcp_path(s0, id.clone())
+        )
+        .unwrap();
+        {
+            let mut st = left.tx.lock().unwrap();
+            let i = st.path_stats.iter().position(|p| p.path_id == pid).unwrap();
+            st.path_senders[i]
+                .lanes
+                .as_mut()
+                .unwrap()
+                .observe_tx(20_000_000, 200_000);
+        }
+
+        // Open a raw secondary TLS connection directly and install it on `left` with a token
+        // whose primary-lane fence marker has NOT arrived yet.
+        let token = 0xCAFE_BABE_0001u64;
+        let (c_lane, (s_lane, _)) = tokio::try_join!(
+            connect_tcp_peer(addr, b.node_id(), client_cfg.clone(), 1280),
+            listener.accept()
+        )
+        .unwrap();
+        left.install_lane(pid, 0, token, c_lane).await.unwrap();
+        assert!(left.multi_lane_active.load(Ordering::Relaxed));
+
+        // Peer sends an in-flight data frame on the secondary lane while the primary barrier is
+        // still delayed.
+        let pkt = mk_pkt(0x77);
+        let hdr = DataHeader::new(0, 77, 1, 1);
+        let frame = mesh_protocol::encode_data_datagram(&hdr, &pkt, 1280).unwrap();
+        let (s_tx, mut s_rx) = s_lane.split_direct();
+        s_tx.try_send_data(frame).unwrap();
+
+        // Wait briefly for the TLS handshake ACK to clear kernel TIOCOUTQ on `c_lane` so
+        // `Lanes::tick` sees `secondary_busy == false` (matters in async fallback TLS mode).
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let busy = {
+                    let st = left.tx.lock().unwrap();
+                    let i = st.path_stats.iter().position(|p| p.path_id == pid).unwrap();
+                    st.path_senders[i].extra_queue(Some(true)) != 0
+                };
+                if !busy {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("secondary lane handshake TIOCOUTQ did not drain");
+
+        // Gracefully retire the secondary lane on `left` BEFORE the primary barrier arrives!
+        {
+            let mut st = left.tx.lock().unwrap();
+            let i = st.path_stats.iter().position(|p| p.path_id == pid).unwrap();
+            let lanes = st.path_senders[i].lanes.as_mut().unwrap();
+            lanes.observe_rx(0, 200_000);
+            lanes.observe_tx(0, 200_000);
+            let retire_now = Instant::now() + Duration::from_secs(1);
+            let retired =
+                lanes.tick(&left, pid, retire_now, 0) || lanes.tick(&left, pid, retire_now, 0);
+            assert!(retired);
+            assert!(!lanes.active());
+            left.refresh_multi_lane_locked(&st);
+        }
+
+        // Wait until `left`'s secondary receiver has definitely observed `LaneStop::Graceful`
+        // (and peer observes left's half-close EOF).
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), s_rx.recv_event())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Peer now closes its write half cleanly (normal symmetric teardown after seeing EOF).
+        drop(s_tx);
+
+        // NOW deliver the delayed primary-lane fence marker for `slot 0, token`!
+        let mut fence = BytesMut::with_capacity(10);
+        fence.put_u8(mesh_protocol::FrameKind::Data as u8);
+        fence.put_u8(0u8);
+        fence.put_u64(token);
+        {
+            let st = right.tx.lock().unwrap();
+            let i = st.path_stats.iter().position(|p| p.path_id == 1).unwrap();
+            st.path_senders[i].sender.send_data(fence.freeze()).unwrap();
+        }
+
+        // The pre-barrier secondary-lane frame MUST still be drained and delivered!
+        let (from_peer, delivered) =
+            tokio::time::timeout(Duration::from_secs(2), left_in_rx.recv())
+                .await
+                .expect("timed out waiting for pre-barrier drained secondary-lane packet")
+                .expect("inbound_ip_tx closed");
+        assert_eq!(from_peer, b.node_id());
+        assert_eq!(delivered.as_ref(), pkt.as_slice());
+    }
+
+    // --- Part 3 (P1): Primary TCP loop blocked in deliver_ready aborts immediately on revoke ---
+    {
+        let (left_in_tx, mut left_in_rx) = mpsc::channel(1);
+        let left = PeerSession::new(
+            a.node_id(),
+            1,
+            b.node_id(),
+            [0; 16],
+            RootKeyFingerprint([0; 32]),
+            1280,
+            default_scheduler_config(),
+            left_in_tx,
+        );
+        let right = PeerSession::new(
+            b.node_id(),
+            2,
+            a.node_id(),
+            [0; 16],
+            RootKeyFingerprint([0; 32]),
+            1280,
+            default_scheduler_config(),
+            mpsc::channel(16).0,
+        );
+        let (c0, (s0, _)) = tokio::try_join!(
+            connect_tcp_peer(addr, b.node_id(), client_cfg.clone(), 1280),
+            listener.accept()
+        )
+        .unwrap();
+        let (_, _) = tokio::try_join!(
+            left.attach_tcp_path(c0, id.clone()),
+            right.attach_tcp_path(s0, id.clone())
+        )
+        .unwrap();
+
+        let pkt1 = mk_pkt(0x41);
+        let pkt2 = mk_pkt(0x42);
+        let f1 =
+            mesh_protocol::encode_data_datagram(&DataHeader::new(0, 1, 1, 1), &pkt1, 1280).unwrap();
+        let f2 =
+            mesh_protocol::encode_data_datagram(&DataHeader::new(0, 2, 1, 2), &pkt2, 1280).unwrap();
+        {
+            let st = right.tx.lock().unwrap();
+            let i = st.path_stats.iter().position(|p| p.path_id == 1).unwrap();
+            st.path_senders[i].sender.send_data(f1).unwrap();
+            st.path_senders[i].sender.send_data(f2).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Revoke while primary TCP RX is blocked on 1-slot `inbound_ip_tx` sending `pkt2`.
+        left.revoke("primary revoked").await;
+        let (_, first) = tokio::time::timeout(Duration::from_millis(200), left_in_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), pkt1.as_slice());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), left_in_rx.recv())
+                .await
+                .is_err(),
+            "blocked primary TCP delivery MUST NOT complete after revoke()"
+        );
+
+        // Async `batch_sink` future blocked indefinitely MUST also abort immediately on revoke().
+        let left2 = PeerSession::new(
+            a.node_id(),
+            1,
+            b.node_id(),
+            [0; 16],
+            RootKeyFingerprint([0; 32]),
+            1280,
+            default_scheduler_config(),
+            mpsc::channel(1).0,
+        );
+        let sink_started = Arc::new(tokio::sync::Notify::new());
+        let sink_started_clone = sink_started.clone();
+        left2.set_fast_rx_batch_sink(Arc::new(move |_, _| {
+            sink_started_clone.notify_one();
+            Some(Box::pin(std::future::pending::<()>()))
+        }));
+        let mut ready = vec![Bytes::from(pkt1.clone()), Bytes::from(pkt2.clone())];
+        let handlers = left2.handlers.borrow().clone();
+        let left2_rev = left2.clone();
+        let revoker = tokio::spawn(async move {
+            sink_started.notified().await;
+            left2_rev.revoke("batch sink revoked").await;
+        });
+        tokio::time::timeout(Duration::from_millis(500), left2.deliver_ready(&handlers, &mut ready))
+            .await
+            .expect("blocked async batch_sink delivery did not abort on revoke()");
+        revoker.await.unwrap();
+        assert!(ready.is_empty());
+    }
+
+    // --- Part 4 (P2): Individual Lanes::remove aborts a blocked secondary delivery immediately ---
+    {
+        let (left_in_tx, mut left_in_rx) = mpsc::channel(1);
+        let left = PeerSession::new(
+            a.node_id(),
+            1,
+            b.node_id(),
+            [0; 16],
+            RootKeyFingerprint([0; 32]),
+            1280,
+            default_scheduler_config(),
+            left_in_tx,
+        );
+        let right = PeerSession::new(
+            b.node_id(),
+            2,
+            a.node_id(),
+            [0; 16],
+            RootKeyFingerprint([0; 32]),
+            1280,
+            default_scheduler_config(),
+            mpsc::channel(16).0,
+        );
+        left.enable_tcp_gso();
+        right.enable_tcp_gso();
+        let (c0, (s0, _)) = tokio::try_join!(
+            connect_tcp_peer(addr, b.node_id(), client_cfg.clone(), 1280),
+            listener.accept()
+        )
+        .unwrap();
+        let (pid, _) = tokio::try_join!(
+            left.attach_tcp_path(c0, id.clone()),
+            right.attach_tcp_path(s0, id.clone())
+        )
+        .unwrap();
+        let (dial, nonce) = {
+            let mut st = left.tx.lock().unwrap();
+            let i = st.path_stats.iter().position(|p| p.path_id == pid).unwrap();
+            let lanes = st.path_senders[i].lanes.as_mut().unwrap();
+            lanes.observe_tx(20_000_000, 200_000);
+            (lanes.dial.clone().unwrap(), lanes.nonce)
+        };
+        tokio::try_join!(left.open_lane(pid, dial, nonce, 0), async {
+            let (conn, _) = listener.accept().await?;
+            right.attach_tcp_path(conn, id.clone()).await
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let pkt1 = mk_pkt(0x51);
+        let pkt2 = mk_pkt(0x52);
+        let f1 =
+            mesh_protocol::encode_data_datagram(&DataHeader::new(0, 1, 1, 1), &pkt1, 1280).unwrap();
+        let f2 =
+            mesh_protocol::encode_data_datagram(&DataHeader::new(0, 2, 1, 2), &pkt2, 1280).unwrap();
+        {
+            let st = right.tx.lock().unwrap();
+            let i = st.path_stats.iter().position(|p| p.path_id == 1).unwrap();
+            let (_, sender) = st.path_senders[i].lane(1);
+            sender.send_data(f1).unwrap();
+            sender.send_data(f2).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Remove ONLY lane 1 (without session-wide revoke): blocked secondary delivery must abort!
+        {
+            let mut st = left.tx.lock().unwrap();
+            let i = st.path_stats.iter().position(|p| p.path_id == pid).unwrap();
+            st.path_senders[i].lanes.as_mut().unwrap().remove(1);
+            left.refresh_multi_lane_locked(&st);
+        }
+        let (_, first) = tokio::time::timeout(Duration::from_millis(200), left_in_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), pkt1.as_slice());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), left_in_rx.recv())
+                .await
+                .is_err(),
+            "individual Lanes::remove must immediately cancel blocked secondary-lane delivery"
+        );
+    }
 }

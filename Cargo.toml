@@ -46,6 +46,7 @@ if-addrs = "0.15.0"
 rcgen = { version = "0.14.7", features = ["aws_lc_rs", "x509-parser"] }
 x509-parser = "0.18.1"
 pkcs8 = { version = "0.10.2", features = ["pem"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 rustls = { version = "0.23.38", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 rustls-pki-types = { version = "1.14.0", features = ["alloc", "std"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }

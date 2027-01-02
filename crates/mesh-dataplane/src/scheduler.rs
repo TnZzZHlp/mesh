@@ -174,17 +174,61 @@ impl EedScheduler {
         flow_id: u32,
         is_interactive: bool,
         is_reorder_eligible: bool,
+        is_pure_tcp_ack: bool,
         now: Instant,
     ) -> Option<(usize, Instant)> {
+        if let Some(idx) = self.pinned_path(paths, wire_bytes, flow_id) {
+            return Some((
+                idx,
+                estimate_arrival(&paths[idx], wire_bytes, is_interactive, now),
+            ));
+        }
         let prev_aff = self.flow_state.get(&flow_id).copied();
+        // Keep pure reverse TCP ACKs (`is_pure_tcp_ack`) on an uncongested sub-ms high-speed
+        // (>500 Mbps, time-qualified at scheduling time) TCP path instead of spraying 60k small
+        // datagrams/sec over QUIC for a sub-ms nominal RTT delta. Non-ACK TCP interactive packets
+        // (SSH/PSH/SYN/FIN/RST), ICMP/UDP probes, asymmetric low-upload links, and congested/shaped
+        // links stay on full EED.
+        if is_pure_tcp_ack
+            && is_reorder_eligible
+            && let Some((idx, arrival)) = paths
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    let outbound_ok =
+                        !p.is_bandwidth_measured(now) || p.effective_rate_bps > 32_000_000.;
+                    let fresh_rx =
+                        p.fast_tcp_rx_until.is_some_and(|until| now < until) && outbound_ok;
+                    let fresh_tx = p.fast_tcp_tx_until.is_some_and(|until| now < until)
+                        && p.effective_rate_bps > 32_000_000.;
+                    (fresh_rx || fresh_tx)
+                        && p.identity.transport == crate::path::TransportKind::Tcp
+                        && p.state == PathState::Healthy
+                        && p.clean_low_latency()
+                        && p.srtt_us < 2_500.0
+                        && p.srtt_us <= p.min_rtt_us * 4.0 + 1_500.0
+                        && !p.recent_backpressure
+                        && p.loss_rate < 0.01
+                        && p.last_congestion_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(600))
+                        && p.recent_queued_bytes < 64 * 1024
+                        && p.writable_at <= now
+                        && p.reserved_until <= now + Duration::from_millis(2)
+                        && is_path_usable(p, wire_bytes)
+                })
+                .map(|(i, p)| (i, estimate_arrival(p, wire_bytes, true, now)))
+                .min_by_key(|(_, arr)| *arr)
+        {
+            return Some((idx, arrival));
+        }
         if is_reorder_eligible
             && !is_interactive
             && let Some(previous) = prev_aff
             && let Some(idx) = paths.iter().position(|p| {
-                p.fast_tcp
+                p.fast_tcp_tx_until.is_some_and(|until| now < until)
                     && p.path_id == previous.last_path_id
                     && p.state == PathState::Healthy
-                    && p.low_latency()
+                    && p.clean_low_latency()
                     && p.effective_rate_bps > 62_500_000.
                     && p.writable_at <= now
                     && p.reserved_until <= now + Duration::from_millis(4)
@@ -192,12 +236,6 @@ impl EedScheduler {
             })
         {
             return Some((idx, estimate_arrival(&paths[idx], wire_bytes, false, now)));
-        }
-        if let Some(idx) = self.pinned_path(paths, wire_bytes, flow_id) {
-            return Some((
-                idx,
-                estimate_arrival(&paths[idx], wire_bytes, is_interactive, now),
-            ));
         }
         let eligible = |p: &PathStats| {
             !is_reorder_eligible
@@ -249,26 +287,53 @@ impl EedScheduler {
         is_reorder_eligible: bool,
         now: Instant,
     ) -> Option<ScheduleDecision> {
+        self.select_path_with_ack(
+            paths,
+            wire_bytes,
+            flow_id,
+            is_interactive,
+            is_reorder_eligible,
+            false,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_path_with_ack(
+        &mut self,
+        paths: &mut [PathStats],
+        wire_bytes: usize,
+        flow_id: u32,
+        is_interactive: bool,
+        is_reorder_eligible: bool,
+        is_pure_tcp_ack: bool,
+        now: Instant,
+    ) -> Option<ScheduleDecision> {
         let (idx, arrival) = self.choose(
             paths,
             wire_bytes,
             flow_id,
             is_interactive,
             is_reorder_eligible,
+            is_pure_tcp_ack,
             now,
         )?;
         Some(self.commit(paths, idx, arrival, wire_bytes, flow_id, now))
     }
 
-    pub(crate) fn bulk_pause(paths: &[PathStats], now: Instant) -> Option<Duration> {
+    pub(crate) fn bulk_pause_eligible(paths: &[PathStats]) -> bool {
         let active = paths.iter().filter(|p| p.state != PathState::Down);
-        if active.clone().nth(1).is_none()
-            || active.clone().any(|p| {
+        active.clone().nth(1).is_some()
+            && !active.clone().any(|p| {
                 p.shared_underlay || p.min_rtt_us >= 1_000. || p.effective_rate_bps > 32_000_000.
             })
-        {
+    }
+
+    pub(crate) fn bulk_pause(paths: &[PathStats], now: Instant) -> Option<Duration> {
+        if !Self::bulk_pause_eligible(paths) {
             return None;
         }
+        let active = paths.iter().filter(|p| p.state != PathState::Down);
         let earliest = active.map(|p| p.reserved_until).min()?;
         let backlog = earliest.saturating_duration_since(now);
         (backlog > Duration::from_millis(6))
@@ -284,7 +349,7 @@ impl EedScheduler {
         is_v6: bool,
         now: Instant,
     ) -> Option<ScheduleDecision> {
-        let (idx, _) = self.choose(paths, segment, flow_id, false, true, now)?;
+        let (idx, _) = self.choose(paths, segment, flow_id, false, true, false, now)?;
         let path = &paths[idx];
         if !path.tcp_gso
             || (is_v6 && !path.tcp_gso_v6)
@@ -466,8 +531,7 @@ pub fn estimate_arrival(
 
     let coalescing_cost = if !is_interactive
         && p.identity.transport == crate::path::TransportKind::Quic
-        && (p.low_latency()
-            || (p.gso_underlay_eligible() && p.min_rtt_us < 1_000. && p.srtt_us < 35_000.))
+        && p.clean_low_latency()
         && rate > 12_500_000.
     {
         (4_000. - p.srtt_us * 0.5).max(0.)

@@ -1,4 +1,5 @@
 pub mod error;
+pub(crate) mod fast_tls;
 pub mod pki;
 pub mod quic;
 #[cfg(target_os = "linux")]
@@ -17,8 +18,9 @@ pub use pki::{
 };
 pub use quic::{QUIC_DGRAM_BUF_BYTES, QuicPathStats, QuicPeerConn, QuicTransport};
 pub use tcp::{
-    TcpPeerConn, TcpPeerListener, TcpPeerReceiver, TcpPeerSender, accept_tls_stream,
-    connect_tcp_peer, connect_tcp_peer_from, connect_tls_stream, normalize_socket_addr,
+    TcpDirectReceiver, TcpPeerConn, TcpPeerListener, TcpPeerReceiver, TcpPeerSender, TcpRxEvent,
+    accept_tls_stream, connect_tcp_peer, connect_tcp_peer_from, connect_tls_stream,
+    normalize_socket_addr,
 };
 pub use underlay::{
     protect_underlay_socket, set_windows_underlay_if_index, set_windows_underlay_if_indices,

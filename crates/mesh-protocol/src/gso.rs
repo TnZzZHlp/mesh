@@ -172,6 +172,7 @@ pub fn parse_ip_gso(raw: &[u8]) -> Result<crate::ParsedIp, crate::ProtocolError>
             is_fragment: false,
             flow_key: Some(flow_key),
             is_interactive_hint,
+            is_pure_tcp_ack: false,
         });
     }
     crate::parse_ip(ip)
